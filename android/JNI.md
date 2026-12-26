@@ -1,6 +1,6 @@
 # mypass_local_v1 • proposed Android contract
 
-One Rust actor owns storage and session authority. The Android-only NativeV1 table maps to the C ABI functions abi_major, submit, cancel, poll, lock_exact, close_join and reply_free. The JVM descriptors are recorded in tests/combined.txt. No native implementation, client bootstrap, or system provider receives an active handle in this checkpoint. RustCore.open returns UnavailableCore. The synchronous UI test interface and nonblocking ActorClient remain separate until the Rust worker and durable journal are available.
+One Rust actor owns storage and session authority. The Android-only NativeV1 table maps to the C ABI functions abi_major, submit, cancel, poll, lock_exact, close_join and reply_free. The proposed JVM methods are declared in RustCore.kt. No native implementation, client bootstrap, or system provider receives an active handle in this checkpoint. RustCore.open returns UnavailableCore. The synchronous UI test interface and nonblocking ActorClient remain separate until the Rust worker and durable journal are available.
 
 ## Admission and lifetime
 

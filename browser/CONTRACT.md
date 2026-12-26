@@ -23,6 +23,6 @@ Only immutable bytes cross these interfaces for binary data. No arbitrary result
 
 ## Reproduction
 
-Tested with Python 3.12 for interop, system Python 3.13 for the host, Node 24 and cc. Use an environment with requirements.txt available. Here cryptography was pre-existing. The PyOTP and python-fido2 pure Python wheels were downloaded and extracted into a private scratch directory on PYTHONPATH without installation. No third-party binaries or wheels are in this archive. PyOTP is MIT. python-fido2 is BSD-2-Clause with Apache-2.0 HID components and an MPL-2.0 public suffix data file. cryptography offers Apache-2.0 or BSD. Respect dependency notices if distributing separately.
+Tested with Python 3.12 for interop, system Python 3.13 for the host, Node 24 and cc. Use an environment with requirements.txt available. Use the declared dependencies in an isolated test environment. No third-party binaries or wheels are tracked here. PyOTP is MIT. python-fido2 is BSD-2-Clause with Apache-2.0 HID components and an MPL-2.0 public suffix data file. cryptography offers Apache-2.0 or BSD. Respect dependency notices if distributing separately.
 
 The review covered browser origin/gesture and framing, SSH wire behavior and private-key architecture. It informed the checks and tests. No production audit or live interoperability certification has been performed.

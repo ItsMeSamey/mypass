@@ -14,7 +14,6 @@ No Gradle wrapper or external library source is bundled.
 ## Verification
 
 Run `bash tests/run.sh` with kotlinc on PATH and `python3 tests/test_providers.py`.
-Raw results are in tests/combined.txt.
 These cover synthetic controller behavior and static XML checks only.
 
 ## Integration boundaries
@@ -24,8 +23,8 @@ These cover synthetic controller behavior and static XML checks only.
 * The UI locks on pause and after 90 seconds of inactivity. Explicit reveal uses a 10-second buffer. Clipboard copying creates an immutable system copy with a sensitive flag. The 30-second clear only runs while focused if the tag still matches. Android, keyboards and other apps may retain copies. Memory erasure of framework copies cannot be guaranteed.
 * Central, SSH operations, passkeys and TOTP generation are unavailable. See PROVIDERS.md for gates before OS integration. providers.xml is reference material outside the application manifest.
 
-## Third source checkpoint
+## Integration checks
 
-See JNI.md and tests/combined.txt for proposed method descriptors, session tests, provider policy, cancellation and static manifest results. Run bash tests/android-check.sh to compile the actual sibling library and app and process manifests and resources using cached dependencies. The check deliberately does not sign or install. See tests/android-check.txt for prerequisites missing here.
+See JNI.md and the test sources for proposed method descriptors, session tests, provider policy, cancellation and static manifest checks. Run bash tests/android-check.sh to compile the actual sibling library and app and process manifests and resources using cached dependencies. The check deliberately does not sign or install. The check reports any missing prerequisites.
 
 ProviderPolicy accepts only exact, verified tuples within its restricted HTTPS subset. It cannot establish platform trust. Both service implementations use RequestGate for synchronous rejection only. At most 16 outstanding tickets per service expire after 30 seconds measured with elapsedRealtime. Shutdown and cancellation suppress callbacks still pending, but cannot recall a claimed callback.
