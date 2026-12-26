@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "MyPass • Local preview",
+  "version": "0.1.0",
+  "minimum_chrome_version": "106",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsW013SFDzgVjgKUcxrb9Kd1zVBdI9El5GhieoE8i5D5iNJ10KMqJBOyx39gm/ofU1gIBJeC6G8KtCZKqbHGh0YS09iZCui4VHONVy+aUshC1cMoIvYB66uMfZN+K2r7mbaIlK2Cx62IFgdZYK5CElMI0IGIUfratQOw4y3fwulG0Hi2pKOAnJfRD842RYGJZ90HIr3O3LpvUQfXAkAzXOCefDTt1WQqANfVfWhCMpqHcUlzq42RpHmirednTXay5VEclQ+YRNMlT+QxbC5piBOztm186x0PSgRHZ8rBVcAZjd8ge2STkyhOAeg9ptLDoPT1T2veJ6eibdFSacioMhwIDAQAB",
+  "permissions": [
+    "activeTab",
+    "webNavigation",
+    "nativeMessaging"
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "incognito": "not_allowed",
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+  }
+}

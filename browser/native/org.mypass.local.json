@@ -1,0 +1,9 @@
+{
+  "name": "org.mypass.local",
+  "description": "MyPass local preview",
+  "path": "/opt/mypass/bin/mypass-native",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://kleafgiamhpmmoejihnhfcplbombijjp/"
+  ]
+}

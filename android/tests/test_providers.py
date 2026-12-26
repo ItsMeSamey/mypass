@@ -1,0 +1,35 @@
+"""Source-set checks only. No Android runtime or live credentials needed."""
+import unittest
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[1]
+ANDROID = "{http://schemas.android.com/apk/res/android}"
+
+
+class ProviderManifestTest(unittest.TestCase):
+    def test_no_service_in_app_manifests(self):
+        manifests = list((ROOT / "app/src").rglob("AndroidManifest.xml"))
+        self.assertTrue(manifests)
+        for manifest in manifests:
+            self.assertEqual(ET.parse(manifest).findall(".//service"), [], str(manifest))
+
+    def test_reference_requires_system_and_is_disabled(self):
+        expected = {
+            "dev.mypass.MyPassAutofillService": ("BIND_AUTOFILL_SERVICE", "autofill-service"),
+            "dev.mypass.MyPassCredentialService": ("BIND_CREDENTIAL_PROVIDER_SERVICE", "credential-provider")
+        }
+        services = ET.parse(ROOT / "providers.xml").findall("./application/service")
+        self.assertEqual(len(services), len(expected))
+        for service in services:
+            permission, tag = expected.pop(service.attrib[ANDROID + "name"])
+            self.assertEqual(service.get(ANDROID + "enabled"), "false")
+            self.assertEqual(service.get(ANDROID + "permission"), "android.permission." + permission)
+            resource = service.find("meta-data").attrib[ANDROID + "resource"]
+            self.assertTrue(resource.startswith("@xml/"))
+            xml = ROOT / "app/src/main/res" / (resource[1:] + ".xml")
+            self.assertEqual(ET.parse(xml).getroot().tag, tag)
+
+
+if __name__ == "__main__":
+    unittest.main()

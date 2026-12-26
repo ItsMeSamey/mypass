@@ -1,0 +1,23 @@
+# Generated build and package output
+**/build/
+**/target/
+**/.gradle/
+**/__pycache__/
+*.pyc
+*.apk
+*.aab
+*.so
+*.jar
+*.zip
+*.tar.gz
+*.pkg.tar.zst
+
+# Never commit real vaults, local secrets, user state or signing material.
+.env
+*.key
+*.pem
+*.jks
+*.keystore
+*.vault
+*.backup
+local.properties

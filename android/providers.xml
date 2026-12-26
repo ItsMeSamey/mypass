@@ -1,0 +1,21 @@
+<!-- Inert design reference outside all Android source sets. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <service android:name="dev.mypass.MyPassAutofillService"
+            android:enabled="false" android:exported="true"
+            android:permission="android.permission.BIND_AUTOFILL_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.autofill.AutofillService" />
+            </intent-filter>
+            <meta-data android:name="android.autofill" android:resource="@xml/mypass_autofill" />
+        </service>
+        <service android:name="dev.mypass.MyPassCredentialService"
+            android:enabled="false" android:exported="true"
+            android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.credentials.CredentialProviderService" />
+            </intent-filter>
+            <meta-data android:name="android.credentials.provider" android:resource="@xml/mypass_credentials" />
+        </service>
+    </application>
+</manifest>

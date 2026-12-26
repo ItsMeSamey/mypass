@@ -1,0 +1,18 @@
+apply plugin: 'com.android.application'
+repositories { google(); mavenCentral() }
+android {
+    namespace = 'dev.mypass'
+    compileSdk = 37
+    defaultConfig {
+        applicationId = 'dev.mypass'
+        minSdk = 34
+        targetSdk = 37
+        versionCode = 1
+        versionName = '0.1'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+dependencies { implementation project(':native-ui') }

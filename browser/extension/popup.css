@@ -1,0 +1,5 @@
+body { width: 285px; margin: 20px; background: #11253a; color: #fafafa; font: 14px/1.5 system-ui }
+h1 { margin: 0; font-size: 21px }
+button { display: block; width: 100%; margin: 8px 0; padding: 10px; border: 0; border-radius: 6px; background: #88e2cb; color: #11253a; font-weight: bold }
+button:disabled { background: #37495b; color: #ced8df }
+p:last-of-type { color: #bfcedb }

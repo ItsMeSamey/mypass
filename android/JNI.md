@@ -1,0 +1,17 @@
+# mypass_local_v1 • proposed Android contract
+
+One Rust actor owns storage and session authority. The Android-only NativeV1 table maps to the C ABI functions abi_major, submit, cancel, poll, lock_exact, close_join and reply_free. The JVM descriptors are recorded in tests/combined.txt. No native implementation, client bootstrap, or system provider receives an active handle in this checkpoint. RustCore.open returns UnavailableCore. The synchronous UI test interface and nonblocking ActorClient remain separate until the Rust worker and durable journal are available.
+
+## Admission and lifetime
+
+* The local UI obtains an opaque client bound to one provider instance and exact vault. Only successful unlock issues the authoritative opaque session with checked generation. No pointer casts. Validate every request and recheck at commit and disclosure. Never reuse tokens or wrap generations. Browser and OS providers must have no access to this table.
+* ABI major 1 uses a unique request ID, expected session, typed operation and monotonic deadline in elapsedRealtime milliseconds. Maximum horizon 30000 ms. One outstanding call per Android client. A false submit means no admission. Cancel requests cancellation and cannot prove rollback.
+* Copy input before returning. UTF-16 password limit 4096 code units, private field 65536, bounded IDs 128, title 256 and account 512. Only four editable kinds. Neither SSH/passkey references nor TOTP metadata confer authority. No signing or OTP capability. Native code must enforce these limits before allocation and sanitize failures.
+* Live and Trash summaries contain ItemRef(id, revision), kind, title, account and nullable deletion timestamp only. Maximum 256 rows per response. Every response owns its data. No borrowed Item crosses FFI. Poll transfers one owner to JNI. Free it once even on a dropped or malformed response. JNI must clean up if conversion fails before ownership transfers to Kotlin. close_join drains unclaimed replies. Never retain callback buffers. Wipe copies in every layer.
+* Revoke before switching or pausing. lock_exact atomically closes admission for the original session before returning and queues wiping. Canceled unlocks must never issue a usable session. Schedule close_join on the cleanup worker for the original client before replacement. Deliver only short nonblocking callbacks, and check session again on any UI dispatch. Native operations must be nonblocking except close_join.
+
+## Durability
+
+* Compare and swap the exact persisted revision. Preserve siblings and all encrypted history. Trash appends a tombstone retaining the deleted snapshot. Restore derives a new revision from that tombstone. No clock-driven retention limit. Offline peers receive the full history even after 45 days.
+* Journal the operation ID before submit. Commit revision, heads, deletion metadata, sync changes and idempotent durable receipt atomically. Return Committed only after durability. CanceledBeforeCommit rules out mutation. Uncertain blocks writes until the exact receipt is reconciled. Preserve pending IDs across lock and restart. A missing receipt alone never licenses replay. The Android simulation only tracks uncertainty in memory and hands it back on revoke.
+* Central requires authenticated device enrollment and a trusted rollback anchor independent of the vault. Stage and validate before atomic application. Never let an untrusted peer supply the anchor. HistoryTest models this with opaque fixture identifiers, without transport, encryption or persistence.
