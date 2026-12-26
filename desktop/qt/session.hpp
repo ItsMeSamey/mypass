@@ -1,0 +1,333 @@
+#pragma once
+#include <QByteArray>
+#include <QList>
+#include <QThread>
+#include <QUuid>
+#include <QtEndian>
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <functional>
+#include <mypass_local_v2.h>
+#include <utility>
+namespace mp {
+static_assert(MYPASS_LOCAL_ABI_MAJOR == 2 && MYPASS_LOCAL_HEADER_BYTES == 59);
+using Id = std::array<uint8_t, 16>;
+inline Id token() {
+  const auto raw = QUuid::createUuid().toRfc4122();
+  Id result{};
+  std::memcpy(result.data(), raw.constData(), 16);
+  return result;
+}
+inline void wipe(QByteArray &value) {
+  if (!value.isEmpty() && value.isDetached()) {
+    volatile char *p = value.data();
+    for (qsizetype i = 0; i < value.size(); ++i)
+      p[i] = 0;
+  }
+  value.clear();
+}
+struct Buffer {
+  QByteArray bytes;
+  Buffer() = default;
+  Buffer(const Buffer &) = delete;
+  Buffer &operator=(const Buffer &) = delete;
+  Buffer(Buffer &&o) noexcept : bytes(std::move(o.bytes)) {}
+  Buffer &operator=(Buffer &&o) noexcept {
+    if (this != &o) {
+      wipe(bytes);
+      bytes = std::move(o.bytes);
+    }
+    return *this;
+  }
+  ~Buffer() { wipe(bytes); }
+};
+struct Answer {
+  int status = MYPASS_INVALID;
+  // Only an unadmitted request or an exact completed prepublication denial.
+  bool definitelyNotCommitted = false;
+  Id durable{}, target{}, queried{};
+  quint64 deadline = 0;
+  Buffer payload;
+};
+struct Ref {
+  Id id{}, revision{};
+};
+struct Row {
+  Ref ref;
+  bool trashed, conflict;
+  quint64 deleted;
+};
+inline Id readId(const char *p) {
+  Id id;
+  std::memcpy(id.data(), p, id.size());
+  return id;
+}
+inline bool parseList(const QByteArray &bytes, bool trash, QList<Row> &rows) {
+  rows.clear();
+  if (bytes.size() % 41 || bytes.size() > MYPASS_LOCAL_MAX_REQUEST)
+    return false;
+  QList<Row> next;
+  next.reserve(bytes.size() / 41);
+  for (qsizetype i = 0; i < bytes.size(); i += 41) {
+    const char *p = bytes.constData() + i;
+    const auto flags = quint8(p[32]);
+    Row row{{readId(p), readId(p + 16)},
+            bool(flags & 1),
+            bool(flags & 2),
+            qFromLittleEndian<quint64>(p + 33)};
+    if (flags > 3 || row.trashed != trash || row.ref.id == Id{} ||
+        row.ref.revision == Id{})
+      return false;
+    next.append(row);
+  }
+  rows.swap(next);
+  return true;
+}
+inline QByteArray reference(Ref r) {
+  QByteArray b(reinterpret_cast<const char *>(r.id.data()), 16);
+  b.append(reinterpret_cast<const char *>(r.revision.data()), 16);
+  return b;
+}
+struct Lease {
+  Id id{};
+  size_t length = 0;
+  bool owned = false;
+  Lease() = default;
+  Lease(const Lease &) = delete;
+  Lease &operator=(const Lease &) = delete;
+  int release() {
+    if (!owned)
+      return MYPASS_INVALID;
+    owned = false;
+    return mypass_local_v2_reply_free(id.data());
+  }
+  ~Lease() {
+    if (owned)
+      release();
+  }
+};
+// One controller thread owns this object. The only actor is the Rust core.
+class Session {
+  Id client{}, session{};
+  bool opened = false, poisoned = false;
+
+public:
+  std::function<bool(int, Id, Id)> beforeWrite;
+  struct Pending {
+    Id expected{}, admission{}, durable{};
+    quint64 deadline = 0;
+    int op = 0;
+  };
+  Session() = default;
+  Session(const Session &) = delete;
+  Session &operator=(const Session &) = delete;
+  ~Session() {
+    if (opened)
+      close();
+  }
+  Id current() const { return session; }
+  int open(const QByteArray &path) {
+    if (opened || poisoned || path.isEmpty())
+      return MYPASS_INVALID;
+    Id c{}, s{};
+    auto rc = mypass_local_v2_open(
+        reinterpret_cast<const uint8_t *>(path.constData()),
+        size_t(path.size()), c.data(), s.data());
+    if (rc == MYPASS_OK) {
+      client = c;
+      session = s;
+      opened = true;
+    }
+    return rc;
+  }
+  int lock() {
+    if (!opened)
+      return MYPASS_CLOSED;
+    Id next{};
+    int rc =
+        mypass_local_v2_lock_exact(client.data(), session.data(), next.data());
+    if (rc == MYPASS_OK)
+      session = next;
+    else
+      poisoned = true;
+    return rc;
+  }
+  int close() {
+    if (!opened)
+      return MYPASS_CLOSED;
+    auto rc = mypass_local_v2_close_join(client.data());
+    opened = false;
+    client = {};
+    session = {};
+    // A confirmed close retires even a server-revoked generation.
+    poisoned = rc != MYPASS_OK;
+    return rc;
+  }
+  int begin(int op, const QByteArray &payload, Pending &p) {
+    if (!opened || poisoned)
+      return MYPASS_CLOSED;
+    if (payload.size() > MYPASS_LOCAL_MAX_REQUEST - 59)
+      return MYPASS_TOO_LARGE;
+    bool persistent = false;
+    switch (op) {
+    case MYPASS_CREATE:
+    case MYPASS_INSERT:
+    case MYPASS_REPLACE:
+    case MYPASS_DELETE:
+    case MYPASS_RESTORE:
+      persistent = true;
+      break;
+    case MYPASS_UNLOCK:
+    case MYPASS_LIVE:
+    case MYPASS_TRASH:
+    case MYPASS_READ_LOCAL:
+    case MYPASS_RECONCILE:
+      break;
+    default:
+      return MYPASS_UNAVAILABLE;
+    }
+    p = {session, token(), persistent ? token() : Id{},
+         mypass_local_v2_now_ms() + 60000, op};
+    if (p.admission == Id{} ||
+        (persistent && (p.durable == Id{} || p.admission == p.durable)))
+      return MYPASS_RANDOM;
+    Buffer packet;
+    packet.bytes.resize(59 + payload.size());
+    auto *b = reinterpret_cast<uint8_t *>(packet.bytes.data());
+    qToLittleEndian<quint16>(2, b);
+    std::memcpy(b + 2, p.admission.data(), 16);
+    std::memcpy(b + 18, p.expected.data(), 16);
+    qToLittleEndian<quint64>(p.deadline, b + 34);
+    b[42] = uint8_t(op);
+    std::memcpy(b + 43, p.durable.data(), 16);
+    if (!payload.isEmpty())
+      std::memcpy(b + 59, payload.constData(), size_t(payload.size()));
+    if (persistent && beforeWrite) {
+      const auto target = (op == MYPASS_REPLACE || op == MYPASS_DELETE ||
+                           op == MYPASS_RESTORE) &&
+                                  payload.size() >= 32
+                              ? readId(payload.constData())
+                              : Id{};
+      if (!beforeWrite(op, p.durable, target))
+        return MYPASS_IO;
+    }
+    return mypass_local_v2_submit(client.data(), b,
+                                  size_t(packet.bytes.size()));
+  }
+  int cancel(const Pending &p) {
+    return mypass_local_v2_cancel(client.data(), p.expected.data(),
+                                  p.admission.data());
+  }
+  int poll(const Pending &p, Lease &l) {
+    if (l.owned)
+      return MYPASS_BUSY;
+    const int rc =
+        mypass_local_v2_poll(client.data(), p.expected.data(),
+                             p.admission.data(), l.id.data(), &l.length);
+    l.owned = rc == MYPASS_OK;
+    return rc;
+  }
+  int wait(const Pending &p, Lease &l, const std::atomic_bool *stop = nullptr) {
+    unsigned pause = 1;
+    for (;;) {
+      if ((stop && stop->load()) || mypass_local_v2_now_ms() >= p.deadline) {
+        cancel(p);
+        // The owning controller schedules one lock barrier after this return.
+        return MYPASS_CANCELED;
+      }
+      auto rc = poll(p, l);
+      if (rc != MYPASS_PENDING)
+        return rc;
+      QThread::msleep(pause);
+      pause = qMin(16u, pause * 2);
+    }
+  }
+  Answer call(int op, const QByteArray &payload = {},
+              const std::atomic_bool *stop = nullptr) {
+    Answer a;
+    Pending p;
+    if (stop && stop->load()) {
+      a.status = MYPASS_CANCELED;
+      return a;
+    }
+    a.status = begin(op, payload, p);
+    if (a.status != MYPASS_OK) {
+      // ABI: rejected submit is not an operation reply and changes no state.
+      a.definitelyNotCommitted = true;
+      a.durable = p.durable;
+      return a;
+    }
+    a.durable = p.durable;
+    if (op == MYPASS_RECONCILE && payload.size() == 16)
+      a.queried = readId(payload.constData());
+    if ((op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_REPLACE) &&
+        payload.size() >= 32)
+      a.target = readId(payload.constData());
+    a.deadline = p.deadline;
+    // No automatic retries. Retain the operation ID for uncertain writes.
+    a.status = p.durable == Id{} ? MYPASS_UNAVAILABLE : MYPASS_UNCERTAIN;
+    Lease l;
+    const int polled = wait(p, l, stop);
+    if (polled != MYPASS_OK) {
+      if (p.durable == Id{})
+        a.status = polled;
+      return a;
+    }
+    auto stale = [&] {
+      return p.expected != session || (stop && stop->load()) ||
+             mypass_local_v2_now_ms() >= p.deadline;
+    };
+    if (stale() || l.length < 36 || l.length > MYPASS_LOCAL_MAX_REQUEST + 64)
+      return a;
+    Buffer reply;
+    reply.bytes.resize(qsizetype(l.length));
+    const int copied = mypass_local_v2_reply_copy(
+        l.id.data(), reinterpret_cast<uint8_t *>(reply.bytes.data()), l.length);
+    const int freed = l.release();
+    if (freed != MYPASS_OK) {
+      poisoned = true;
+      return a;
+    }
+    if (copied != MYPASS_OK || stale())
+      return a;
+    const char *b = reply.bytes.constData();
+    if (readId(b) != p.admission)
+      return a;
+    auto code = qFromLittleEndian<qint32>(b + 16);
+    const auto next = readId(b + 20);
+    if (code < 0) {
+      if (l.length != 36 || next != Id{})
+        return a;
+      a.status = code;
+      // Current core reports TooLarge only before publication; a completed
+      // Canceled is emitted only before publication or at the precommit fence.
+      // Poll/copy failure or a late/invalid reply never reaches this branch.
+      a.definitelyNotCommitted =
+          code == MYPASS_TOO_LARGE || code == MYPASS_CANCELED;
+      return a;
+    }
+    if (code != (p.durable == Id{} ? MYPASS_OK : MYPASS_COMMITTED))
+      return a;
+    const bool promote = op == MYPASS_CREATE || op == MYPASS_UNLOCK;
+    if (promote != (next != Id{}))
+      return a;
+    if (promote) {
+      if (l.length != 36 || next == session)
+        return a;
+      session = next;
+    }
+    if (op == MYPASS_INSERT || op == MYPASS_REPLACE || op == MYPASS_DELETE ||
+        op == MYPASS_RESTORE) {
+      if (l.length != 85 || readId(b + 36) != p.durable ||
+          readId(b + 52) == Id{} || readId(b + 68) == Id{} ||
+          quint8(b[84]) > 1 || (a.target != Id{} && readId(b + 52) != a.target))
+        return a;
+    }
+    a.status = code;
+    if (l.length > 36)
+      a.payload.bytes = QByteArray(b + 36, qsizetype(l.length - 36));
+    return a;
+  }
+};
+} // namespace mp

@@ -1,0 +1,344 @@
+// Independent synthetic ABI responses only. Never link this TU into the app.
+#include "../window.hpp"
+#include <cstdlib>
+using namespace mp;
+#define REQUIRE(e)                                                             \
+  do {                                                                         \
+    if (!(e)) {                                                                \
+      qCritical() << "Failed" << __LINE__ << #e;                               \
+      std::abort();                                                            \
+    }                                                                          \
+  } while (false)
+namespace {
+struct Scenario {
+  int fault;
+  bool creation = false, ordinary = false, missing = false, wrongOrigin = false,
+       lateReceipt = false, badAdmission = false;
+  Id origin{}, expected{}, firstClient{};
+  bool blockCopy = false;
+  bool copyError = false;
+  bool closeError = false;
+  bool revoked = false, owned = false;
+  int opens = 0, closes = 0, creates = 0, unlocks = 0, lists = 0, writes = 0,
+      checks = 0, leases = 0, frees = 0;
+  Id session{}, client{}, pending{}, item{4}, revision{5}, lease{};
+  QByteArray reply;
+  int op = 0;
+  explicit Scenario(int error) : fault(error) {}
+};
+Scenario *run;
+QSemaphore copying, resume;
+void put(uint8_t *dest, const Id &id) { std::memcpy(dest, id.data(), 16); }
+Id get(const uint8_t *src) {
+  Id value{};
+  std::memcpy(value.data(), src, 16);
+  return value;
+}
+QByteArray asBytes(const Id &id) {
+  return QByteArray(reinterpret_cast<const char *>(id.data()), 16);
+}
+} // namespace
+extern "C" {
+uint64_t mypass_local_v2_now_ms() { return 500; }
+int32_t mypass_local_v2_open(const uint8_t *p, size_t n, uint8_t *c,
+                             uint8_t *s) {
+  auto &f = *run;
+  REQUIRE(QByteArrayView(reinterpret_cast<const char *>(p), qsizetype(n)) ==
+          "/synthetic/test-only");
+  REQUIRE(f.opens == f.closes);
+  ++f.opens;
+  f.revoked = false;
+  f.client = token();
+  if (f.opens == 1)
+    f.firstClient = f.client;
+  f.session = token();
+  put(c, f.client);
+  put(s, f.session);
+  return MYPASS_OK;
+}
+int32_t mypass_local_v2_submit(const uint8_t *c, const uint8_t *b, size_t n) {
+  auto &f = *run;
+  REQUIRE(get(c) == f.client && n >= 59 && !f.revoked && !f.owned &&
+          get(b + 18) == f.session);
+  f.expected = get(b + 18);
+  f.op = b[42];
+  Id durable = get(b + 43), promotion{};
+  QByteArray data;
+  int32_t code = MYPASS_OK;
+  switch (f.op) {
+  case MYPASS_CREATE:
+    REQUIRE(++f.creates == 1);
+    f.origin = durable;
+    if (f.creation) {
+      f.pending = durable;
+      code = f.fault;
+    } else {
+      code = MYPASS_COMMITTED;
+      promotion = token();
+    }
+    break;
+  case MYPASS_UNLOCK:
+    if (f.ordinary)
+      REQUIRE(f.opens == 1 && f.client == f.firstClient);
+    else
+      REQUIRE(f.opens >= 2);
+    ++f.unlocks;
+    if (!f.ordinary && f.unlocks == 1)
+      code = MYPASS_AUTHENTICATION;
+    else
+      promotion = token();
+    break;
+  case MYPASS_LIVE:
+    ++f.lists;
+    data = asBytes(f.item) + asBytes(f.revision) + QByteArray(9, 0);
+    break;
+  case MYPASS_DELETE:
+    REQUIRE(++f.writes == 1 && n == 91 && get(b + 59) == f.item);
+    f.pending = durable;
+    code = f.fault;
+    break;
+  case MYPASS_READ_LOCAL:
+    data = note("NOT FOR DISPLAY", "SYNTHETIC ONLY");
+    if (!f.blockCopy && !f.copyError)
+      code = f.fault;
+    break;
+  case MYPASS_RECONCILE:
+    REQUIRE(n == 75 && durable == Id{});
+    if (!f.creation && get(b + 59) == f.origin) {
+      if (f.wrongOrigin)
+        code = MYPASS_MISSING;
+      break;
+    }
+    REQUIRE(get(b + 59) == f.pending && f.pending != Id{} && f.unlocks >= 2);
+    ++f.checks;
+    if (f.missing && f.checks == 1) {
+      code = MYPASS_MISSING;
+      break;
+    }
+    if (f.creation && (f.checks == 3 || f.lateReceipt || f.badAdmission))
+      break;
+    // Malformed item receipt. Real missing operations return MYPASS_MISSING.
+    if (!f.creation && f.checks == 1)
+      break;
+    data = asBytes(f.checks == 2 ? token() : f.pending) +
+           asBytes(f.checks == 3 && !f.creation ? token() : f.item) +
+           asBytes(f.revision) + QByteArray(1, 0);
+    break;
+  default:
+    REQUIRE(false);
+  }
+  f.reply = asBytes(get(b + 2)) + QByteArray(4, 0) + asBytes(promotion) + data;
+  qToLittleEndian<qint32>(code, f.reply.data() + 16);
+  if (code < 0)
+    f.revoked = true;
+  if (promotion != Id{})
+    f.session = promotion;
+  return MYPASS_OK;
+}
+int32_t mypass_local_v2_poll(const uint8_t *c, const uint8_t *expected,
+                             const uint8_t *id, uint8_t *l, size_t *n) {
+  auto &f = *run;
+  REQUIRE(get(expected) == f.expected && get(c) == f.client &&
+          get(id) == readId(f.reply.constData()) && !f.owned);
+  f.owned = true;
+  ++f.leases;
+  f.lease = token();
+  put(l, f.lease);
+  *n = size_t(f.reply.size());
+  return MYPASS_OK;
+}
+int32_t mypass_local_v2_reply_copy(const uint8_t *l, uint8_t *b, size_t n) {
+  auto &f = *run;
+  REQUIRE(f.owned && get(l) == f.lease && n == size_t(f.reply.size()));
+  std::memcpy(b, f.reply.constData(), n);
+  if (f.op == MYPASS_RECONCILE && f.creation) {
+    if (f.badAdmission)
+      b[0] ^= 1;
+    if (f.lateReceipt) {
+      copying.release();
+      REQUIRE(resume.tryAcquire(1, 3000));
+    }
+  }
+  if (f.op == MYPASS_READ_LOCAL) {
+    if (f.blockCopy) {
+      copying.release();
+      REQUIRE(resume.tryAcquire(1, 3000));
+    }
+    if (f.copyError) {
+      f.revoked = true;
+      return MYPASS_LOCKED;
+    }
+  }
+  return MYPASS_OK;
+}
+int32_t mypass_local_v2_reply_free(const uint8_t *l) {
+  auto &f = *run;
+  REQUIRE(f.owned && get(l) == f.lease);
+  ++f.frees;
+  f.owned = false;
+  wipe(f.reply);
+  return MYPASS_OK;
+}
+int32_t mypass_local_v2_cancel(const uint8_t *, const uint8_t *,
+                               const uint8_t *) {
+  return MYPASS_CANCELED;
+}
+int32_t mypass_local_v2_lock_exact(const uint8_t *c, const uint8_t *,
+                                   uint8_t *s) {
+  auto &f = *run;
+  REQUIRE(get(c) == f.client && !f.owned);
+  if (f.revoked)
+    return MYPASS_LOCKED;
+  f.session = token();
+  put(s, f.session);
+  return MYPASS_OK;
+}
+int32_t mypass_local_v2_close_join(const uint8_t *c) {
+  auto &f = *run;
+  REQUIRE(get(c) == f.client && !f.owned && f.leases == f.frees);
+  ++f.closes;
+  return f.closeError ? MYPASS_IO : MYPASS_OK;
+}
+}
+static void exercise(Scenario &f, bool reading) {
+  run = &f;
+  {
+    Window w("/synthetic/test-only");
+    w.show();
+    auto button = [&](const char *name) {
+      auto b = w.findChild<QPushButton *>(name);
+      REQUIRE(b);
+      return b;
+    };
+    auto tree = w.findChild<QTreeWidget *>();
+    auto pw = w.findChild<QLineEdit *>("password");
+    auto wait = [&] {
+      QDeadlineTimer timeout(3000);
+      do {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+      } while (!w.settled() && !timeout.hasExpired());
+      REQUIRE(w.settled() && !QApplication::activeModalWidget());
+      REQUIRE(!w.message().contains("SYNTHETIC ONLY") &&
+              !w.message().contains("NOT FOR DISPLAY"));
+    };
+    auto auth = [&] {
+      pw->setText("invented-test-only");
+      button("enter")->click();
+      wait();
+    };
+    auto locked = [&] {
+      REQUIRE(pw->isVisible() && pw->text().isEmpty() && !tree->isEnabled() &&
+              tree->topLevelItemCount() == 0);
+      REQUIRE(!button("new")->isEnabled() && !button("move")->isEnabled() &&
+              !button("edit")->isEnabled() && !button("resolve")->isEnabled());
+      REQUIRE(button("enter")->text().contains("Unlock"));
+    };
+    auth();
+    if (f.ordinary) {
+      REQUIRE(tree->isEnabled() && f.opens == 1);
+      button("lock")->click();
+      wait();
+      locked();
+      REQUIRE(f.opens == 1 && f.closes == 0);
+      auth();
+      REQUIRE(f.opens == 1 && f.closes == int(f.wrongOrigin) && f.unlocks == 1 &&
+              f.creates == 1);
+      if (f.wrongOrigin) {
+        locked();
+        REQUIRE(f.lists == 1);
+      } else
+        REQUIRE(tree->isEnabled() && f.lists == 2);
+    } else {
+      if (!f.creation) {
+        REQUIRE(tree->topLevelItemCount() == 1);
+        tree->setCurrentItem(tree->topLevelItem(0));
+        button(reading ? "edit" : "move")->click();
+        if (f.blockCopy) {
+          REQUIRE(copying.tryAcquire(1, 3000));
+          button("lock")->click();
+          locked();
+          resume.release();
+        }
+        wait();
+      }
+      locked();
+      if (f.closeError)
+        REQUIRE(!button("enter")->isEnabled());
+      else if (!reading) {
+        const int previous = f.lists;
+        auth();
+        locked();
+        auth();
+        REQUIRE(f.creates == 1 && f.unlocks == 2 && f.checks == 0 &&
+                f.lists == previous);
+        if (f.lateReceipt || f.badAdmission || f.missing) {
+          button("resolve")->click();
+          if (f.lateReceipt) {
+            REQUIRE(copying.tryAcquire(1, 3000));
+            button("lock")->click();
+            resume.release();
+          }
+          wait();
+          locked();
+          REQUIRE(f.lists == previous && f.creates == 1 && f.checks == 1);
+        } else {
+          const int attempts = f.creation ? 3 : 4;
+          for (int i = 0; i < attempts; ++i) {
+            REQUIRE(!button("new")->isEnabled() && !tree->isEnabled() &&
+                    button("resolve")->isEnabled());
+            button("resolve")->click();
+            wait();
+          }
+          REQUIRE(f.checks == attempts && f.lists == previous + 1 &&
+                  tree->isEnabled() && button("new")->isEnabled());
+          REQUIRE(f.creates == 1 && f.writes == (f.creation ? 0 : 1));
+          REQUIRE(button("new")->isEnabled() &&
+                  !button("resolve")->isVisible());
+        }
+      }
+    }
+  }
+  REQUIRE(f.opens == f.closes && f.leases == f.frees && !f.owned);
+}
+int main(int argc, char **argv) {
+  QApplication app(argc, argv);
+  REQUIRE(app.platformName() == "offscreen");
+  for (int code : {MYPASS_CONFLICT, MYPASS_IO, MYPASS_UNCERTAIN}) {
+    Scenario f(code);
+    exercise(f, false);
+  }
+  Scenario creation(MYPASS_UNCERTAIN);
+  creation.creation = true;
+  exercise(creation, false);
+  Scenario late(0);
+  late.blockCopy = true;
+  exercise(late, true);
+  Scenario denied(MYPASS_LOCKED);
+  exercise(denied, true);
+  Scenario copyFail(0);
+  copyFail.copyError = true;
+  exercise(copyFail, true);
+  Scenario closeFail(MYPASS_IO);
+  closeFail.closeError = true;
+  exercise(closeFail, true);
+  Scenario ordinary(0);
+  ordinary.ordinary = true;
+  exercise(ordinary, false);
+  Scenario changed(0);
+  changed.ordinary = changed.wrongOrigin = true;
+  exercise(changed, false);
+  Scenario absent(MYPASS_UNCERTAIN);
+  absent.creation = absent.missing = true;
+  exercise(absent, false);
+  Scenario missingEdit(MYPASS_IO);
+  missingEdit.missing = true;
+  exercise(missingEdit, false);
+  Scenario wrong(MYPASS_UNCERTAIN);
+  wrong.creation = wrong.badAdmission = true;
+  exercise(wrong, false);
+  Scenario stale(MYPASS_UNCERTAIN);
+  stale.creation = stale.lateReceipt = true;
+  exercise(stale, false);
+  qInfo("PASS synthetic revocation, identity and receipt scenarios");
+}

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MyPass
+GenericName=Local Vault
+Comment=Manage secure notes in a local encrypted vault
+Exec=/usr/bin/mypass
+TryExec=/usr/bin/mypass
+Icon=org.smallthingz.MyPass
+Categories=Utility;Security;
+Terminal=false
+StartupNotify=true

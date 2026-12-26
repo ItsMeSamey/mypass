@@ -2,12 +2,13 @@
 
 **Work-in-progress source checkpoint — not a usable password manager. Do not install, load the extension, enable an Android provider, or use it with real credentials.**
 
-MyPass includes a local Rust vault core and Android and browser prototypes. The Qt desktop client is absent. No production client connects to the vault or to Central.
+MyPass includes a local Rust vault core, a gated Qt desktop client source contribution, and Android and browser prototypes. No production client is release-qualified or connects to Central.
 
-- core/ contains the encrypted local store, Rust actor, C ABI v2 and JNI bridge source. Review4 passed 38 Rust tests and both linked C tests on Linux with synthetic data. The swap guard stopped the review5 build before tests began. To verify review5 with the locked dependencies cached, run `bash core/ci/verify.sh`. JNI linkage and Android integration remain unverified.
+- core/ contains the encrypted local store, Rust actor, C ABI v2 and JNI bridge source. Review5 passed 40 Rust tests, both linked C tests, and a JNI host smoke test on synthetic Linux data. To verify the core with the locked dependencies cached, run `bash core/ci/verify.sh`. Actual Android integration remains unverified.
+- desktop/qt/: local secure-note, explicit vault creation and unlock, retained Trash and restore, and receipt-recovery client source. Its release target is disabled by default and native linked Qt tests have not yet qualified this contribution. Do not enable this target for real use.
 - browser/: status-only synthetic browser preview and offline credential-adapter reference fixtures. The native host has no production backend; no real website, fill, reveal, key signing or OTP release is enabled. The development extension identity is public and disposable, not distribution identity. The tests are synthetic, not a live browser/vault qualification. Python fixtures are interoperability oracles; the intended shipped adapter is Rust.
 - android/: lean UI, revision-aware indefinite trash policy, proposed actor/JNI and fail-closed provider/reference code. RustCore.open remains unavailable and the manifest registers no credential/autofill service. The JVM/XML fixtures do not qualify an Android build. No APK was built, signed or installed.
-- Production unlock, credential delivery, passkey signing, SSH, TOTP generation and Central synchronization remain disabled. The local tests do not establish release readiness.
+- Production release approval, credential delivery, passkey signing, SSH, TOTP generation and Central synchronization remain unavailable. The local tests do not establish release readiness.
 
 See INTEGRATION.md for retention and platform requirements. Local history has finite capacity. A mutation, including a repeated delete after a restore, can return `MYPASS_TOO_LARGE` without changing the vault. Existing revisions remain available.
 

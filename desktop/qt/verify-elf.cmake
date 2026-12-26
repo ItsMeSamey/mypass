@@ -1,0 +1,22 @@
+file(SHA256 "${LIBRARY}" actual)
+if(NOT actual STREQUAL SHA)
+  message(FATAL_ERROR "Staged core changed")
+endif()
+function(dynamic file result)
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E env LC_ALL=C "${READELF}" -dW "${file}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE tags)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "Cannot inspect ELF dynamic tags")
+  endif()
+  set("${result}" "${tags}" PARENT_SCOPE)
+endfunction()
+dynamic("${LIBRARY}" core)
+dynamic("${BINARY}" exe)
+if(core MATCHES "[(](SONAME|RPATH|RUNPATH)[)]")
+  message(FATAL_ERROR "Expected an unversioned private core without SONAME or runtime paths")
+endif()
+if(NOT exe MATCHES "[(]NEEDED[)][^\n]*[[]libmypass_core[.]so[]]" OR
+   NOT exe MATCHES "[(]RUNPATH[)][^\n]*[[][$]ORIGIN/[.][.]/lib/mypass[]]" OR
+   exe MATCHES "[(]RPATH[)]" OR exe MATCHES "[(]NEEDED[)][^\n]*[[]/")
+  message(FATAL_ERROR "Unexpected private dependency or runpath")
+endif()

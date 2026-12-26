@@ -1,0 +1,291 @@
+#pragma once
+#include "../window.hpp"
+namespace mp {
+#define CHECK(expr)                                                            \
+  do {                                                                         \
+    if (!(expr)) {                                                             \
+      qCritical() << "Check failed at" << __LINE__ << #expr;                   \
+      return false;                                                            \
+    }                                                                          \
+  } while (false)
+inline bool coreTest(QByteArray path) {
+  const QByteArray pass = "synthetic-only-mypass-45-example";
+  Session s;
+  CHECK(s.open(path) == MYPASS_OK);
+  const auto first = s.current();
+  auto create = s.call(MYPASS_CREATE, pass);
+  qInfo() << "create status" << create.status;
+  CHECK(create.status == MYPASS_COMMITTED && first != s.current());
+  QList<Row> rows;
+  auto list = [&](bool trash, int count) {
+    auto res = s.call(trash ? MYPASS_TRASH : MYPASS_LIVE);
+    qInfo() << "list" << trash << "status" << res.status << "bytes"
+            << res.payload.bytes.size();
+    return res.status == MYPASS_OK &&
+           parseList(res.payload.bytes, trash, rows) && rows.size() == count;
+  };
+  CHECK(list(false, 0));
+  auto origin =
+      QByteArray(reinterpret_cast<const char *>(create.durable.data()), 16);
+  auto proof = s.call(MYPASS_RECONCILE, origin);
+  CHECK(proof.status == MYPASS_OK && proof.payload.bytes.isEmpty());
+  origin[0] = char(origin[0] ^ 1);
+  CHECK(s.call(MYPASS_RECONCILE, origin).status == MYPASS_MISSING);
+  auto insert = s.call(MYPASS_INSERT, note("Test entry", "synthetic text"));
+  qInfo() << "insert status" << insert.status;
+  CHECK(insert.status == MYPASS_COMMITTED);
+  CHECK(list(false, 1));
+  const auto v1 = rows.first().ref;
+  CHECK(insert.payload.bytes.mid(16, 32) == reference(v1));
+  const auto key =
+      QByteArray(reinterpret_cast<const char *>(insert.durable.data()), 16);
+  auto receipt = s.call(MYPASS_RECONCILE, key);
+  CHECK(receipt.status == MYPASS_OK &&
+        receipt.payload.bytes == insert.payload.bytes);
+  auto edit = s.call(MYPASS_REPLACE,
+                     reference(v1) + note("Revised", "synthetic revision"));
+  qInfo() << "edit status" << edit.status;
+  CHECK(edit.status == MYPASS_COMMITTED && list(false, 1));
+  auto v2 = rows.first().ref;
+  CHECK(v2.id == v1.id && v2.revision != v1.revision);
+  auto read = s.call(MYPASS_READ_LOCAL, reference(v2));
+  CHECK(read.status == MYPASS_OK);
+  CHECK(QJsonDocument::fromJson(read.payload.bytes)
+            .object()
+            .value("secure_note")
+            .toObject()
+            .value("title") == "Revised");
+  wipe(read.payload.bytes);
+  auto del = s.call(MYPASS_DELETE, reference(v2));
+  qInfo() << "trash status" << del.status;
+  CHECK(del.status == MYPASS_COMMITTED && list(false, 0) && list(true, 1));
+  CHECK(rows.first().ref.id == v1.id &&
+        rows.first().ref.revision != v2.revision);
+  const auto retired = s.current();
+  CHECK(s.lock() == MYPASS_OK && s.current() != retired);
+  CHECK(s.close() == MYPASS_OK);
+  CHECK(s.open(path) == MYPASS_OK);
+  auto unlock = s.call(MYPASS_UNLOCK, pass);
+  qInfo() << "unlock status" << unlock.status;
+  CHECK(unlock.status == MYPASS_OK && list(true, 1));
+  CHECK(rows.first().ref.id == v1.id);
+  auto restore = s.call(MYPASS_RESTORE, reference(rows.first().ref));
+  qInfo() << "restore status" << restore.status;
+  CHECK(restore.status == MYPASS_COMMITTED && list(true, 0) && list(false, 1));
+  const auto oldSession = s.current();
+  CHECK(s.lock() == MYPASS_OK);
+  CHECK(s.call(MYPASS_UNLOCK, pass).status == MYPASS_OK &&
+        s.current() != oldSession);
+  Session::Pending p;
+  CHECK(s.begin(MYPASS_LIVE, {}, p) == MYPASS_OK);
+  auto stale = p;
+  stale.expected = oldSession;
+  Lease foreign;
+  int wrongPoll = s.poll(stale, foreign), wrongCancel = s.cancel(stale);
+  qInfo() << "stale poll/cancel" << wrongPoll << wrongCancel;
+  CHECK(wrongPoll < 0 && !foreign.owned && wrongCancel < 0);
+  auto other = p;
+  other.admission = token();
+  CHECK(s.poll(other, foreign) < 0 && !foreign.owned && s.cancel(other) < 0);
+  Lease lease;
+  CHECK(s.wait(p, lease) == MYPASS_OK && lease.length == 77);
+  CHECK(s.lock() == MYPASS_OK);
+  Buffer blocked;
+  blocked.bytes.resize(qsizetype(lease.length));
+  int revoked = mypass_local_v2_reply_copy(
+      lease.id.data(), reinterpret_cast<uint8_t *>(blocked.bytes.data()),
+      lease.length);
+  int released = lease.release();
+  qInfo() << "copy after revocation and release" << revoked << released;
+  CHECK(revoked < 0 && released == MYPASS_OK);
+  CHECK(s.close() == MYPASS_OK);
+  qInfo() << "PASS linked create, receipt, edit, read, trash, reopen, unlock, "
+             "restore, stale session, admission and lease";
+  return true;
+}
+// Both files are temporary test vaults created here, with the same invented
+// passphrase. A successful ordinary lock must retain the original vault ID.
+inline bool boundIdentityTest(const QString &root) {
+  const auto first = root + "/identity-a.mypass";
+  const auto other = root + "/identity-b.mypass";
+  const QByteArray password = "identity-synthetic-test-only";
+  Session replacement;
+  CHECK(replacement.open(other.toUtf8()) == MYPASS_OK);
+  CHECK(replacement.call(MYPASS_CREATE, password).status == MYPASS_COMMITTED);
+  CHECK(replacement.lock() == MYPASS_OK && replacement.close() == MYPASS_OK);
+  Session bound;
+  CHECK(bound.open(first.toUtf8()) == MYPASS_OK);
+  CHECK(bound.call(MYPASS_CREATE, password).status == MYPASS_COMMITTED);
+  CHECK(bound.lock() == MYPASS_OK);
+  CHECK(QFile::rename(first, first + ".saved"));
+  CHECK(QFile::rename(other, first));
+  CHECK(bound.call(MYPASS_UNLOCK, password).status == MYPASS_CONFLICT);
+  CHECK(bound.close() == MYPASS_OK);
+  return true;
+}
+
+inline bool uiTest(Window &w) {
+  w.resize(510, 420);
+  w.show();
+  auto button = [&](const char *n) { return w.findChild<QPushButton *>(n); };
+  auto pw = w.findChild<QLineEdit *>("password");
+  auto tree = w.findChild<QTreeWidget *>();
+  auto tabs = w.findChild<QTabBar *>();
+  auto wait = [&] {
+    QElapsedTimer elapsed;
+    elapsed.start();
+    do {
+      QCoreApplication::processEvents();
+      QThread::msleep(2);
+    } while (!w.settled() && elapsed.elapsed() < 65000);
+    QCoreApplication::processEvents();
+    qInfo() << "view" << w.message();
+    return w.settled();
+  };
+  CHECK(wait() && pw && tree && tabs);
+  pw->setText("synthetic-view-only-passphrase");
+  auto confirmation = w.findChild<QLineEdit *>("confirmation");
+  CHECK(confirmation && confirmation->isVisible());
+  confirmation->setText("synthetic-view-only-passphrase");
+  button("enter")->click();
+  CHECK(wait() && button("new")->isEnabled() && pw->text().isEmpty() &&
+        confirmation->text().isEmpty());
+  bool edited = false;
+  auto fill = [&](bool editing) {
+    QTimer::singleShot(0, &w, [&, editing] {
+      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog)
+        return;
+      auto name = dialog->findChild<QLineEdit *>();
+      auto body = dialog->findChild<QPlainTextEdit *>();
+      if (!name || !body) {
+        dialog->reject();
+        return;
+      }
+      if (editing)
+        edited = name->text() == "UI note" &&
+                 body->toPlainText() == "Synthetic body";
+      name->setText(editing ? "UI updated" : "UI note");
+      body->setPlainText("Synthetic body");
+      dialog->accept();
+    });
+  };
+  fill(false);
+  button("new")->click();
+  CHECK(wait() && tree->topLevelItemCount() == 1);
+  tree->setCurrentItem(tree->topLevelItem(0));
+  // The editor opens only after the explicit read reply has arrived.
+  QTimer watcher;
+  QObject::connect(&watcher, &QTimer::timeout, &w, [&] {
+    if (QApplication::activeModalWidget()) {
+      watcher.stop();
+      fill(true);
+    }
+  });
+  watcher.start(5);
+  button("edit")->click();
+  CHECK(wait() && edited && tree->topLevelItemCount() == 1);
+  tree->setCurrentItem(tree->topLevelItem(0));
+  button("move")->click();
+  CHECK(wait() && tree->topLevelItemCount() == 0);
+  tabs->setCurrentIndex(1);
+  CHECK(wait() && tree->topLevelItemCount() == 1);
+  button("lock")->click();
+  CHECK(tree->topLevelItemCount() == 0 && wait() && pw->isVisible() &&
+        button("enter")->isEnabled());
+  pw->setText("synthetic-view-only-passphrase");
+  button("enter")->click();
+  CHECK(wait() && tree->topLevelItemCount() == 0 && tabs->isEnabled());
+  tabs->setCurrentIndex(1);
+  CHECK(wait() && tree->topLevelItemCount() == 1);
+  tree->setCurrentItem(tree->topLevelItem(0));
+  button("move")->click();
+  CHECK(wait() && tree->topLevelItemCount() == 0);
+  tabs->setCurrentIndex(0);
+  CHECK(wait() && tree->topLevelItemCount() == 1);
+  // The actual product UI reserves the sidecar before submitting. This
+  // validly framed but oversized note is rejected by core item validation.
+  QTimer::singleShot(0, &w, [&] {
+    auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+    if (!dialog)
+      return;
+    auto name = dialog->findChild<QLineEdit *>();
+    auto body = dialog->findChild<QPlainTextEdit *>();
+    if (!name || !body) {
+      dialog->reject();
+      return;
+    }
+    name->setText("Synthetic denied note");
+    body->setPlainText(QString(65537, QChar('a')));
+    dialog->accept();
+  });
+  button("new")->click();
+  CHECK(wait() && button("enter")->isEnabled() && !button("resolve")->isVisible());
+  pw->setText("synthetic-view-only-passphrase");
+  button("enter")->click();
+  CHECK(wait() && tree->topLevelItemCount() == 1 && button("new")->isEnabled());
+  button("lock")->click();
+  CHECK(wait() && w.message() == "Locked");
+  qInfo() << "PASS offscreen Qt create, add, edit, trash, lock, unlock, "
+             "restore, rejected write and relock";
+  return true;
+}
+// Production controller and actual core share the same private slot, while
+// the UI coordinator has its own inode. No production user data is selected.
+inline bool productPathTest(const QString &root) {
+  auto xdg = QFile::encodeName(root + "/xdg");
+  CHECK(qputenv("XDG_DATA_HOME", xdg));
+  CHECK(QDir().mkdir(QString::fromLocal8Bit(xdg)));
+  CHECK(chmod(xdg.constData(), 0700) == 0);
+  auto location = std::make_unique<VaultDir>("personal");
+  const auto path = location->path();
+  {
+    Window w(std::move(location));
+    CHECK(uiTest(w));
+    VaultDir other("personal");
+    Id origin{};
+    PendingWrite p{};
+    CHECK(other.inspect() == Presence::Existing);
+    CHECK(!other.prepare(false, origin, p)); // Same UI slot, not a core lock.
+  }
+  VaultDir reopened("personal");
+  Id origin{};
+  PendingWrite p{};
+  CHECK(reopened.prepare(false, origin, p) && origin != Id{} && p.id == Id{});
+  CHECK(reopened.check(false));
+  Session s;
+  const QByteArray password = "synthetic-view-only-passphrase";
+  CHECK(s.open(path) == MYPASS_OK && s.call(MYPASS_UNLOCK, password).status == MYPASS_OK);
+  const auto proof = s.call(MYPASS_RECONCILE,
+      QByteArray(reinterpret_cast<const char *>(origin.data()), 16));
+  CHECK(receiptMatches({MYPASS_CREATE, origin, {}}, proof));
+  const auto list = s.call(MYPASS_LIVE);
+  QList<Row> rows;
+  CHECK(list.status == MYPASS_OK && parseList(list.payload.bytes, false, rows) &&
+        rows.size() == 1);
+  PendingWrite rejected{};
+  s.beforeWrite = [&](int op, Id id, Id target) {
+    rejected = {op, id, target};
+    return reopened.reserve(rejected);
+  };
+  // A real invalid wire submit is rejected before admission. The coordinator
+  // owns only its sidecar: the original encrypted vault is not touched.
+  const auto denial = s.call(MYPASS_INSERT, "not-json");
+  s.beforeWrite = {};
+  CHECK(denial.status == MYPASS_INVALID && denial.definitelyNotCommitted &&
+        rejected.id != Id{});
+  CHECK(reopened.rejected(rejected, denial));
+  PendingWrite none{};
+  Id sameOrigin{};
+  CHECK(reopened.prepare(false, sameOrigin, none) &&
+        sameOrigin == origin && none.id == Id{});
+  const auto after = s.call(MYPASS_LIVE);
+  CHECK(after.status == MYPASS_OK && parseList(after.payload.bytes, false, rows) &&
+        rows.size() == 1);
+  CHECK(s.lock() == MYPASS_OK && s.close() == MYPASS_OK);
+  qInfo() << "PASS product VaultDir create, lock/reopen, origin, exclusive UI "
+             "coordinator, actual rejected submit and intact history";
+  return true;
+}
+#undef CHECK
+} // namespace mp
