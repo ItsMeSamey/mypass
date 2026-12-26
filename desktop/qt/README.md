@@ -1,6 +1,6 @@
 # MyPass for Linux
 
-The Qt Widgets client supports local secure notes, ID search, Trash and restore. Choose Personal or Work, then explicitly create or unlock the selected vault. No file arguments, browser integration, credential providers or synchronization are enabled.
+The Qt Widgets client supports local secure notes and independent login entries (including multiple logins for the same site), explicit masked password reveal, ID search, Trash and restore. Site and username are descriptive only; nothing is autofilled, copied automatically, or contacted. Unlock and explicitly open an ID to edit its current revision. Passwords are masked by default, reveal only while held and for at most five seconds, and are cleared on dialog closure or lock. Qt UI memory wiping is best-effort; do not use the unqualified client with real credentials. Choose Personal or Work, then explicitly create or unlock the selected vault. No file arguments, browser integration, credential providers or synchronization are enabled.
 
 Storage is under `$XDG_DATA_HOME/mypass/{personal,work}/`, falling back to `$HOME/.local/share/mypass/`. Keep the entire private directory together. The origin and pending records identify durable operations. Never remove those records to bypass a failed receipt check. If a receipt is missing, keep the original vault and resolve the failure before editing.
 

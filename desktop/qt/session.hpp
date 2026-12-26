@@ -46,7 +46,7 @@ struct Answer {
   int status = MYPASS_INVALID;
   // Only an unadmitted request or an exact completed prepublication denial.
   bool definitelyNotCommitted = false;
-  Id durable{}, target{}, queried{};
+  Id durable{}, target{}, queried{}, readItem{}, readRevision{};
   quint64 deadline = 0;
   Buffer payload;
 };
@@ -231,14 +231,20 @@ public:
   int wait(const Pending &p, Lease &l, const std::atomic_bool *stop = nullptr) {
     unsigned pause = 1;
     for (;;) {
-      if ((stop && stop->load()) || mypass_local_v2_now_ms() >= p.deadline) {
+      if (stop && stop->load()) {
         cancel(p);
-        // The owning controller schedules one lock barrier after this return.
         return MYPASS_CANCELED;
       }
-      auto rc = poll(p, l);
+      // A ready terminal receipt can remain valid after the admission deadline.
+      // Poll once before deciding to cancel a still-pending request. Do not
+      // extend its wait or retry/publish anything after the deadline.
+      const auto rc = poll(p, l);
       if (rc != MYPASS_PENDING)
         return rc;
+      if (mypass_local_v2_now_ms() >= p.deadline) {
+        cancel(p);
+        return MYPASS_CANCELED;
+      }
       QThread::msleep(pause);
       pause = qMin(16u, pause * 2);
     }
@@ -261,6 +267,10 @@ public:
     a.durable = p.durable;
     if (op == MYPASS_RECONCILE && payload.size() == 16)
       a.queried = readId(payload.constData());
+    if (op == MYPASS_READ_LOCAL && payload.size() == 32) {
+      a.readItem = readId(payload.constData());
+      a.readRevision = readId(payload.constData() + 16);
+    }
     if ((op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_REPLACE) &&
         payload.size() >= 32)
       a.target = readId(payload.constData());
@@ -275,8 +285,7 @@ public:
       return a;
     }
     auto stale = [&] {
-      return p.expected != session || (stop && stop->load()) ||
-             mypass_local_v2_now_ms() >= p.deadline;
+      return p.expected != session || (stop && stop->load());
     };
     if (stale() || l.length < 36 || l.length > MYPASS_LOCAL_MAX_REQUEST + 64)
       return a;
@@ -302,7 +311,7 @@ public:
       a.status = code;
       // Current core reports TooLarge only before publication; a completed
       // Canceled is emitted only before publication or at the precommit fence.
-      // Poll/copy failure or a late/invalid reply never reaches this branch.
+      // Only an exact copied terminal error reaches this branch, even if late.
       a.definitelyNotCommitted =
           code == MYPASS_TOO_LARGE || code == MYPASS_CANCELED;
       return a;
@@ -310,6 +319,13 @@ public:
     if (code != (p.durable == Id{} ? MYPASS_OK : MYPASS_COMMITTED))
       return a;
     const bool promote = op == MYPASS_CREATE || op == MYPASS_UNLOCK;
+    const bool disclosure = op == MYPASS_LIVE || op == MYPASS_TRASH ||
+                            op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE;
+    // Rust Reply.deadline is nonzero only for promotion or successful
+    // disclosure. Keep exact nonpromotion COMMITTED receipts after a clock
+    // boundary; do not use a late promotion or display a late disclosure.
+    if ((promote || disclosure) && mypass_local_v2_now_ms() >= p.deadline)
+      return a;
     if (promote != (next != Id{}))
       return a;
     if (promote) {

@@ -24,6 +24,9 @@ struct Scenario {
   Id session{}, client{}, pending{}, item{4}, revision{5}, lease{};
   QByteArray reply;
   int op = 0;
+  quint64 now = 500, submittedDeadline = 0;
+  int expireOp = 0, cancellations = 0;
+  bool expireBeforePoll = false, expireAfterCopy = false;
   explicit Scenario(int error) : fault(error) {}
 };
 Scenario *run;
@@ -39,7 +42,7 @@ QByteArray asBytes(const Id &id) {
 }
 } // namespace
 extern "C" {
-uint64_t mypass_local_v2_now_ms() { return 500; }
+uint64_t mypass_local_v2_now_ms() { return run ? run->now : 500; }
 int32_t mypass_local_v2_open(const uint8_t *p, size_t n, uint8_t *c,
                              uint8_t *s) {
   auto &f = *run;
@@ -62,6 +65,7 @@ int32_t mypass_local_v2_submit(const uint8_t *c, const uint8_t *b, size_t n) {
           get(b + 18) == f.session);
   f.expected = get(b + 18);
   f.op = b[42];
+  f.submittedDeadline = qFromLittleEndian<quint64>(b + 34);
   Id durable = get(b + 43), promotion{};
   QByteArray data;
   int32_t code = MYPASS_OK;
@@ -96,6 +100,8 @@ int32_t mypass_local_v2_submit(const uint8_t *c, const uint8_t *b, size_t n) {
     REQUIRE(++f.writes == 1 && n == 91 && get(b + 59) == f.item);
     f.pending = durable;
     code = f.fault;
+    if (code == MYPASS_COMMITTED)
+      data = asBytes(durable) + asBytes(f.item) + asBytes(f.revision) + QByteArray(1, 0);
     break;
   case MYPASS_READ_LOCAL:
     data = note("NOT FOR DISPLAY", "SYNTHETIC ONLY");
@@ -133,6 +139,8 @@ int32_t mypass_local_v2_submit(const uint8_t *c, const uint8_t *b, size_t n) {
     f.revoked = true;
   if (promotion != Id{})
     f.session = promotion;
+  if (f.expireOp == f.op && f.expireBeforePoll)
+    f.now = f.submittedDeadline;
   return MYPASS_OK;
 }
 int32_t mypass_local_v2_poll(const uint8_t *c, const uint8_t *expected,
@@ -169,6 +177,8 @@ int32_t mypass_local_v2_reply_copy(const uint8_t *l, uint8_t *b, size_t n) {
       return MYPASS_LOCKED;
     }
   }
+  if (f.expireOp == f.op && f.expireAfterCopy)
+    f.now = f.submittedDeadline;
   return MYPASS_OK;
 }
 int32_t mypass_local_v2_reply_free(const uint8_t *l) {
@@ -181,6 +191,7 @@ int32_t mypass_local_v2_reply_free(const uint8_t *l) {
 }
 int32_t mypass_local_v2_cancel(const uint8_t *, const uint8_t *,
                                const uint8_t *) {
+  ++run->cancellations;
   return MYPASS_CANCELED;
 }
 int32_t mypass_local_v2_lock_exact(const uint8_t *c, const uint8_t *,
@@ -301,6 +312,49 @@ static void exercise(Scenario &f, bool reading) {
   }
   REQUIRE(f.opens == f.closes && f.leases == f.frees && !f.owned);
 }
+// Deterministic synthetic lease timing only. Actual linked core checks
+// its own generation/deadline; this verifies the Qt admission interpretation.
+static void deadlineReceipts() {
+  auto exerciseTerminal = [](int op, int code, bool beforePoll) {
+    Scenario f(code);
+    run = &f;
+    Session s;
+    REQUIRE(s.open("/synthetic/test-only") == MYPASS_OK);
+    if (op != MYPASS_CREATE)
+      REQUIRE(s.call(MYPASS_CREATE, "synthetic-only").status == MYPASS_COMMITTED);
+    const auto old = s.current();
+    f.expireOp = op;
+    f.expireBeforePoll = beforePoll;
+    f.expireAfterCopy = !beforePoll;
+    QByteArray input;
+    if (op == MYPASS_CREATE)
+      input = "synthetic-only";
+    else if (op == MYPASS_RECONCILE)
+      input = asBytes(f.origin);
+    else
+      input = asBytes(f.item) + asBytes(f.revision);
+    auto result = s.call(op, input);
+    if (op == MYPASS_DELETE && code == MYPASS_COMMITTED) {
+      REQUIRE(result.status == MYPASS_COMMITTED && result.payload.bytes.size() == 49 &&
+              readId(result.payload.bytes.constData()) == result.durable);
+    } else if (op == MYPASS_DELETE && code < 0) {
+      REQUIRE(result.status == code && result.definitelyNotCommitted &&
+              result.payload.bytes.isEmpty());
+    } else {
+      REQUIRE(result.status < 0 && result.payload.bytes.isEmpty() && s.current() == old);
+    }
+    REQUIRE(f.now == f.submittedDeadline && f.cancellations == 0 &&
+            f.leases == f.frees && !f.owned);
+    REQUIRE(s.close() == MYPASS_OK);
+  };
+  exerciseTerminal(MYPASS_DELETE, MYPASS_COMMITTED, true);
+  exerciseTerminal(MYPASS_DELETE, MYPASS_COMMITTED, false);
+  exerciseTerminal(MYPASS_DELETE, MYPASS_TOO_LARGE, false);
+  exerciseTerminal(MYPASS_READ_LOCAL, MYPASS_OK, false);
+  exerciseTerminal(MYPASS_RECONCILE, MYPASS_OK, false);
+  exerciseTerminal(MYPASS_CREATE, MYPASS_COMMITTED, false);
+  qInfo("PASS synthetic exact late terminal receipts and expired disclosures");
+}
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
   REQUIRE(app.platformName() == "offscreen");
@@ -340,5 +394,6 @@ int main(int argc, char **argv) {
   Scenario stale(MYPASS_UNCERTAIN);
   stale.creation = stale.lateReceipt = true;
   exercise(stale, false);
+  deadlineReceipts();
   qInfo("PASS synthetic revocation, identity and receipt scenarios");
 }

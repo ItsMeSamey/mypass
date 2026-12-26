@@ -1,5 +1,6 @@
 #pragma once
 #include "../window.hpp"
+#include <QSet>
 namespace mp {
 #define CHECK(expr)                                                            \
   do {                                                                         \
@@ -224,10 +225,125 @@ inline bool uiTest(Window &w) {
   pw->setText("synthetic-view-only-passphrase");
   button("enter")->click();
   CHECK(wait() && tree->topLevelItemCount() == 1 && button("new")->isEnabled());
+  auto ids = [&] {
+    QSet<QString> result;
+    for (int i = 0; i < tree->topLevelItemCount(); ++i)
+      result.insert(tree->topLevelItem(i)->text(0));
+    return result;
+  };
+  auto find = [&](const QString &id) -> QTreeWidgetItem * {
+    for (int i = 0; i < tree->topLevelItemCount(); ++i)
+      if (tree->topLevelItem(i)->text(0) == id)
+        return tree->topLevelItem(i);
+    return nullptr;
+  };
+  const auto initial = ids();
+  CHECK(button("newLogin") && button("newLogin")->isEnabled());
+  QString first, second;
+  bool revealed = false;
+  auto addLogin = [&](const QString &name, const QString &secret, QString &id) {
+    const auto before = ids();
+    bool filled = false;
+    QTimer::singleShot(0, &w, [&] {
+      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog || dialog->objectName() != "loginEditor")
+        return;
+      auto title = dialog->findChild<QLineEdit *>("loginTitle");
+      auto site = dialog->findChild<QLineEdit *>("loginOrigin");
+      auto user = dialog->findChild<QLineEdit *>("loginUsername");
+      auto pass = dialog->findChild<QLineEdit *>("loginPassword");
+      auto reveal = dialog->findChild<QPushButton *>("loginReveal");
+      auto shownText = dialog->findChild<QLabel *>("loginRevealedPassword");
+      auto actions = dialog->findChild<QDialogButtonBox *>();
+      if (!title || !site || !user || !pass || !reveal || !shownText || !actions) {
+        dialog->reject();
+        return;
+      }
+      title->setText("Synthetic login");
+      site->setText("https://example.invalid");
+      user->setText(name);
+      pass->setText(secret);
+      const bool masked = pass->echoMode() == QLineEdit::Password &&
+                          !shownText->isVisible() && shownText->text().isEmpty();
+      QMetaObject::invokeMethod(reveal, "pressed");
+      const bool shown = shownText->isVisible() && shownText->text() == secret &&
+                         shownText->textInteractionFlags() == Qt::NoTextInteraction &&
+                         pass->echoMode() == QLineEdit::Password;
+      QMetaObject::invokeMethod(reveal, "released");
+      revealed = revealed || (masked && shown && !shownText->isVisible() &&
+                               shownText->text().isEmpty());
+      filled = masked && pass->echoMode() == QLineEdit::Password;
+      actions->button(QDialogButtonBox::Save)->click();
+    });
+    button("newLogin")->click();
+    if (!wait() || !filled)
+      return false;
+    const auto added = ids() - before;
+    if (added.size() != 1)
+      return false;
+    id = *added.begin();
+    return true;
+  };
+  CHECK(addLogin("synthetic-one", "test-only-password-one", first));
+  CHECK(addLogin("synthetic-two", "test-only-password-two", second));
+  CHECK(revealed && first != second && !initial.contains(first) &&
+        !initial.contains(second) && ids().size() == 3);
+  bool editedLogin = false, lockRemasked = false;
+  auto openLogin = [&](const QString &id, const QString &name,
+                       const QString &before, bool lockDuringReveal) {
+    auto row = find(id);
+    if (!row)
+      return false;
+    tree->setCurrentItem(row);
+    QTimer waiter;
+    QObject::connect(&waiter, &QTimer::timeout, &w, [&] {
+      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog || dialog->objectName() != "loginEditor")
+        return;
+      waiter.stop();
+      auto site = dialog->findChild<QLineEdit *>("loginOrigin");
+      auto user = dialog->findChild<QLineEdit *>("loginUsername");
+      auto pass = dialog->findChild<QLineEdit *>("loginPassword");
+      auto reveal = dialog->findChild<QPushButton *>("loginReveal");
+      auto shownText = dialog->findChild<QLabel *>("loginRevealedPassword");
+      auto actions = dialog->findChild<QDialogButtonBox *>();
+      if (!site || !user || !pass || !reveal || !shownText || !actions ||
+          site->text() != "https://example.invalid" || user->text() != name ||
+          pass->text() != before || pass->echoMode() != QLineEdit::Password) {
+        dialog->reject();
+        return;
+      }
+      if (lockDuringReveal) {
+        pass->setText("must-not-commit");
+        QMetaObject::invokeMethod(reveal, "pressed");
+        const bool shown = shownText->isVisible() && shownText->text() == "must-not-commit";
+        button("lock")->click();
+        lockRemasked = shown && pass->echoMode() == QLineEdit::Password &&
+                       !shownText->isVisible() && shownText->text().isEmpty();
+      } else {
+        pass->setText("test-only-password-updated");
+        editedLogin = true;
+        actions->button(QDialogButtonBox::Save)->click();
+      }
+    });
+    waiter.start(5);
+    button("edit")->click();
+    const bool settled = wait();
+    waiter.stop();
+    return settled;
+  };
+  CHECK(openLogin(first, "synthetic-one", "test-only-password-one", false) &&
+        editedLogin && ids().contains(first) && ids().contains(second));
+  CHECK(openLogin(second, "synthetic-two", "test-only-password-two", true) &&
+        lockRemasked && tree->topLevelItemCount() == 0 && pw->isVisible() &&
+        !button("newLogin")->isEnabled());
+  pw->setText("synthetic-view-only-passphrase");
+  button("enter")->click();
+  CHECK(wait() && ids().size() == 3 && ids().contains(first) && ids().contains(second));
   button("lock")->click();
   CHECK(wait() && w.message() == "Locked");
   qInfo() << "PASS offscreen Qt create, add, edit, trash, lock, unlock, "
-             "restore, rejected write and relock";
+             "restore, rejected write, same-site login identities, masked reveal, locked draft and relock";
   return true;
 }
 // Production controller and actual core share the same private slot, while
@@ -262,7 +378,31 @@ inline bool productPathTest(const QString &root) {
   const auto list = s.call(MYPASS_LIVE);
   QList<Row> rows;
   CHECK(list.status == MYPASS_OK && parseList(list.payload.bytes, false, rows) &&
-        rows.size() == 1);
+        rows.size() == 3);
+  int matchingNote = 0;
+  QSet<QString> matchingLogins;
+  for (const auto &row : rows) {
+    auto item = s.call(MYPASS_READ_LOCAL, reference(row.ref));
+    CHECK(item.status == MYPASS_OK);
+    {
+      const auto obj = QJsonDocument::fromJson(item.payload.bytes).object();
+      const auto login = obj.value("login").toObject();
+      if (!login.isEmpty()) {
+        CHECK(login.value("origin").toString() == "https://example.invalid");
+        const auto name = login.value("username").toString();
+        const auto secret = login.value("password").toString();
+        CHECK(!matchingLogins.contains(name));
+        CHECK((name == "synthetic-one" && secret == "test-only-password-updated") ||
+              (name == "synthetic-two" && secret == "test-only-password-two"));
+        matchingLogins.insert(name);
+      } else {
+        CHECK(obj.value("secure_note").toObject().value("title") == "UI updated");
+        ++matchingNote;
+      }
+    }
+    wipe(item.payload.bytes);
+  }
+  CHECK(matchingNote == 1 && matchingLogins.size() == 2);
   PendingWrite rejected{};
   s.beforeWrite = [&](int op, Id id, Id target) {
     rejected = {op, id, target};
@@ -281,7 +421,7 @@ inline bool productPathTest(const QString &root) {
         sameOrigin == origin && none.id == Id{});
   const auto after = s.call(MYPASS_LIVE);
   CHECK(after.status == MYPASS_OK && parseList(after.payload.bytes, false, rows) &&
-        rows.size() == 1);
+        rows.size() == 3);
   CHECK(s.lock() == MYPASS_OK && s.close() == MYPASS_OK);
   qInfo() << "PASS product VaultDir create, lock/reopen, origin, exclusive UI "
              "coordinator, actual rejected submit and intact history";

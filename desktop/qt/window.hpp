@@ -13,6 +13,62 @@ inline QByteArray note(const QString &title, const QString &body) {
                           QJsonObject{{"title", title}, {"body", body}}}})
       .toJson(QJsonDocument::Compact);
 }
+inline void wipeText(QString &text) {
+  if (!text.isEmpty() && text.isDetached()) {
+    volatile char *p = reinterpret_cast<volatile char *>(text.data());
+    for (qsizetype i = 0; i < text.size() * qsizetype(sizeof(QChar)); ++i)
+      p[i] = 0;
+  }
+  text.clear();
+}
+struct LoginData {
+  QString title, origin, username, password;
+  LoginData() = default;
+  LoginData(const LoginData &) = delete;
+  LoginData &operator=(const LoginData &) = delete;
+  ~LoginData() {
+    for (auto *field : {&title, &origin, &username, &password})
+      wipeText(*field);
+  }
+  bool same(const LoginData &other) const {
+    return title == other.title && origin == other.origin &&
+           username == other.username && password == other.password;
+  }
+  bool valid() const {
+    auto fits = [](const QString &s, qsizetype limit) {
+      Buffer b;
+      b.bytes = s.toUtf8();
+      return b.bytes.size() <= limit;
+    };
+    return !title.trimmed().isEmpty() && !password.isEmpty() &&
+           fits(title, 512) && fits(origin, 2048) && fits(username, 1024) &&
+           fits(password, 4096);
+  }
+  QByteArray encoded() const {
+    return QJsonDocument(QJsonObject{{"login", QJsonObject{
+        {"title", title}, {"origin", origin}, {"username", username},
+        {"password", password}}}}).toJson(QJsonDocument::Compact);
+  }
+};
+// No password clipboard action, including while an explicit reveal is held.
+class SecretLineEdit final : public QLineEdit {
+public:
+  explicit SecretLineEdit(const QString &initial) : QLineEdit(initial) {
+    setEchoMode(QLineEdit::Password);
+    setDragEnabled(false);
+    setContextMenuPolicy(Qt::NoContextMenu);
+    setInputMethodHints(Qt::ImhHiddenText | Qt::ImhNoPredictiveText |
+                        Qt::ImhSensitiveData);
+  }
+protected:
+  void keyPressEvent(QKeyEvent *event) override {
+    if (event->matches(QKeySequence::Copy) || event->matches(QKeySequence::Cut)) {
+      event->accept();
+      return;
+    }
+    QLineEdit::keyPressEvent(event);
+  }
+};
 inline bool receiptMatches(const PendingWrite &w, const Answer &a) {
   const auto &b = a.payload.bytes;
   if (w.id == Id{} || a.queried != w.id || a.status != MYPASS_OK)
@@ -58,13 +114,21 @@ class Window final : public QWidget {
   QLineEdit password, confirmation, search;
   QLabel status;
   QPushButton enter{"&Create vault"}, lock{"&Lock"}, add{"&New note…"},
-      edit{"&Edit note…"}, move{"Move to &Trash"}, resolve{"Check receipt"};
+      addLogin{"New &login…"}, edit{"&Open entry…"}, move{"Move to &Trash"}, resolve{"Check receipt"};
   QTabBar tabs;
   QTreeWidget tree;
   QPointer<QDialog> editor;
   int index() const {
     auto item = tree.currentItem();
     return item && !item->isHidden() ? item->data(0, Qt::UserRole).toInt() : -1;
+  }
+  bool selectedRef(const Ref &expected) const {
+    const auto i = index();
+    return active && !busy && !recovering() && !failed && !stop &&
+           tabs.currentIndex() == 0 && expected.id != Id{} &&
+           expected.revision != Id{} && i >= 0 && i < rows.size() &&
+           !rows.at(i).conflict && rows.at(i).ref.id == expected.id &&
+           rows.at(i).ref.revision == expected.revision;
   }
   void controls() {
     const bool authenticated = active && !busy && !failed;
@@ -86,6 +150,7 @@ class Window final : public QWidget {
     tree.setEnabled(ready);
     search.setEnabled(ready);
     add.setEnabled(ready && !trash);
+    addLogin.setEnabled(ready && !trash);
     edit.setEnabled(ready && !trash && selected);
     move.setText(trash ? "&Restore" : "&Move to Trash");
     move.setEnabled(ready && selected);
@@ -110,7 +175,7 @@ class Window final : public QWidget {
         status.setText("No matching entry IDs.");
       else
         status.setText(
-            QString("%1 entries · Titles stay hidden until you open a note.")
+            QString("%1 entries · Titles stay hidden until you open an entry.")
                 .arg(visible));
     }
     controls();
@@ -194,8 +259,9 @@ class Window final : public QWidget {
         },
         Qt::QueuedConnection);
   }
-  void editNote(bool fresh, QString title = {}, QString body = {}) {
-    if (!active || recovering() || busy || (!fresh && index() < 0))
+  void editNote(bool fresh, QString title = {}, QString body = {},
+                Ref expected = {}) {
+    if (!active || recovering() || busy || (!fresh && !selectedRef(expected)))
       return;
     const int selected = index();
     const auto epoch = generation;
@@ -222,7 +288,8 @@ class Window final : public QWidget {
     dialog.resize(420, 300);
     bool ok = dialog.exec() == QDialog::Accepted;
     editor = nullptr;
-    if (!ok || !active || epoch != generation || selected != index())
+    if (!ok || !active || epoch != generation || selected != index() ||
+        (!fresh && !selectedRef(expected)))
       return;
     if (name.text().trimmed().isEmpty()) {
       status.setText("A title is required.");
@@ -232,7 +299,128 @@ class Window final : public QWidget {
       return;
     auto data = note(name.text(), text.toPlainText());
     if (!fresh)
-      data.prepend(reference(rows.at(selected).ref));
+      data.prepend(reference(expected));
+    request(fresh ? MYPASS_INSERT : MYPASS_REPLACE, std::move(data));
+  }
+  void editLogin(bool fresh, LoginData &original, Ref expected = {}) {
+    if (!active || recovering() || busy || failed || stop ||
+        tabs.currentIndex() != 0 || (!fresh && !selectedRef(expected)))
+      return;
+    const auto epoch = generation;
+    auto current = [&] {
+      return active && !busy && !recovering() && !failed && !stop &&
+             epoch == generation && tabs.currentIndex() == 0 &&
+             (fresh || selectedRef(expected));
+    };
+    QDialog dialog(this);
+    editor = &dialog;
+    dialog.setWindowTitle(fresh ? "New login" : "Edit login");
+    dialog.setObjectName("loginEditor");
+    QFormLayout layout(&dialog);
+    QLineEdit title(original.title), origin(original.origin), user(original.username);
+    SecretLineEdit secret(original.password);
+    title.setObjectName("loginTitle");
+    origin.setObjectName("loginOrigin");
+    user.setObjectName("loginUsername");
+    secret.setObjectName("loginPassword");
+    title.setMaxLength(512);
+    origin.setMaxLength(2048);
+    user.setMaxLength(1024);
+    secret.setMaxLength(4096);
+    for (auto *field : {&title, &origin, &user}) {
+      field->setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
+      field->setDragEnabled(false);
+    }
+    origin.setPlaceholderText("Site or app (descriptive only)");
+    layout.addRow("&Title", &title);
+    layout.addRow("&Site / app", &origin);
+    layout.addRow("&Username", &user);
+    auto *passwordRow = new QHBoxLayout;
+    QPushButton reveal("Hold to reveal");
+    reveal.setObjectName("loginReveal");
+    reveal.setAutoDefault(false);
+    reveal.setAutoRepeat(false);
+    passwordRow->addWidget(&secret, 1);
+    passwordRow->addWidget(&reveal);
+    layout.addRow("&Password", passwordRow);
+    // Never switch the editable field to Normal: on some native platforms
+    // selecting revealed text would claim the primary clipboard. The temporary
+    // plain label cannot select, drag, open links, or copy the password.
+    QLabel revealed;
+    revealed.setObjectName("loginRevealedPassword");
+    revealed.setTextFormat(Qt::PlainText);
+    revealed.setTextInteractionFlags(Qt::NoTextInteraction);
+    revealed.setOpenExternalLinks(false);
+    revealed.setWordWrap(true);
+    revealed.setMaximumWidth(450);
+    revealed.hide();
+    layout.addRow(&revealed);
+    QTimer hide;
+    hide.setSingleShot(true);
+    hide.setInterval(5000);
+    auto mask = [&] {
+      hide.stop();
+      revealed.clear();
+      revealed.hide();
+    };
+    connect(&hide, &QTimer::timeout, &dialog, mask);
+    connect(&reveal, &QPushButton::released, &dialog, mask);
+    connect(&secret, &QLineEdit::textChanged, &dialog, [&](const QString &) { mask(); });
+    connect(&dialog, &QDialog::finished, &dialog, [&](int) { mask(); });
+    connect(&reveal, &QPushButton::pressed, &dialog, [&] {
+      if (current() && dialog.isActiveWindow()) {
+        revealed.setText(secret.text());
+        revealed.show();
+        hide.start();
+      }
+    });
+    QLabel warning;
+    warning.setWordWrap(true);
+    warning.setTextFormat(Qt::PlainText);
+    layout.addRow(&warning);
+    QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    layout.addRow(&buttons);
+    LoginData accepted;
+    auto capture = [&] {
+      accepted.title = title.text();
+      accepted.origin = origin.text();
+      accepted.username = user.text();
+      accepted.password = secret.text();
+    };
+    connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+      mask();
+      if (!current()) { dialog.reject(); return; }
+      capture();
+      if (!accepted.valid()) {
+        warning.setText("Enter a title and password within the supported UTF-8 limits.");
+        for (auto *field : {&accepted.title, &accepted.origin, &accepted.username,
+                            &accepted.password})
+          wipeText(*field);
+        return;
+      }
+      dialog.accept();
+    });
+    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    QShortcut lockEditor(QKeySequence("Ctrl+L"), &dialog);
+    connect(&lockEditor, &QShortcut::activated, this, [this] { seal(); });
+    connect(qApp, &QGuiApplication::applicationStateChanged, &dialog,
+            [&](Qt::ApplicationState state) {
+              if (state != Qt::ApplicationActive)
+                mask();
+            });
+    QTimer::singleShot(30000, &dialog, &QDialog::reject);
+    dialog.resize(500, 260);
+    const bool ok = dialog.exec() == QDialog::Accepted;
+    mask();
+    for (auto *field : {&title, &origin, &user, static_cast<QLineEdit *>(&secret)})
+      field->setText({});
+    editor = nullptr;
+    if (!ok || !current() || !accepted.valid() ||
+        (!fresh && accepted.same(original)))
+      return;
+    auto data = accepted.encoded();
+    if (!fresh)
+      data.prepend(reference(expected));
     request(fresh ? MYPASS_INSERT : MYPASS_REPLACE, std::move(data));
   }
   void receive(int op, Answer &a) {
@@ -246,7 +434,10 @@ class Window final : public QWidget {
       retire(true, a.status == MYPASS_MISSING);
       return;
     }
-    if (mypass_local_v2_now_ms() >= a.deadline) {
+    const bool expiringSuccess = op == MYPASS_CREATE || op == MYPASS_UNLOCK ||
+                                 op == MYPASS_LIVE || op == MYPASS_TRASH ||
+                                 op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE;
+    if (expiringSuccess && mypass_local_v2_now_ms() >= a.deadline) {
       wipe(a.payload.bytes);
       if (op == MYPASS_CREATE)
         requiresUnlock = true;
@@ -282,17 +473,51 @@ class Window final : public QWidget {
       showRows();
       return;
     case MYPASS_READ_LOCAL: {
-      controls();
-      auto value =
-          QJsonDocument::fromJson(b).object().value("secure_note").toObject();
-      if (!value.value("title").isString() || !value.value("body").isString()) {
-        status.setText("Only secure notes can be edited here.");
+      const Ref expected{a.readItem, a.readRevision};
+      if (!selectedRef(expected)) {
+        wipe(a.payload.bytes);
+        controls();
+        status.setText("Entry changed. Open it again.");
         return;
       }
-      auto name = value.value("title").toString();
-      auto body = value.value("body").toString();
+      controls();
+      LoginData login;
+      QString title, body;
+      bool isLogin = false, isNote = false;
+      {
+        QJsonParseError parse;
+        const auto doc = QJsonDocument::fromJson(b, &parse);
+        const auto object = doc.object();
+        if (parse.error == QJsonParseError::NoError && object.size() == 1) {
+          const auto value = object.value("login").toObject();
+          if (value.size() == 4 && value.value("title").isString() &&
+              value.value("origin").isString() && value.value("username").isString() &&
+              value.value("password").isString()) {
+            login.title = value.value("title").toString();
+            login.origin = value.value("origin").toString();
+            login.username = value.value("username").toString();
+            login.password = value.value("password").toString();
+            isLogin = login.valid();
+          } else {
+            const auto note = object.value("secure_note").toObject();
+            if (note.size() == 2 && note.value("title").isString() &&
+                note.value("body").isString()) {
+              title = note.value("title").toString();
+              body = note.value("body").toString();
+              isNote = true;
+            }
+          }
+        }
+      }
       wipe(a.payload.bytes);
-      editNote(false, name, body);
+      if (isLogin)
+        editLogin(false, login, expected);
+      else if (isNote)
+        editNote(false, title, body, expected);
+      else
+        status.setText("This entry type is not editable here.");
+      wipeText(title);
+      wipeText(body);
       return;
     }
     case MYPASS_RECONCILE:
@@ -534,6 +759,7 @@ private:
     enter.setObjectName("enter");
     lock.setObjectName("lock");
     add.setObjectName("new");
+    addLogin.setObjectName("newLogin");
     move.setObjectName("move");
     edit.setObjectName("edit");
     resolve.setObjectName("resolve");
@@ -550,6 +776,7 @@ private:
     root->addWidget(&tree, 1);
     auto row = new QHBoxLayout;
     row->addWidget(&add);
+    row->addWidget(&addLogin);
     row->addWidget(&edit);
     row->addWidget(&move);
     row->addStretch();
@@ -588,6 +815,10 @@ private:
             [this] { controls(); });
     connect(&search, &QLineEdit::textChanged, this, [this] { filter(); });
     connect(&add, &QPushButton::clicked, this, [this] { editNote(true); });
+    connect(&addLogin, &QPushButton::clicked, this, [this] {
+      LoginData login;
+      editLogin(true, login);
+    });
     connect(&edit, &QPushButton::clicked, this, [this] {
       if (index() >= 0)
         request(MYPASS_READ_LOCAL, reference(rows.at(index()).ref));
