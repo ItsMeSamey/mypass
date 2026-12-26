@@ -1,0 +1,68 @@
+#ifndef MYPASS_LOCAL_V2_H
+#define MYPASS_LOCAL_V2_H
+#include <stddef.h>
+#include <stdint.h>
+
+#define MYPASS_LOCAL_ABI_MAJOR 2
+#define MYPASS_LOCAL_HEADER_BYTES 59u
+#define MYPASS_LOCAL_MAX_REQUEST 524288u
+#define MYPASS_LOCAL_PASSKEY 0
+#define MYPASS_LOCAL_SSH 0
+#define MYPASS_LOCAL_TOTP 0
+#define MYPASS_LOCAL_SYNC 0
+enum mypass_local_op {
+    MYPASS_CREATE = 1, MYPASS_UNLOCK, MYPASS_LIVE, MYPASS_TRASH,
+    MYPASS_READ_LOCAL, MYPASS_INSERT, MYPASS_REPLACE, MYPASS_DELETE,
+    MYPASS_RESTORE, MYPASS_RECONCILE, MYPASS_BACKUP, MYPASS_MIGRATE_COPY
+};
+enum mypass_local_status {
+    MYPASS_OK = 0, MYPASS_PENDING = 1, MYPASS_COMMITTED = 2,
+    MYPASS_INVALID = -1, MYPASS_AUTHENTICATION = -2, MYPASS_UNAVAILABLE = -3,
+    MYPASS_IO = -4, MYPASS_TOO_LARGE = -5, MYPASS_CONFLICT = -6,
+    MYPASS_UNCERTAIN = -7, MYPASS_RANDOM = -8, MYPASS_LOCKED = -9,
+    MYPASS_MISSING = -10, MYPASS_CLOCK = -11, MYPASS_RESOURCE = -12,
+    MYPASS_CANCELED = -13, MYPASS_BUSY = -14, MYPASS_CLOSED = -15,
+    MYPASS_TOO_LATE = -16
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 0 succeeds, 1 means pending, negative values are errors.
+ * IDs are opaque spans of exactly 16 bytes. All spans are borrowed only
+ * for the call, non-null and disjoint. Outputs require writable memory.
+ * Consume outputs only on success. Caller owns and wipes its buffers.
+ * Request header (59 bytes, no padding): LE u16 major 2, admission ID16,
+ * expected session16, LE u64 deadline ms, opcode u8, durable operation ID16,
+ * then payload. The operation ID must be nonzero and distinct from admission
+ * for opcodes 1, 6, 7, 8, 9 and 12; all zero for every other opcode.
+ * Each session allows 4096 single-use admission IDs. Poll and cancel with
+ * the same expected session token and admission ID used for submit.
+ * Poll without a matching request returns MYPASS_MISSING. A successful poll
+ * transfers a lease. Release it exactly once with reply_free, even if copy
+ * fails. On a completed Conflict, Io or Uncertain reply, or such a failure
+ * copying a snapshot, release the lease. The prior session is locked. Use
+ * its token with a fresh admission to unlock, then reconcile the durable
+ * operation ID before deciding whether to retry. At the admission limit,
+ * lock_exact first to renew the challenge. A rejected submit is not an
+ * operation reply. It does not change session state.
+ * Revoked leases are free-only. Last 32 revoked IDs are free-only. Older IDs return MYPASS_MISSING. */
+int32_t mypass_local_v2_open(const uint8_t *path, size_t len,
+                             uint8_t *out_client16, uint8_t *out_session16);
+int32_t mypass_local_v2_submit(const uint8_t *client16, const uint8_t *request, size_t len);
+int32_t mypass_local_v2_cancel(const uint8_t *client16, const uint8_t *expected_session16,
+                               const uint8_t *admission16);
+int32_t mypass_local_v2_poll(const uint8_t *client16, const uint8_t *expected_session16,
+                             const uint8_t *admission16, uint8_t *out_reply_id16, size_t *out_len);
+int32_t mypass_local_v2_reply_copy(const uint8_t *reply_id16, uint8_t *out, size_t len);
+int32_t mypass_local_v2_reply_free(const uint8_t *reply_id16);
+int32_t mypass_local_v2_lock_exact(const uint8_t *client16, const uint8_t *session16,
+                                   uint8_t *out_new_locked16);
+int32_t mypass_local_v2_close_join(const uint8_t *client16);
+uint64_t mypass_local_v2_now_ms(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

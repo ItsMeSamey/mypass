@@ -1,0 +1,349 @@
+use crate::{
+    crypto::{Session, MAX_FILE, LEGACY_FILE}, history::{History, Change, Receipt},
+    storage, Error, Id, Result, token,
+};
+use serde::{Deserialize, Serialize};
+use std::{io::Cursor, path::Path};
+use zeroize::Zeroizing;
+use std::sync::Arc;
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    schema: u8,
+    vault: Id,
+    created_by: Id,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    migrated_by: Option<Id>,
+    history: History,
+}
+
+impl Document {
+    fn encrypt(&self, session: &Session) -> Result<Vec<u8>> {
+        let len = crate::history::serialized_size(self)?;
+        let mut buf = Zeroizing::new(Vec::new());
+        buf.try_reserve_exact(len).map_err(|_| Error::Resource)?;
+        buf.resize(len, 0u8);
+        let mut cursor = Cursor::new(&mut buf[..]);
+        serde_json::to_writer(&mut cursor, self).map_err(|_| Error::TooLarge)?;
+        let n = cursor.position() as usize;
+        session.seal(&mut buf[..n])
+    }
+}
+
+pub(crate) struct Engine {
+    session: Session,
+    document: Document,
+    committed: Arc<Vec<u8>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V1 {
+    schema: u8,
+    #[serde(deserialize_with = "legacy_rows")]
+    records: Vec<crate::model::Record>,
+}
+
+fn legacy_rows<'de, D: serde::Deserializer<'de>>(decoder: D)
+    -> std::result::Result<Vec<crate::model::Record>,D::Error> {
+    struct Rows;
+    impl<'de> serde::de::Visitor<'de> for Rows {
+        type Value = Vec<crate::model::Record>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded legacy rows")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self,mut seq:A)
+            -> std::result::Result<Self::Value,A::Error> {
+            let mut rows = Vec::new();
+            while let Some(row) = seq.next_element::<crate::model::Record>()? {
+                if rows.len() >= 4096 { return Err(serde::de::Error::custom("row limit")); }
+                rows.push(row);
+            }
+            Ok(rows)
+        }
+    }
+    decoder.deserialize_seq(Rows)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V2 {
+    schema: u8,
+    vault: Id,
+    created_by: Id,
+    history: History,
+}
+
+impl Engine {
+    pub fn id(&self) -> Id { self.document.vault }
+    pub fn history(&self) -> &History { &self.document.history }
+    pub fn create(path: &Path, pass: &[u8], request: Id,
+                  fence: impl FnOnce() -> Result<()>) -> Result<Self> {
+        if request == [0;16] { return Err(Error::Invalid); }
+        let session = Session::derive(pass, token()?)?;
+        let document = Document {
+            schema: 3, vault: token()?, created_by: request, migrated_by: None, history: History::new(),
+        };
+        let committed = document.encrypt(&session)?;
+        storage::write_guarded(path, None, &committed, fence)?;
+        Ok(Self { session, document, committed: Arc::new(committed) })
+    }
+    pub fn unlock(path: &Path, pass: &[u8], bound: Option<Id>) -> Result<Self> {
+        let committed = storage::read(path, MAX_FILE)?;
+        let (session, plain) = Session::open(pass, &committed)?;
+        let document: Document = serde_json::from_slice(&plain)
+            .map_err(|_| Error::Authentication)?;
+        if document.schema != 3 || document.vault == [0;16] ||
+            document.created_by == [0;16] || bound.is_some_and(|id| id != document.vault)
+            || document.history.receipt(document.created_by).is_some()
+            || document.migrated_by.is_some_and(|id| id == [0;16] ||
+                id == document.created_by || document.history.receipt(id).is_some()) {
+            return Err(Error::Authentication);
+        }
+        Ok(Self { session, document, committed: Arc::new(committed) })
+    }
+
+    // Snapshot migration only. Never changes the source or replaces any name.
+    pub fn migrate(source: &Path, dest: &Path, pass: &[u8], request: Id,
+                   fence: impl FnOnce() -> Result<()>) -> Result<()> {
+        if request == [0;16] || source == dest { return Err(Error::Invalid); }
+        let original = storage::read(source, LEGACY_FILE)?;
+        let (version, plain) = Session::legacy(pass, &original)?;
+        let doc = match version {
+            1 => {
+                let old: V1 = serde_json::from_slice(&plain).map_err(|_| Error::Authentication)?;
+                if old.schema != 1 { return Err(Error::Authentication); }
+                Document {
+                    schema: 3, vault: token()?, created_by: request, migrated_by: None,
+                    history: History::import_v1(old.records)?,
+                }
+            }
+            2 => {
+                let old: V2 = serde_json::from_slice(&plain).map_err(|_| Error::Authentication)?;
+                if old.schema != 2 || old.history.count() > 4096 || old.vault == [0;16] ||
+                    old.created_by == [0;16] || old.history.receipt(old.created_by).is_some() {
+                    return Err(Error::Authentication);
+                }
+                if old.created_by == request { return Err(Error::Conflict); }
+                Document {
+                    schema: 3, vault: old.vault, created_by: old.created_by,
+                    migrated_by: Some(request), history: old.history,
+                }
+            }
+            _ => return Err(Error::Authentication),
+        };
+        drop(plain);
+        if doc.history.receipt(request).is_some() { return Err(Error::Conflict); }
+        let session = Session::derive(pass,token()?)?;
+        let bytes = doc.encrypt(&session)?;
+        let check = session.decrypt(&bytes)?;
+        let decoded: Document = serde_json::from_slice(&check).map_err(|_| Error::Authentication)?;
+        if decoded.vault != doc.vault || decoded.schema != 3 ||
+            decoded.created_by != doc.created_by || decoded.migrated_by != doc.migrated_by ||
+            !decoded.history.identical(&doc.history) {
+            return Err(Error::Authentication);
+        }
+        drop(check);
+        drop(decoded);
+        storage::publish_snapshot(source,&original,dest,&bytes,fence)
+    }
+
+    fn publish(&mut self, path: &Path, next: Document,
+               fence: impl FnOnce() -> Result<()>) -> Result<()> {
+        let bytes = next.encrypt(&self.session)?;
+        storage::write_guarded(path, Some(self.committed.as_slice()), &bytes, fence)?;
+        self.document = next;
+        self.committed = Arc::new(bytes);
+        Ok(())
+    }
+
+    pub fn change(&mut self, path: &Path, request: Id, change: Change,
+                  fence: impl FnOnce() -> Result<()>) -> Result<Receipt> {
+        if request == self.document.created_by || Some(request) == self.document.migrated_by { return Err(Error::Conflict); }
+        let mut next = self.document.clone();
+        let duplicate = next.history.receipt(request).is_some();
+        let receipt = next.history.apply(request, change)?;
+        if duplicate {
+            fence()?;
+            storage::confirm(path, self.committed.as_slice())?;
+        } else {
+            self.publish(path, next, fence)?;
+        }
+        Ok(receipt)
+    }
+
+    pub fn receipt(&self, path: &Path, request: Id) -> Result<Option<Receipt>> {
+        storage::confirm(path, self.committed.as_slice())?;
+        if request == self.document.created_by || Some(request) == self.document.migrated_by { return Ok(None); }
+        self.history().receipt(request).map(Some).ok_or(Error::Missing)
+    }
+
+    // Private storage primitive. No transport or externally callable sync route.
+    #[allow(dead_code)]
+    fn commit_history(&mut self, path: &Path, incoming: &Self,
+                      fence: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.id() != incoming.id() ||
+            self.document.created_by != incoming.document.created_by {
+            return Err(Error::Conflict);
+        }
+        let mut next = self.document.clone();
+        next.history.merge(incoming.history())?;
+        if next.migrated_by.is_some_and(|id| next.history.receipt(id).is_some()) {
+            return Err(Error::Conflict);
+        }
+        self.publish(path, next, fence)
+    }
+
+    pub fn snapshot(&self) -> Arc<Vec<u8>> { self.committed.clone() }
+
+    pub fn backup(&self, source: &Path, destination: &Path, fence: impl FnOnce() -> Result<()>) -> Result<()> {
+        storage::backup(source, self.committed.as_slice(), destination, fence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{history::View,Item};
+    const PASS: &[u8] = b"synthetic test phrase";
+    fn note(text: &str) -> Item {
+        Item::SecureNote { title: "fixture".into(), body: text.into() }
+    }
+    fn allow() -> Result<()> { Ok(()) }
+
+    #[test]
+    fn zero_creation_request_never_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        assert!(matches!(Engine::create(&path, b"test", [0;16], allow), Err(Error::Invalid)));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn atomic_branch_union_and_recovery() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a");
+        let b = d.path().join("b");
+        let mut left = Engine::create(&a,PASS,[1;16],allow).unwrap();
+        let root = left.change(&a,[2;16],Change::Insert(note("synthetic")),allow).unwrap().item;
+        left.backup(&a,&b,allow).unwrap();
+        let mut right = Engine::unlock(&b,PASS,Some(left.id())).unwrap();
+        let deleted = left.change(&a,[3;16],Change::Delete(root),allow).unwrap();
+        let edited = right.change(&b,[4;16],Change::Replace(root,note("remote")),allow).unwrap();
+        let before = std::fs::read(&a).unwrap();
+        assert_eq!(left.commit_history(&a,&right,|| Err(Error::Canceled)),Err(Error::Canceled));
+        assert!(std::fs::read(&a).unwrap() == before);
+        assert_eq!(left.receipt(&a,[4;16]),Err(Error::Missing));
+        left.commit_history(&a,&right,allow).unwrap();
+        let mut reopened = Engine::unlock(&a,PASS,Some(left.id())).unwrap();
+        assert_eq!(reopened.receipt(&a,[1;16]),Ok(None));
+        assert_eq!(reopened.receipt(&a,[3;16]),Ok(Some(deleted)));
+        assert_eq!(reopened.receipt(&a,[4;16]),Ok(Some(edited)));
+        assert!(reopened.history().summaries(View::Trash)[0].conflict);
+        assert!(reopened.history().summaries(View::Live)[0].conflict);
+        let restored = reopened.change(&a,[5;16],Change::Restore(deleted.item),allow).unwrap();
+        assert!(reopened.history().reveal(restored.item).unwrap() == &note("synthetic"));
+        assert_eq!(left.receipt(&a,[4;16]),Err(Error::Conflict));
+    }
+
+    #[test]
+    fn reauth_binding_and_corruption() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a");
+        let e = Engine::create(&p,PASS,[1;16],allow).unwrap();
+        let mut wrong = e.id();
+        wrong[0] ^= 128;
+        for (pass,bound) in [(PASS,Some(wrong)),(b"wrong".as_slice(),None)] {
+            assert!(matches!(Engine::unlock(&p,pass,bound),Err(Error::Authentication)));
+        }
+        let mut bytes = std::fs::read(&p).unwrap();
+        bytes[48] ^= 1;
+        std::fs::write(&p,&bytes).unwrap();
+        assert!(matches!(Engine::unlock(&p,PASS,None),Err(Error::Authentication)));
+        bytes[6] = 1;
+        std::fs::write(&p,&bytes).unwrap();
+        assert!(matches!(Engine::unlock(&p,PASS,None),Err(Error::Authentication)));
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use crate::{model::Record, history::View, Item};
+    const PASS: &[u8] = b"synthetic migration fixture";
+    fn note() -> Item {
+        Item::SecureNote { title:"fixture".into(), body:"synthetic".into() }
+    }
+    fn legacy<T: Serialize>(source: &Path, version: u8, old: &T) -> Vec<u8> {
+        let mut bytes = Zeroizing::new(serde_json::to_vec(old).unwrap());
+        let key = Session::derive(PASS,[9;16]).unwrap();
+        let file = key.seal_version(&mut bytes,version).unwrap();
+        storage::write(source,None,&file).unwrap();
+        file
+    }
+
+    #[test]
+    fn deleted_v1_remains_deleted_and_can_be_restored() {
+        #[derive(Serialize)]
+        struct Old { schema:u8, records:Vec<Record> }
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("one");
+        let dest = d.path().join("three");
+        let old = Old { schema:1, records:vec![
+            Record { id:[1;16], deleted:Some(123), item:note() },
+            Record { id:[2;16], deleted:None, item:note() },
+        ] };
+        let before = legacy(&src,1,&old);
+        assert!(matches!(Engine::unlock(&src,PASS,None),Err(Error::Authentication)));
+        assert_eq!(Engine::migrate(&src,&dest,b"wrong",[3;16],|| Ok(())),Err(Error::Authentication));
+        assert!(!dest.exists());
+        Engine::migrate(&src,&dest,PASS,[3;16],|| {
+            assert_eq!(storage::write(&src,Some(&before),b"changed"),Err(Error::Busy));
+            assert_eq!(storage::write(&dest,None,b"other"),Err(Error::Busy));
+            Ok(())
+        }).unwrap();
+        assert!(std::fs::read(&src).unwrap() == before);
+        let mut e = Engine::unlock(&dest,PASS,None).unwrap();
+        assert_eq!(e.receipt(&dest,[3;16]),Ok(None));
+        let tomb = e.history().summaries(View::Trash)[0];
+        assert_eq!(tomb.item.id,[1;16]);
+        assert_eq!(tomb.deleted,Some(123));
+        assert_eq!(e.history().summaries(View::Live).len(),1);
+        let revived = e.change(&dest,[4;16],Change::Restore(tomb.item),|| Ok(())).unwrap();
+        assert!(e.history().reveal(revived.item).unwrap() == &note());
+    }
+
+    #[test]
+    fn v2_receipts_branches_no_clobber_and_precommit_cancel() {
+        #[derive(Serialize)]
+        struct Old { schema:u8, vault:Id, created_by:Id, history:History }
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("two");
+        let other = tempfile::tempdir().unwrap();
+        let dest = other.path().join("three");
+        let mut history = History::new();
+        let root = history.apply([2;16],Change::Insert(note())).unwrap();
+        history.apply([3;16],Change::Delete(root.item)).unwrap();
+        history.apply([4;16],Change::Replace(root.item,note())).unwrap();
+        let old = Old { schema:2, vault:[8;16], created_by:[1;16], history };
+        let before = legacy(&src,2,&old);
+        assert_eq!(Engine::migrate(&src,&dest,PASS,[5;16],|| Err(Error::Canceled)),Err(Error::Canceled));
+        assert!(!dest.exists());
+        Engine::migrate(&src,&dest,PASS,[5;16],|| {
+            assert_eq!(storage::write(&src,Some(&before),b"changed"),Err(Error::Busy));
+            assert_eq!(storage::write(&dest,None,b"other"),Err(Error::Busy));
+            Ok(())
+        }).unwrap();
+        let saved = std::fs::read(&dest).unwrap();
+        assert_eq!(saved[6],3);
+        assert!(saved[8..24] != before[8..24]);
+        assert_eq!(Engine::migrate(&src,&dest,PASS,[6;16],|| Ok(())),Err(Error::Conflict));
+        assert!(std::fs::read(&dest).unwrap() == saved);
+        assert!(std::fs::read(&src).unwrap() == before);
+        let e = Engine::unlock(&dest,PASS,Some(old.vault)).unwrap();
+        assert!(e.history().identical(&old.history));
+        assert_eq!(e.receipt(&dest,[5;16]),Ok(None));
+        assert_eq!(e.receipt(&dest,[2;16]),Ok(Some(root)));
+    }
+}

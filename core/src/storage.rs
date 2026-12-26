@@ -1,0 +1,423 @@
+//! Encrypted bytes only. Callers supply a stable path in a trusted private
+//! local directory. Every writer must use the same directory lock. Readers
+//! get a consistent inode from open even if a writer replaces the name.
+use crate::{Error, Result};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}},
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
+    read_open(path, max).map(|(_, bytes)| bytes)
+}
+
+fn read_open(path: &Path, max: usize) -> Result<(File, Vec<u8>)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|_| Error::Io)?;
+    let meta = file.metadata().map_err(|_| Error::Io)?;
+    if !meta.is_file() {
+        return Err(Error::Io);
+    }
+    if meta.len() > max as u64 {
+        return Err(Error::TooLarge);
+    }
+    // Bound even a file that grew after metadata().
+    let mut bytes = Vec::new();
+    (&file).take((max as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Io)?;
+    if bytes.len() > max {
+        return Err(Error::TooLarge);
+    }
+    Ok((file, bytes))
+}
+
+fn matching_file(path: &Path, expected: &[u8]) -> Result<File> {
+    match read_open(path, expected.len()) {
+        Ok((file, current)) if current == expected => Ok(file),
+        Ok(_) | Err(Error::TooLarge) => Err(Error::Conflict),
+        Err(err) => Err(err),
+    }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+fn open_directory(parent: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)
+        .map_err(|_| Error::Io)
+}
+
+fn try_lock(dir: File) -> Result<File> {
+    // SAFETY: dir owns a valid descriptor throughout this call. Closing
+    // it on drop releases the lock, including on early returns.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(dir);
+    }
+    Err(match io::Error::last_os_error().kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Error::Busy,
+        _ => Error::Io,
+    })
+}
+
+fn lock_directory(parent: &Path) -> Result<File> {
+    try_lock(open_directory(parent)?)
+}
+
+struct Staged {
+    path: PathBuf,
+    pending: bool,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if self.pending {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn write(path: &Path, expected: Option<&[u8]>, new: &[u8]) -> Result<()> {
+    write_guarded(path, expected, new, || Ok(()))
+}
+
+// Test-only, scoped to one synthetic path. No production fault controls.
+#[cfg(test)]
+pub(crate) static FAIL_NEXT_DIRECTORY_SYNC: std::sync::Mutex<Option<PathBuf>> =
+    std::sync::Mutex::new(None);
+
+/// The guard runs under the writer lock after staging and immediately before
+/// publication. Cancellation after this point cannot retract a published file.
+pub(crate) fn write_guarded(
+    path: &Path,
+    expected: Option<&[u8]>,
+    new: &[u8],
+    before_publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    #[cfg(test)]
+    {
+        let mut fault = FAIL_NEXT_DIRECTORY_SYNC.lock().unwrap();
+        if fault.as_deref() == Some(path) {
+            *fault = None;
+            drop(fault);
+            return commit(path, expected, new, before_publish,
+                |_| Err(io::Error::other("synthetic directory sync failure")));
+        }
+    }
+    commit(path, expected, new, before_publish, File::sync_all)
+}
+
+/// Keep the returned directory handle alive through the protected copy.
+pub(crate) fn current(path: &Path, expected: &[u8]) -> Result<File> {
+    path.file_name().ok_or(Error::Io)?;
+    let directory = lock_directory(parent_dir(path))?;
+    matching_file(path, expected)?;
+    Ok(directory)
+}
+
+/// Retain source exclusion through destination publication. Directory identity
+/// avoids taking a second lock on the same inode through a different path.
+pub(crate) fn backup(
+    path: &Path,
+    expected: &[u8],
+    dest: &Path,
+    guard: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    publish_snapshot(path, expected, dest, expected, guard)
+}
+
+/// Recheck the authenticated input and hold its lock through publication,
+/// destination sync and readback. Both locks are nonblocking. Two callers
+/// copying in opposite directions can return Busy, but never wait on each other.
+pub(crate) fn publish_snapshot(
+    path: &Path,
+    expected: &[u8],
+    dest: &Path,
+    bytes: &[u8],
+    guard: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let source = current(path, expected)?;
+    let target = open_directory(parent_dir(dest))?;
+    let a = source.metadata().map_err(|_| Error::Io)?;
+    let b = target.metadata().map_err(|_| Error::Io)?;
+    let locked_target;
+    let directory = if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+        &source
+    } else {
+        locked_target = try_lock(target)?;
+        &locked_target
+    };
+    publish(directory, dest, false, bytes, guard, File::sync_all)?;
+    matching_file(dest, bytes).map_err(|_| Error::Uncertain)?;
+    Ok(())
+}
+
+/// Confirm only the exact candidate ciphertext. Sync the same inode we
+/// compared and its directory while excluding all cooperating writers.
+pub(crate) fn confirm(path: &Path, expected: &[u8]) -> Result<()> {
+    path.file_name().ok_or(Error::Io)?;
+    let directory = lock_directory(parent_dir(path))?;
+    let file = matching_file(path, expected)?;
+    file.sync_all().map_err(|_| Error::Uncertain)?;
+    directory.sync_all().map_err(|_| Error::Uncertain)
+}
+
+fn commit(
+    path: &Path,
+    expected: Option<&[u8]>,
+    new: &[u8],
+    before_publish: impl FnOnce() -> Result<()>,
+    sync_dir: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<()> {
+    let directory = lock_directory(parent_dir(path))?;
+    if let Some(prior) = expected {
+        matching_file(path, prior)?;
+    }
+    publish(&directory, path, expected.is_some(), new, before_publish, sync_dir)
+}
+
+fn publish(
+    directory: &File,
+    path: &Path,
+    replace: bool,
+    new: &[u8],
+    before_publish: impl FnOnce() -> Result<()>,
+    sync_dir: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<()> {
+    let name = path.file_name().ok_or(Error::Io)?;
+    let parent = parent_dir(path);
+    let mut random = [0u8; 16];
+    getrandom::getrandom(&mut random).map_err(|_| Error::Random)?;
+    let tmp = parent.join(format!(".mypass-{:032x}.tmp", u128::from_le_bytes(random)));
+    if tmp.file_name() == Some(name) {
+        return Err(Error::Conflict);
+    }
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|_| Error::Io)?;
+    let mut staged = Staged {
+        path: tmp,
+        pending: true,
+    };
+    out.write_all(new).map_err(|_| Error::Io)?;
+    out.sync_all().map_err(|_| Error::Io)?;
+    drop(out);
+    before_publish()?;
+
+    if replace {
+        fs::rename(&staged.path, path).map_err(|_| Error::Io)?;
+    } else {
+        // Never replace an existing name, including a dangling symlink.
+        fs::hard_link(&staged.path, path).map_err(|err| match err.kind() {
+            io::ErrorKind::AlreadyExists => Error::Conflict,
+            _ => Error::Io,
+        })?;
+        fs::remove_file(&staged.path).map_err(|_| Error::Uncertain)?;
+    }
+    // The staged name no longer exists. Disable cleanup before unlocking.
+    staged.pending = false;
+    // Once published, failure means durability is unknown. Reopen the
+    // destination before deciding whether to retry.
+    sync_dir(directory).map_err(|_| Error::Uncertain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::unix::fs::{symlink, PermissionsExt},
+        sync::Barrier,
+        thread,
+    };
+
+    #[test]
+    fn publication_without_directory_sync_is_uncertain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        write(&path, None, b"original").unwrap();
+        let outcome = commit(&path, Some(b"original"), b"changed", || Ok(()),
+            |_| Err(io::Error::other("simulated directory sync failure")));
+        assert_eq!(outcome, Err(Error::Uncertain));
+        assert_eq!(read(&path, 8).unwrap(), b"changed");
+        assert_eq!(confirm(&path, b"original"), Err(Error::Conflict));
+        assert_eq!(confirm(&path, b"changed"), Ok(()));
+    }
+
+    #[test]
+    fn canceled_create_and_update_never_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let cancel = || Err(Error::Canceled);
+        assert_eq!(write_guarded(&path, None, b"first", cancel), Err(Error::Canceled));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        write_guarded(&path, None, b"first", || Ok(())).unwrap();
+        let result = write_guarded(&path, Some(b"first"), b"second", cancel);
+        assert_eq!(result, Err(Error::Canceled));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        confirm(&path, b"first").unwrap();
+    }
+
+    #[test]
+    fn confirmation_requires_exact_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let link = dir.path().join("link");
+        assert_eq!(confirm(&path, b"abc"), Err(Error::Io));
+        write(&path, None, b"abc").unwrap();
+        symlink(&path, &link).unwrap();
+        assert_eq!(confirm(&link, b"abc"), Err(Error::Io));
+        for wrong in [b"ab".as_slice(), b"abd", b"abcd"] {
+            assert_eq!(confirm(&path, wrong), Err(Error::Conflict));
+        }
+        write(&path, Some(b"abc"), b"xyz").unwrap();
+        assert_eq!(confirm(&path, b"abc"), Err(Error::Conflict));
+        confirm(&path, b"xyz").unwrap();
+    }
+
+    #[test]
+    fn precommit_failure_preserves_original_and_removes_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        write(&path, None, b"original").unwrap();
+        let failure = commit(&path, Some(b"original"), b"changed", || {
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+            assert_eq!(read(&path, 8).unwrap(), b"original");
+            Err(Error::Io)
+        }, File::sync_all);
+        assert!(matches!(failure, Err(Error::Io)));
+        assert_eq!(read(&path, 8).unwrap(), b"original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let mode = fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn concurrent_updates_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        write(&path, None, b"initial").unwrap();
+        let barrier = Barrier::new(2);
+        let update = |bytes: &[u8]| {
+            barrier.wait();
+            write(&path, Some(b"initial"), bytes)
+        };
+        thread::scope(|scope| {
+            let first = scope.spawn(|| update(b"a"));
+            let second = scope.spawn(|| update(b"longer value"));
+            let winner: &[u8] = match (first.join().unwrap(), second.join().unwrap()) {
+                (Ok(()), Err(Error::Conflict | Error::Busy)) => b"a",
+                (Err(Error::Conflict | Error::Busy), Ok(())) => b"longer value",
+                _ => panic!("expected exactly one successful update"),
+            };
+            assert_eq!(read(&path, 12).unwrap(), winner);
+        });
+    }
+
+    #[test]
+    fn held_lock_returns_busy_without_changing_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let dest = dir.path().join("copy");
+        write(&path, None, b"old").unwrap();
+        let held = current(&path, b"old").unwrap();
+        assert!(matches!(current(&path, b"old"), Err(Error::Busy)));
+        assert_eq!(confirm(&path, b"old"), Err(Error::Busy));
+        assert_eq!(write(&path, Some(b"old"), b"new"), Err(Error::Busy));
+        assert_eq!(backup(&path, b"old", &dest, || Ok(())), Err(Error::Busy));
+        assert_eq!(read(&path, 3).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(held);
+        write(&path, Some(b"old"), b"new").unwrap();
+        assert!(matches!(current(&path, b"old"), Err(Error::Conflict)));
+        assert_eq!(read(&path, 3).unwrap(), b"new");
+    }
+
+    #[test]
+    fn backup_handles_directory_alias_and_rejects_stale_or_existing_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let child = dir.path().join("child");
+        fs::create_dir(&child).unwrap();
+        let dest = child.join("../copy");
+        write(&path, None, b"new").unwrap();
+        assert_eq!(backup(&path, b"old", &dest, || Ok(())), Err(Error::Conflict));
+        assert!(!dest.exists());
+        backup(&path, b"new", &dest, || Ok(())).unwrap();
+        write(&path, Some(b"new"), b"next").unwrap();
+        assert_eq!(backup(&path, b"next", &dest, || Ok(())), Err(Error::Conflict));
+        assert_eq!(read(&dest, 4).unwrap(), b"new");
+    }
+
+    #[test]
+    fn backup_holds_both_directories_and_releases_on_cancel() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let path = src_dir.path().join("vault");
+        let dest = dst_dir.path().join("copy");
+        write(&path, None, b"old").unwrap();
+        let held = lock_directory(dst_dir.path()).unwrap();
+        assert_eq!(backup(&path, b"old", &dest, || Ok(())), Err(Error::Busy));
+        drop(held);
+        let canceled = backup(&path, b"old", &dest, || {
+            assert_eq!(write(&path, Some(b"old"), b"new"), Err(Error::Busy));
+            assert_eq!(write(&dest, None, b"other"), Err(Error::Busy));
+            Err(Error::Canceled)
+        });
+        assert_eq!(canceled, Err(Error::Canceled));
+        assert_eq!(fs::read_dir(dst_dir.path()).unwrap().count(), 0);
+        backup(&path, b"old", &dest, || Ok(())).unwrap();
+        assert_eq!(read(&dest, 3).unwrap(), b"old");
+    }
+
+    #[test]
+    fn bounded_reads_and_no_follow_or_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(write(&link, None, b"a"), Err(Error::Conflict)));
+        assert!(!target.exists());
+        write(&target, None, b"abc").unwrap();
+        assert!(matches!(write(&target, None, b"x"), Err(Error::Conflict)));
+        assert!(matches!(read(&target, 2), Err(Error::TooLarge)));
+        assert!(matches!(read(&link, 3), Err(Error::Io)));
+        assert!(matches!(write(&link, Some(b"abc"), b"x"), Err(Error::Io)));
+        assert_eq!(read(&target, 3).unwrap(), b"abc");
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    #[test]
+    fn changed_source_aborts_before_migration_publication() {
+        let src = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let path = src.path().join("source");
+        write(&path,None,b"old").unwrap();
+        write(&path,Some(b"old"),b"changed").unwrap();
+        for dir in [src.path(),other.path()] {
+            let dest = dir.join("destination");
+            assert_eq!(publish_snapshot(&path,b"old",&dest,b"new",|| panic!("late fence")),
+                       Err(Error::Conflict));
+            assert!(!dest.exists());
+            assert_eq!(read(&path,7).unwrap(),b"changed");
+        }
+    }
+}
