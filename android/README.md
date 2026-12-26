@@ -18,6 +18,16 @@ These cover synthetic controller behavior and static XML checks only.
 
 ## Integration boundaries
 
+* `V2Wire.kt` is the first binary adapter for the actual local v2 Rust/JNI contract.
+  It uses the repository's existing `LocalV2.java` declaration, holds only
+  bounded correlation metadata after submitting and distinguishes an empty
+  successful creation receipt from a missing receipt. The included pure
+  `V2WireTest` uses synthetic bytes and never loads JNI. This does not yet
+  connect the old synchronous UI or enable any provider. The Android actor,
+  app-private storage ownership, durable pending receipts and linked JNI
+  lifecycle must be qualified before `RustCore.open` can become available.
+
+
 * State.kt handles vault selection, separate account rows by stable item ID, search, edit, temporary disclosure and Trash. Cards and identities use a single masked private field. Keep private details out of title and account metadata.
 * RustCore.kt describes the proposed JNI surface. No native implementation is linked. Before enabling it, register and version-check every method, dispatch requests on a serial worker, drop late responses after lock, and ensure session revocation takes priority. Rust must authenticate, encrypt metadata and secrets, validate ownership, retain encrypted revisions and tombstones indefinitely, and restore by causal revision. Never log JNI inputs or persist screen snapshots.
 * The UI locks on pause and after 90 seconds of inactivity. Explicit reveal uses a 10-second buffer. Clipboard copying creates an immutable system copy with a sensitive flag. The 30-second clear only runs while focused if the tag still matches. Android, keyboards and other apps may retain copies. Memory erasure of framework copies cannot be guaranteed.

@@ -10,6 +10,15 @@ android {
         versionCode = 1
         versionName = '0.1'
     }
+    // Reuse the one authoritative Java JNI declaration, not a copied V1 API.
+    sourceSets {
+        main {
+            java {
+                srcDir '../../core/bindings'
+                exclude '**/Smoke.java'
+            }
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
