@@ -183,14 +183,25 @@ impl Engine {
     #[allow(dead_code)]
     fn commit_history(&mut self, path: &Path, incoming: &Self,
                       fence: impl FnOnce() -> Result<()>) -> Result<()> {
+        // The migration receipt is part of the durable identity. Independently
+        // migrated snapshots can have the same vault/creation IDs but different
+        // migration operations. Do not silently discard either receipt.
         if self.id() != incoming.id() ||
-            self.document.created_by != incoming.document.created_by {
+            self.document.created_by != incoming.document.created_by ||
+            self.document.migrated_by != incoming.document.migrated_by {
             return Err(Error::Conflict);
         }
         let mut next = self.document.clone();
         next.history.merge(incoming.history())?;
         if next.migrated_by.is_some_and(|id| next.history.receipt(id).is_some()) {
             return Err(Error::Conflict);
+        }
+        // A replay (including a strict subset) must not rewrite the encrypted
+        // document. Retain the existing exact generation, and still require
+        // the caller's fence and durable confirmation before acknowledging it.
+        if next.history.identical(self.history()) {
+            fence()?;
+            return storage::confirm(path, self.committed.as_slice());
         }
         self.publish(path, next, fence)
     }
@@ -245,6 +256,52 @@ mod tests {
         let restored = reopened.change(&a,[5;16],Change::Restore(deleted.item),allow).unwrap();
         assert!(reopened.history().reveal(restored.item).unwrap() == &note("synthetic"));
         assert_eq!(left.receipt(&a,[4;16]),Err(Error::Conflict));
+    }
+
+    #[test]
+    fn duplicate_and_subset_merge_confirm_without_rewriting_or_resurrecting() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a");
+        let b = d.path().join("b");
+        let mut left = Engine::create(&a,PASS,[1;16],allow).unwrap();
+        let root = left.change(&a,[2;16],Change::Insert(note("synthetic")),allow).unwrap().item;
+        left.backup(&a,&b,allow).unwrap();
+        let right = Engine::unlock(&b,PASS,Some(left.id())).unwrap();
+        let tomb = left.change(&a,[3;16],Change::Delete(root),allow).unwrap();
+        let snapshot = left.snapshot();
+        let before = std::fs::metadata(&a).unwrap();
+        let identity = |m: &std::fs::Metadata| (m.dev(),m.ino(),m.size(),m.mtime(),
+                                                m.mtime_nsec(),m.ctime(),m.ctime_nsec());
+        let mut calls = 0;
+        left.commit_history(&a,&right,|| { calls += 1; Ok(()) }).unwrap();
+        assert_eq!(calls,1);
+        assert!(Arc::ptr_eq(&left.snapshot(),&snapshot));
+        assert!(std::fs::read(&a).unwrap().as_slice() == snapshot.as_slice());
+        assert_eq!(identity(&std::fs::metadata(&a).unwrap()),identity(&before));
+        assert!(left.history().summaries(View::Live).is_empty());
+        assert_eq!(left.history().summaries(View::Trash)[0].item,tomb.item);
+        assert_eq!(left.receipt(&a,[3;16]),Ok(Some(tomb)));
+
+        let same = Engine::unlock(&a,PASS,Some(left.id())).unwrap();
+        left.commit_history(&a,&same,allow).unwrap();
+        assert!(Arc::ptr_eq(&left.snapshot(),&snapshot));
+        assert_eq!(identity(&std::fs::metadata(&a).unwrap()),identity(&before));
+        assert_eq!(left.commit_history(&a,&right,|| Err(Error::Canceled)),Err(Error::Canceled));
+        assert!(Arc::ptr_eq(&left.snapshot(),&snapshot));
+        assert_eq!(identity(&std::fs::metadata(&a).unwrap()),identity(&before));
+
+        // A replay is not authority to acknowledge a path which another
+        // engine has legitimately advanced since our original generation.
+        let mut newer = same;
+        let restored = newer.change(&a,[4;16],Change::Restore(tomb.item),allow).unwrap();
+        let current = std::fs::read(&a).unwrap();
+        assert_eq!(left.commit_history(&a,&right,allow),Err(Error::Conflict));
+        assert!(std::fs::read(&a).unwrap() == current);
+        assert!(Arc::ptr_eq(&left.snapshot(),&snapshot));
+        let reopened = Engine::unlock(&a,PASS,Some(left.id())).unwrap();
+        assert_eq!(reopened.receipt(&a,[4;16]),Ok(Some(restored)));
+        assert_eq!(reopened.receipt(&a,[3;16]),Ok(Some(tomb)));
     }
 
     #[test]
@@ -312,6 +369,45 @@ mod migration_tests {
         assert_eq!(e.history().summaries(View::Live).len(),1);
         let revived = e.change(&dest,[4;16],Change::Restore(tomb.item),|| Ok(())).unwrap();
         assert!(e.history().reveal(revived.item).unwrap() == &note());
+    }
+
+    #[test]
+    fn competing_migration_receipts_refuse_merge_without_discarding_either() {
+        #[derive(Serialize)]
+        struct Old { schema:u8, vault:Id, created_by:Id, history:History }
+        let d = tempfile::tempdir().unwrap();
+        let source = d.path().join("legacy");
+        let a = d.path().join("one");
+        let b = d.path().join("two");
+        let mut history = History::new();
+        let root = history.apply([2;16],Change::Insert(note())).unwrap();
+        let tomb = history.apply([3;16],Change::Delete(root.item)).unwrap();
+        let original = legacy(&source,2,&Old {
+            schema:2, vault:[8;16], created_by:[1;16], history,
+        });
+        Engine::migrate(&source,&a,PASS,[5;16],|| Ok(())).unwrap();
+        Engine::migrate(&source,&b,PASS,[6;16],|| Ok(())).unwrap();
+        let mut left = Engine::unlock(&a,PASS,Some([8;16])).unwrap();
+        let mut right = Engine::unlock(&b,PASS,Some([8;16])).unwrap();
+        let left_bytes = left.snapshot();
+        let right_bytes = right.snapshot();
+        assert_eq!(left.commit_history(&a,&right,|| panic!("wrong migration reached fence")),Err(Error::Conflict));
+        assert_eq!(right.commit_history(&b,&left,|| panic!("wrong migration reached fence")),Err(Error::Conflict));
+        assert!(std::fs::read(&a).unwrap().as_slice() == left_bytes.as_slice());
+        assert!(std::fs::read(&b).unwrap().as_slice() == right_bytes.as_slice());
+        assert!(std::fs::read(&source).unwrap() == original);
+        assert!(Arc::ptr_eq(&left.snapshot(),&left_bytes));
+        assert!(Arc::ptr_eq(&right.snapshot(),&right_bytes));
+        let left = Engine::unlock(&a,PASS,Some([8;16])).unwrap();
+        let right = Engine::unlock(&b,PASS,Some([8;16])).unwrap();
+        assert_eq!(left.receipt(&a,[5;16]),Ok(None));
+        assert_eq!(right.receipt(&b,[6;16]),Ok(None));
+        assert_eq!(left.receipt(&a,[6;16]),Err(Error::Missing));
+        assert_eq!(right.receipt(&b,[5;16]),Err(Error::Missing));
+        assert_eq!(left.receipt(&a,[3;16]),Ok(Some(tomb)));
+        assert_eq!(right.receipt(&b,[3;16]),Ok(Some(tomb)));
+        assert_eq!(left.history().summaries(View::Trash)[0].item,tomb.item);
+        assert_eq!(right.history().summaries(View::Trash)[0].item,tomb.item);
     }
 
     #[test]
