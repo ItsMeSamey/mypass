@@ -1,10 +1,15 @@
 #include "linked.hpp"
 #include "../vault_shell.hpp"
 namespace mp {
+// linked.hpp intentionally undefines its private CHECK macro. Keep this
+// independent fixture's assertion local and report only source location.
+#define ONBOARD_CHECK(expr) do { if (!(expr)) { \
+  qCritical() << "Onboarding check failed at" << __LINE__ << #expr; \
+  return false; } } while (false)
 inline bool onboardingTest(const QString &root) {
   auto xdg = QFile::encodeName(root + "/onboarding-data");
-  CHECK(QDir().mkdir(QString::fromLocal8Bit(xdg)));
-  CHECK(chmod(xdg.constData(),0700)==0 && qputenv("XDG_DATA_HOME",xdg));
+  ONBOARD_CHECK(QDir().mkdir(QString::fromLocal8Bit(xdg)));
+  ONBOARD_CHECK(chmod(xdg.constData(),0700)==0 && qputenv("XDG_DATA_HOME",xdg));
   auto wait = [](auto predicate) {
     QElapsedTimer timer; timer.start();
     do { QCoreApplication::processEvents(); QThread::msleep(3); }
@@ -42,60 +47,61 @@ inline bool onboardingTest(const QString &root) {
   QByteArray second;
   {
     VaultShell shell; shell.resize(1000,650); shell.show();
-    CHECK(wait([&]{return shell.fixtureReady();}));
-    CHECK(shell.fixtureCatalogState().vaults.isEmpty() && !shell.fixtureWindow());
-    CHECK(!shell.findChild<QComboBox *>("vaultSelector")->isVisible());
+    ONBOARD_CHECK(wait([&]{return shell.fixtureReady();}));
+    ONBOARD_CHECK(shell.fixtureCatalogState().vaults.isEmpty() && !shell.fixtureWindow());
+    ONBOARD_CHECK(!shell.findChild<QComboBox *>("vaultSelector")->isVisible());
     auto create = shell.findChild<QPushButton *>("createVault");
-    CHECK(create && create->isVisible() && create->isEnabled());
-    CHECK(shell.findChild<QPushButton *>("openExistingVault")->isVisible());
+    ONBOARD_CHECK(create && create->isVisible() && create->isEnabled());
+    ONBOARD_CHECK(shell.findChild<QPushButton *>("openExistingVault")->isVisible());
     create->click();
-    CHECK(shell.fixtureSlot()=="personal" && VaultDir("personal").inspect()==Presence::Absent);
-    CHECK(enter(shell.fixtureWindow(),true));
-    CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureCatalogState().selected=="personal";}));
+    ONBOARD_CHECK(shell.fixtureSlot()=="personal" && VaultDir("personal").inspect()==Presence::Absent);
+    ONBOARD_CHECK(enter(shell.fixtureWindow(),true));
+    ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureCatalogState().selected=="personal";}));
     shell.fixtureWindow()->findChild<QPushButton *>("lock")->click();
-    CHECK(wait([&]{return shell.fixtureWindow()->canSwitch();}));
-    CHECK(!shell.fixtureWindow()->findChild<QTreeWidget *>()->isVisible());
+    ONBOARD_CHECK(wait([&]{return shell.fixtureWindow()->canSwitch();}));
+    ONBOARD_CHECK(!shell.fixtureWindow()->findChild<QTreeWidget *>()->isVisible());
   }
   {
     VaultShell shell; shell.resize(1000,650); shell.show();
-    CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureWindow();}));
-    CHECK(shell.fixtureSlot()=="personal" && shell.fixtureCatalogState().vaults.size()==1);
+    ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureWindow();}));
+    ONBOARD_CHECK(shell.fixtureSlot()=="personal" && shell.fixtureCatalogState().vaults.size()==1);
     auto *password = shell.fixtureWindow()->findChild<QLineEdit *>("password");
     QApplication::setActiveWindow(&shell);
-    CHECK(wait([&]{return password->hasFocus();}) && password->isVisible() && password->text().isEmpty());
-    CHECK(!shell.findChild<QComboBox *>("vaultSelector")->isVisible());
-    CHECK(!shell.fixtureWindow()->findChild<QTreeWidget *>()->isVisible());
-    CHECK(enter(shell.fixtureWindow(),false));
+    ONBOARD_CHECK(wait([&]{return password->hasFocus();}) && password->isVisible() && password->text().isEmpty());
+    ONBOARD_CHECK(!shell.findChild<QComboBox *>("vaultSelector")->isVisible());
+    ONBOARD_CHECK(!shell.fixtureWindow()->findChild<QTreeWidget *>()->isVisible());
+    ONBOARD_CHECK(enter(shell.fixtureWindow(),false));
     shell.fixtureWindow()->findChild<QPushButton *>("lock")->click();
-    CHECK(wait([&]{return shell.fixtureWindow()->canSwitch() && shell.fixtureReady();}));
+    ONBOARD_CHECK(wait([&]{return shell.fixtureWindow()->canSwitch() && shell.fixtureReady();}));
     shell.findChild<QPushButton *>("createVault")->click();
     second = shell.fixtureSlot();
-    CHECK(second.startsWith("vault-") && VaultDir(second).inspect()==Presence::Absent);
-    CHECK(enter(shell.fixtureWindow(),true));
-    CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureCatalogState().selected==second;}));
+    ONBOARD_CHECK(second.startsWith("vault-") && VaultDir(second).inspect()==Presence::Absent);
+    ONBOARD_CHECK(enter(shell.fixtureWindow(),true));
+    ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureCatalogState().selected==second;}));
   }
   {
     VaultShell shell; shell.resize(1000,650); shell.show();
-    CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureWindow();}));
-    CHECK(shell.fixtureSlot()==second && shell.fixtureCatalogState().vaults.size()==2);
-    CHECK(shell.fixtureWindow()->findChild<QLineEdit *>("password")->text().isEmpty());
-    CHECK(!shell.findChild<QComboBox *>("vaultSelector")->isVisible());
-    CHECK(shell.findChild<QPushButton *>("switchVault")->isVisible());
+    ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureWindow();}));
+    ONBOARD_CHECK(shell.fixtureSlot()==second && shell.fixtureCatalogState().vaults.size()==2);
+    ONBOARD_CHECK(shell.fixtureWindow()->findChild<QLineEdit *>("password")->text().isEmpty());
+    ONBOARD_CHECK(!shell.findChild<QComboBox *>("vaultSelector")->isVisible());
+    ONBOARD_CHECK(shell.findChild<QPushButton *>("switchVault")->isVisible());
   }
   const QString dir = QString::fromUtf8(xdg) + "/mypass";
-  CHECK(QDir(dir).rename(QString::fromLatin1(second),"synthetic-offline-slot"));
+  ONBOARD_CHECK(QDir(dir).rename(QString::fromLatin1(second),"synthetic-offline-slot"));
   {
     VaultShell shell; shell.resize(1000,650); shell.show();
-    CHECK(wait([&]{return shell.fixtureReady();}));
-    CHECK(!shell.fixtureWindow() && shell.fixtureCatalogState().unavailable &&
+    ONBOARD_CHECK(wait([&]{return shell.fixtureReady();}));
+    ONBOARD_CHECK(!shell.fixtureWindow() && shell.fixtureCatalogState().unavailable &&
           shell.fixtureCatalogState().selected.isEmpty() &&
           shell.fixtureCatalogState().vaults.size()==1);
-    CHECK(shell.fixtureCatalogState().vaults.first().slot=="personal");
+    ONBOARD_CHECK(shell.fixtureCatalogState().vaults.first().slot=="personal");
   }
-  CHECK(QDir(dir).rename("synthetic-offline-slot",QString::fromLatin1(second)));
+  ONBOARD_CHECK(QDir(dir).rename("synthetic-offline-slot",QString::fromLatin1(second)));
   qInfo() << "PASS real registry first-use, remembered unlock, explicit second vault, missing selection denial";
   return true;
 }
+#undef ONBOARD_CHECK
 }
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
