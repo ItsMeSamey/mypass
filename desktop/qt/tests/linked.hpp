@@ -1,6 +1,7 @@
 #pragma once
 #include "../window.hpp"
 #include <QSet>
+#include <cstdio>
 namespace mp {
 #define CHECK(expr)                                                            \
   do {                                                                         \
@@ -406,7 +407,7 @@ inline bool uiTest(Window &w) {
   pw->setText("synthetic-view-only-passphrase");
   button("enter")->click();
   CHECK(wait() && ids().contains(first) && ids().contains(second));
-  qInfo() << "PASS linked details, reveal timeout/selection/lock, copy lease and replacement";
+  std::fprintf(stderr, "PASS linked details, reveal timeout/selection/lock, copy lease and replacement\n");
   bool editedLogin = false, lockRemasked = false;
   auto openLogin = [&](const QString &id, const QString &name,
                        const QString &before, bool lockDuringReveal) {

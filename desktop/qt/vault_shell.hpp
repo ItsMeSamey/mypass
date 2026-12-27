@@ -48,9 +48,12 @@ inline bool parseCatalog(const QByteArray &wire, Catalog &out) {
 class VaultShell final : public QWidget {
   QComboBox selector;
   QPushButton create{"Create a vault"}, refresh{"Open an existing vault"}, switchVault{"Switch vault"};
-  QLabel banner, welcome;
+  QLabel banner;
   QStackedWidget stack;
   QWidget onboarding;
+  // intro reparents this member to onboarding. C++ destroys members in
+  // reverse declaration order; destroy the child before its owning parent.
+  QLabel welcome;
   QProcess service;
   QTimer deadline;
   QByteArray response, slot;

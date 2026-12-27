@@ -1,5 +1,6 @@
 #include "linked.hpp"
 #include "../vault_shell.hpp"
+#include <cstdio>
 namespace mp {
 // linked.hpp intentionally undefines its private CHECK macro. Keep this
 // independent fixture's assertion local and report only source location.
@@ -98,7 +99,7 @@ inline bool onboardingTest(const QString &root) {
     ONBOARD_CHECK(shell.fixtureCatalogState().vaults.first().slot=="personal");
   }
   ONBOARD_CHECK(QDir(dir).rename("synthetic-offline-slot",QString::fromLatin1(second)));
-  qInfo() << "PASS real registry first-use, remembered unlock, explicit second vault, missing selection denial";
+  std::fprintf(stderr, "PASS real registry first-use, remembered unlock, explicit second vault, missing selection denial\n");
   return true;
 }
 #undef ONBOARD_CHECK
@@ -112,8 +113,12 @@ int main(int argc, char **argv) {
   if (!temp.isValid())
     return 2;
   const bool core = mp::coreTest(temp.filePath("fixture.mypass").toUtf8());
+  std::fprintf(stderr, "MYPASS linked core: %s\n", core ? "PASS" : "FAIL");
   const bool ui = mp::productPathTest(temp.path());
+  std::fprintf(stderr, "MYPASS linked product UI: %s\n", ui ? "PASS" : "FAIL");
   const bool identity = mp::boundIdentityTest(temp.path());
+  std::fprintf(stderr, "MYPASS linked identity: %s\n", identity ? "PASS" : "FAIL");
   const bool onboarding = mp::onboardingTest(temp.path());
+  std::fprintf(stderr, "MYPASS linked onboarding: %s\n", onboarding ? "PASS" : "FAIL");
   return core && ui && identity && onboarding ? 0 : 1;
 }
