@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
       &app, &QGuiApplication::commitDataRequest, &shell,
       [&](QSessionManager &) { clear(); }, Qt::DirectConnection);
 #endif
-  shell.resize(1000, 660);
+  shell.resize(900, 520);
 #ifdef MYPASS_SYNC_FIXTURE
   shell.setWindowTitle("MyPass | Centeral test | Synthetic logins only");
 #endif

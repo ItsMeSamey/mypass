@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <smallthingz/desktop_ui.hpp>
+#include <smallthingz/widgets.hpp>
 #include <QRandomGenerator>
 #include <QClipboard>
 #include <QMimeData>
@@ -467,7 +468,8 @@ class Window final : public QWidget {
   enum class ReadIntent { Edit, View, Reveal, Copy };
   ReadIntent intent = ReadIntent::Edit;
   QWidget vaultPanel, gatePanel;
-  QLabel gateTitle, detailTitle, detailInfo, revealed, codeTime;
+  QVBoxLayout *gateForm = nullptr;
+  QLabel vaultName, gateTitle, gateHint, detailTitle, detailInfo, revealed, codeTime;
   QComboBox kinds;
   QPushButton view{"View details"}, reveal{"Reveal password"}, copy{"Copy password"};
   QPushButton showCode{"Show one-time code"}, copyCode{"Copy one-time code"}, replaceSeed{"Replace authenticator…"};
@@ -524,8 +526,10 @@ class Window final : public QWidget {
     hideReveal();
     const int i = index();
     if (!active || i < 0 || i >= rows.size()) {
-      detailTitle.setText("Select an item");
-      detailInfo.clear();
+      detailTitle.setText(rows.isEmpty() ? (tabs.currentIndex() ? "Trash is empty" : "Your vault is empty")
+                                         : "Select an item");
+      detailInfo.setText(rows.isEmpty() ? (tabs.currentIndex() ? "Deleted items appear here." : "Use New login to save a password.")
+                                        : "");
       return;
     }
     const auto &r = rows.at(i);
@@ -582,7 +586,11 @@ class Window final : public QWidget {
     const bool selected = i >= 0 && i < rows.size() && !rows.at(i).conflict;
     gatePanel.setVisible(gate);
     vaultPanel.setVisible(active);
-    gateTitle.setText((created || requiresUnlock) ? "Unlock vault" : "Create your vault");
+    const bool unlock = created || requiresUnlock;
+    gateTitle.setText(vaultName.text());
+    gateHint.setVisible(!unlock);
+    vaultName.setVisible(active || recoveryOnly);
+    status.setAlignment(active ? Qt::AlignLeft : Qt::AlignCenter);
     password.setVisible(gate);
     confirmation.setVisible(gate && directory && !created && !requiresUnlock);
     confirmation.setEnabled(gate && !busy && !failed);
@@ -612,7 +620,9 @@ class Window final : public QWidget {
     for(auto *b:{&showCode,&copyCode,&replaceSeed}) {
       b->setVisible(authenticator); b->setEnabled(ready&&authenticator);
     }
-    for(auto *b:{&view,&edit,&reveal,&copy}) b->setVisible(!authenticator);
+    for(auto *b:{&view,&edit}) b->setVisible(selected && !authenticator && !trash);
+    for(auto *b:{&reveal,&copy}) b->setVisible(selected && kind == 1 && !trash);
+    move.setVisible(selected);
     kinds.setEnabled(ready);
     move.setText(trash ? "&Restore" : "&Move to Trash");
     move.setEnabled(ready && selected);
@@ -637,13 +647,12 @@ class Window final : public QWidget {
     }
     if (active && !busy && !recovering()) {
       if (rows.isEmpty())
-        status.setText(tabs.currentIndex() ? "Trash is empty."
-                                           : "This vault is empty.");
+        status.clear();
       else if (!visible)
         status.setText("No matching items.");
       else
         status.setText(
-            QString("%1 items")
+            QString(visible == 1 ? "%1 item" : "%1 items")
                 .arg(visible));
     }
     showDetail();
@@ -1431,6 +1440,11 @@ class Window final : public QWidget {
     const bool identify = account.isEmpty();
     if (identify) {
       if (!sync.isVisible() || !sync.isEnabled()) return;
+      for (const auto &name : {"centeral-passwords", "mypass-sync"}) {
+        QFileInfo helper(helperDir + "/" + name);
+        if (!helper.isFile() || !helper.isExecutable())
+          return finishSync(QString("Sync unavailable. Install %1 beside MyPass.").arg(name));
+      }
       Buffer check;
       check.bytes = password.text().toUtf8();
       if (check.bytes.isEmpty() || check.bytes.size() > 1024)
@@ -1448,11 +1462,12 @@ class Window final : public QWidget {
       QMetaObject::invokeMethod(this, [this, epoch, identify, account, ok] {
         if (epoch != generation) return;
         if (!identify)
-          return finishSync(ok ? "Passwords synced. Vault locked." : "Sync failed. Vault locked.");
-        if (!ok) return finishSync("Could not verify the vault or Centeral account.");
+          return finishSync(ok ? "Sync finished on this device." : "Sync did not finish. Check your master password and Centeral connection. Local changes may have been saved.");
+        if (!ok) return finishSync("Could not verify the vault or account. Check Centeral and unlock the vault locally before retrying.");
+        status.setText("Confirm the Centeral account before syncing.");
         auto box = new QMessageBox(QMessageBox::Warning, "Sync passwords via Centeral",
-            "Sync this vault’s login history, including Trash, with Centeral account\n" +
-            account + "\n\nOnly one vault can sync per account on this device. "
+            "Sync login history from " + vaultName.text() + ", including Trash, with this Centeral account?\n" +
+            account + "\n\nOne vault per account on this device. "
             "Use the same master password on all devices.", QMessageBox::Cancel, this);
         box->setAttribute(Qt::WA_DeleteOnClose);
         auto accept = box->addButton("Sync passwords", QMessageBox::AcceptRole);
@@ -1648,6 +1663,9 @@ public:
     requiresUnlock = state == Presence::Existing;
     setup();
   }
+  void addVaultActions(QWidget *actions) { gateForm->addWidget(actions); }
+  void setVaultName(const QString &name) { vaultName.setText(name); controls(); }
+  bool isCreating() const { return !requiresUnlock && !created && !unsafe && !recovering(); }
   bool canSwitch() const {
     return !active && !busy && !failed && !recoveryOnly;
   }
@@ -1668,9 +1686,16 @@ private:
     connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
     thread.start();
     auto root = new QVBoxLayout(this);
+    root->setContentsMargins(0,0,0,0);
 
     auto bar = new QHBoxLayout;
-    bar->addStretch();
+    vaultName.setText("MyPass");
+    auto nameFont = font(); nameFont.setBold(true);
+    nameFont.setPointSizeF(nameFont.pointSizeF()*1.4);
+    vaultName.setFont(nameFont);
+    bar->addWidget(&vaultName,1);
+    lock.setText("&Lock vault");
+    lock.setToolTip("Lock vault (Ctrl+L)");
     bar->addWidget(&lock);
     root->addLayout(bar);
     tabs.addTab("&All items");
@@ -1713,14 +1738,30 @@ private:
     smallthingz::useFlatTabs(&tabs);
     smallthingz::useSlimBars(tree, "vault");
     auto gate = new QVBoxLayout(&gatePanel);
-    auto form = new QWidget;
-    form->setMaximumWidth(420);
-    auto formLayout = new QVBoxLayout(form);
+    auto form = new smallthingz::Panel(smallthingz::Surface::Content);
+    form->setMinimumWidth(360);
+    form->setMaximumWidth(460);
+    auto formLayout = gateForm = new QVBoxLayout;
+    form->box()->addLayout(formLayout);
+    formLayout->setContentsMargins(14,14,14,14);
+    formLayout->setSpacing(10);
+    for (QWidget *control : QList<QWidget *>{&enter,&password,&confirmation,&sync,&lock,&search,&kinds})
+      control->setMinimumHeight(fontMetrics().height()+12);
+    password.setTextMargins(6,0,6,0);
+    confirmation.setTextMargins(6,0,6,0);
+    enter.setDefault(true);
+    enter.setMinimumHeight(fontMetrics().height()+18);
+    enter.setStyleSheet("QPushButton:enabled { background: palette(highlight); color: palette(highlighted-text); border: 0; font-weight: bold; } QPushButton:pressed { border: 2px solid palette(text); }");
+    sync.setFlat(true);
+    gateHint.setText("Keep your master password safe. It can’t be reset.");
+    gateHint.setWordWrap(true);
+    gateHint.setAlignment(Qt::AlignCenter);
     gateTitle.setAlignment(Qt::AlignCenter);
     auto titleFont = gateTitle.font(); titleFont.setPointSizeF(titleFont.pointSizeF()*1.35);
     titleFont.setBold(true); gateTitle.setFont(titleFont);
     formLayout->addWidget(&gateTitle);
-    formLayout->addSpacing(12);
+    formLayout->addWidget(&gateHint);
+    formLayout->addSpacing(6);
     formLayout->addWidget(&password);
     formLayout->addWidget(&confirmation);
     formLayout->addWidget(&enter);
@@ -1732,15 +1773,26 @@ private:
     gate->addStretch();
     root->addWidget(&gatePanel, 1);
     auto layout = new QHBoxLayout(&vaultPanel);
+    layout->setContentsMargins(0,0,0,0);
     auto splitter = new QSplitter;
-    auto nav = new QWidget; auto navLayout = new QVBoxLayout(nav);
+    splitter->setChildrenCollapsible(false);
+    auto nav = new smallthingz::Panel(smallthingz::Surface::Side);
+    auto navLayout = nav->box();
+    navLayout->setContentsMargins(10,10,10,10);
+    navLayout->setSpacing(6);
+    for (auto *b : {&addLogin,&add,&addCard,&addIdentity,&addTotp,&view,&edit,&reveal,&copy,&move,&showCode,&copyCode,&replaceSeed})
+      b->setMinimumHeight(fontMetrics().height()+10);
+    kinds.setAccessibleName("Filter by item type");
     navLayout->addWidget(&tabs); navLayout->addWidget(&kinds);
     navLayout->addSpacing(12); navLayout->addWidget(&addLogin);
     navLayout->addWidget(&add); navLayout->addWidget(&addCard);
     navLayout->addWidget(&addIdentity); navLayout->addWidget(&addTotp); navLayout->addStretch();
     auto list = new QWidget; auto listLayout = new QVBoxLayout(list);
     listLayout->addWidget(&search); listLayout->addWidget(&tree, 1);
-    auto detail = new QWidget; auto detailLayout = new QVBoxLayout(detail);
+    auto detail = new smallthingz::Panel(smallthingz::Surface::Content);
+    auto detailLayout = detail->box();
+    detailLayout->setContentsMargins(10,10,10,10);
+    detailLayout->setSpacing(8);
     for (auto *label : {&detailTitle,&detailInfo,&revealed,&codeTime}) {
       label->setTextFormat(Qt::PlainText); label->setWordWrap(true);
       label->setTextInteractionFlags(Qt::NoTextInteraction);
@@ -1761,9 +1813,11 @@ private:
     detailLayout->addWidget(&showCode);detailLayout->addWidget(&copyCode);detailLayout->addWidget(&replaceSeed);
     detailLayout->addWidget(&move); detailLayout->addStretch();
     auto scroll = new QScrollArea; scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    smallthingz::useSlimBars(*scroll, "detail");
     scroll->setWidget(detail);
     splitter->addWidget(nav); splitter->addWidget(list); splitter->addWidget(scroll);
-    splitter->setSizes({160,330,330});
+    splitter->setSizes({175,450,300});
     splitter->setStretchFactor(1, 1); splitter->setStretchFactor(2, 1);
     layout->addWidget(splitter);
     root->addWidget(&vaultPanel, 1);
@@ -1771,7 +1825,7 @@ private:
     status.setText(
         unsafe ? "Unsafe or incomplete vault storage. Access disabled."
         : requiresUnlock ? "Vault locked"
-                         : "No vault here yet. Create one to begin.");
+                         : "");
     status.setWordWrap(true);
     status.setTextFormat(Qt::PlainText);
     root->addWidget(&status);

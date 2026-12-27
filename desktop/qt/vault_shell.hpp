@@ -46,14 +46,14 @@ inline bool parseCatalog(const QByteArray &wire, Catalog &out) {
   return true;
 }
 class VaultShell final : public QWidget {
+  QWidget options;
   QComboBox selector;
-  QPushButton create{"Create a vault"}, refresh{"Open an existing vault"}, switchVault{"Switch vault"};
+  QPushButton create{"Create a vault"}, refresh{"Check for vaults"}, switchVault{"Switch vault"};
   QLabel banner;
   QStackedWidget stack;
-  QWidget onboarding;
-  // intro reparents this member to onboarding. C++ destroys members in
-  // reverse declaration order; destroy the child before its owning parent.
-  QLabel welcome;
+  QLabel welcome, intro;
+  QVBoxLayout *layout;
+  QHBoxLayout *bar;
   QProcess service;
   QTimer deadline;
   QByteArray response, slot;
@@ -74,24 +74,37 @@ class VaultShell final : public QWidget {
   void controls() {
     const bool change = ready && service.state() == QProcess::NotRunning &&
                         (!current || current->canSwitch());
+    stack.setVisible(current);
+    welcome.setVisible(!current);
+    intro.setVisible(!current);
+    layout->setStretch(0, current ? 0 : 1);
+    layout->setStretch(layout->count()-1, current ? 0 : 1);
+    banner.setVisible(!banner.text().isEmpty());
     selector.setVisible(!catalog.vaults.isEmpty() && (!current || choosing));
     selector.setEnabled(change);
-    switchVault.setVisible(current && catalog.vaults.size() > 1 && !choosing);
+    switchVault.setVisible(current && current->canSwitch() && catalog.vaults.size() > 1 && !choosing);
     switchVault.setEnabled(change);
     create.setText(catalog.vaults.isEmpty() ? "Create a vault" : "Create another vault");
-    create.setVisible(!current || current->canSwitch());
+    const bool creating = current && current->isCreating();
+    create.setVisible(!current || (!creating && current->canSwitch()));
+    create.setDefault(!current);
+    refresh.setText(creating ? "Cancel" : "Check for vaults");
+    refresh.setToolTip(creating ? "Cancel vault creation" : "Search again for local MyPass vaults");
     create.setEnabled(change);
     refresh.setEnabled(service.state() == QProcess::NotRunning && (!current || current->canSwitch()));
-    refresh.setVisible(!current || current->canSwitch());
+    refresh.setVisible(!current || (creating && current->canSwitch() &&
+                        (!catalog.vaults.isEmpty() || catalog.unavailable)));
+    options.setVisible(!current || (current->canSwitch() &&
+                       (!creating || !catalog.vaults.isEmpty() || catalog.unavailable)));
   }
   void discard() {
     if (current) {
+      layout->insertWidget(3, &options, 0, Qt::AlignHCenter);
       stack.removeWidget(current);
       delete current;
       current = nullptr;
     }
     slot.clear(); origin = {}; choosing = false;
-    stack.setCurrentWidget(&onboarding);
   }
   void open(const QByteArray &name, Id expected, bool fresh) {
     if (current && !current->canSwitch()) return;
@@ -104,6 +117,7 @@ class VaultShell final : public QWidget {
     discard();
     slot = ownedName; origin = expected;
     current = new Window(std::move(directory), fresh, expected);
+    current->setVaultName(title(slot));
     current->switchState = [this](bool) { controls(); };
     current->authenticatedVault = [this](Id authenticated) {
       if (closing || authenticated == Id{} ||
@@ -111,6 +125,7 @@ class VaultShell final : public QWidget {
       origin = authenticated;
       invoke({"select", QString::fromLatin1(slot), QString::fromLatin1(hexId(origin))}, true);
     };
+    current->addVaultActions(&options);
     stack.addWidget(current);
     stack.setCurrentWidget(current);
     if (auto *password = current->findChild<QLineEdit *>("password"))
@@ -163,34 +178,55 @@ class VaultShell final : public QWidget {
         return;
       }
     }
-    if (!selectedByAuth && !current && !catalog.unavailable && !catalog.selected.isEmpty()) {
-      const auto *known = choice(catalog.selected);
-      if (known) open(known->slot, known->origin, false);
+    if (!selectedByAuth && !current && !catalog.unavailable) {
+      if (const auto *known = choice(catalog.selected)) open(known->slot, known->origin, false);
+      else if (catalog.vaults.size() == 1) {
+        const auto &only = catalog.vaults.first();
+        open(only.slot, only.origin, false);
+      } else if (catalog.vaults.isEmpty() && catalog.selected.isEmpty()) {
+        // Selecting the default opens the form. Only submission creates the file.
+        open("personal", {}, true);
+      }
     }
-    welcome.setText(catalog.vaults.isEmpty() ? "Welcome to MyPass\nCreate your encrypted vault to get started."
-                                             : "Choose a vault to unlock.");
-    controls();
+    welcome.setText(catalog.vaults.isEmpty() ? "Welcome to MyPass" : "Choose a vault");
+    intro.setText(catalog.vaults.isEmpty() ? "Store passwords in an encrypted vault."
+                                         : "Select a local vault.");
   }
 public:
   explicit VaultShell() {
     setWindowTitle("MyPass");
-    auto *layout = new QVBoxLayout(this);
-    auto *bar = new QHBoxLayout;
+    layout = new QVBoxLayout(this);
+    layout->setContentsMargins(16, 12, 16, 12);
+    layout->setSpacing(8);
+    layout->addStretch();
+    auto heading = welcome.font();
+    heading.setPointSizeF(heading.pointSizeF()*1.8);
+    heading.setBold(true);
+    welcome.setFont(heading);
+    welcome.setAlignment(Qt::AlignCenter);
+    intro.setAlignment(Qt::AlignCenter);
+    intro.setWordWrap(true);
+    intro.setContentsMargins(0, 0, 0, 12);
+    layout->addWidget(&welcome);
+    layout->addWidget(&intro);
+    bar = new QHBoxLayout(&options);
+    bar->setContentsMargins(0,0,0,0);
+    create.setFlat(true); refresh.setFlat(true); switchVault.setFlat(true);
     selector.setObjectName("vaultSelector");
     selector.setAccessibleName("Existing vault");
     create.setObjectName("createVault");
     refresh.setObjectName("openExistingVault");
     switchVault.setObjectName("switchVault");
-    bar->addWidget(&selector); bar->addWidget(&switchVault); bar->addStretch(); bar->addWidget(&create); bar->addWidget(&refresh);
-    layout->addLayout(bar);
+    for (auto *b : {&create, &refresh, &switchVault})
+      b->setMinimumHeight(fontMetrics().height()+10);
+    bar->addStretch(1); bar->addWidget(&selector); bar->addWidget(&switchVault);
+    bar->addWidget(&create); bar->addWidget(&refresh); bar->addStretch(1);
+    layout->addWidget(&options, 0, Qt::AlignHCenter);
     banner.setWordWrap(true); banner.setTextFormat(Qt::PlainText);
+    banner.setAlignment(Qt::AlignCenter);
     layout->addWidget(&banner);
-    auto *intro = new QVBoxLayout(&onboarding);
-    welcome.setAlignment(Qt::AlignCenter); welcome.setWordWrap(true);
-    auto heading = welcome.font(); heading.setPointSizeF(heading.pointSizeF()*1.4);
-    welcome.setFont(heading);
-    intro->addStretch(); intro->addWidget(&welcome); intro->addStretch();
-    stack.addWidget(&onboarding); layout->addWidget(&stack, 1);
+    layout->addWidget(&stack, 1);
+    layout->addStretch();
     deadline.setSingleShot(true);
     connect(&deadline, &QTimer::timeout, this, [this] { overflow = true; service.kill(); });
     auto drain = [this] {
@@ -203,6 +239,7 @@ public:
     connect(&service, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
       if (closing) return;
       deadline.stop();
+      if (!current) intro.clear();
       banner.setText("Vault registry unavailable. Existing vaults were not changed.");
       if (!selecting) ready = false;
       controls();
@@ -214,6 +251,7 @@ public:
       if (!overflow && status == QProcess::NormalExit && !code && parseCatalog(response, next))
         apply(std::move(next), selecting);
       else {
+        if (!current) intro.clear();
         banner.setText(selecting ? "Vault unlocked, but selection could not be remembered."
                                 : "Could not verify existing vaults. No vault was created or opened.");
         if (!selecting) ready = false;
@@ -222,7 +260,10 @@ public:
     });
     connect(&switchVault, &QPushButton::clicked, this, [this] { choosing = true; controls(); });
     connect(&create, &QPushButton::clicked, this, [this] { startCreate(); });
-    connect(&refresh, &QPushButton::clicked, this, [this] { invoke({"list"}); });
+    connect(&refresh, &QPushButton::clicked, this, [this] {
+      if (current && current->isCreating() && current->canSwitch()) discard();
+      invoke({"list"});
+    });
     connect(&selector, &QComboBox::activated, this, [this](int i) {
       const auto *known = choice(selector.itemData(i).toByteArray());
       if (known && (known->slot != slot || known->origin != origin))
@@ -231,7 +272,8 @@ public:
       selector.setCurrentIndex(selector.findData(slot));
       choosing = false; controls();
     });
-    welcome.setText("Checking for existing vaults…");
+    welcome.setText("MyPass");
+    intro.setText("Checking for local vaults…");
     controls();
     invoke({"list"});
   }
@@ -247,7 +289,7 @@ public:
     closing = true; service.disconnect(this); deadline.stop();
     if (service.state() != QProcess::NotRunning) { service.kill(); service.waitForFinished(1000); }
     discard();
-    stack.removeWidget(&onboarding);
+
   }
 };
 } // namespace mp

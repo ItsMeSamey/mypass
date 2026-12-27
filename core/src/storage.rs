@@ -189,6 +189,26 @@ fn commit(
     publish(&directory, path, expected.is_some(), new, before_publish, sync_dir)
 }
 
+// Android may deny hard links even in a writable private directory.
+// Use the syscall directly because bionic exposes renameat2 only from API 30.
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+fn rename_new(directory: &File, tmp: &Path, path: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let basename = |p: &Path| {
+        let name = p.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        CString::new(name.as_bytes()).map_err(io::Error::from)
+    };
+    let from = basename(tmp)?;
+    let to = basename(path)?;
+    let fd = directory.as_raw_fd();
+    // SAFETY: both NUL-terminated names and the locked directory outlive this call.
+    let rc = unsafe {
+        libc::syscall(libc::SYS_renameat2, fd, from.as_ptr(), fd, to.as_ptr(),
+                      libc::RENAME_NOREPLACE)
+    };
+    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 fn publish(
     directory: &File,
     path: &Path,
@@ -224,10 +244,15 @@ fn publish(
         fs::rename(&staged.path, path).map_err(|_| Error::Io)?;
     } else {
         // Never replace an existing name, including a dangling symlink.
-        fs::hard_link(&staged.path, path).map_err(|err| match err.kind() {
+        #[cfg(target_os = "android")]
+        let result = rename_new(directory, &staged.path, path);
+        #[cfg(not(target_os = "android"))]
+        let result = fs::hard_link(&staged.path, path);
+        result.map_err(|err| match err.kind() {
             io::ErrorKind::AlreadyExists => Error::Conflict,
             _ => Error::Io,
         })?;
+        #[cfg(not(target_os = "android"))]
         fs::remove_file(&staged.path).map_err(|_| Error::Uncertain)?;
     }
     // The staged name no longer exists. Disable cleanup before unlocking.
@@ -245,6 +270,27 @@ mod tests {
         sync::Barrier,
         thread,
     };
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn rename_new_preserves_existing_files_and_dangling_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock_directory(dir.path()).unwrap();
+        let tmp = dir.path().join("stage");
+        let dest = dir.path().join("vault");
+        let link = dir.path().join("link");
+        fs::write(&tmp, b"original").unwrap();
+        rename_new(&lock, &tmp, &dest).unwrap();
+        assert!(!tmp.exists());
+        fs::write(&tmp, b"replacement").unwrap();
+        symlink("missing", &link).unwrap();
+        for entry in [&dest, &link] {
+            assert_eq!(rename_new(&lock, &tmp, entry).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(dest).unwrap(), b"original");
+        assert_eq!(fs::read(tmp).unwrap(), b"replacement");
+    }
 
     #[test]
     fn publication_without_directory_sync_is_uncertain() {

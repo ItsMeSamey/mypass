@@ -3,6 +3,8 @@ repositories { google(); mavenCentral() }
 android {
     namespace = 'dev.mypass'
     compileSdk = 37
+    buildTypes { debug { applicationIdSuffix ".syncqa" } }
+    packaging { jniLibs { useLegacyPackaging = true } }
     defaultConfig {
         applicationId = 'dev.mypass'
         minSdk = 34

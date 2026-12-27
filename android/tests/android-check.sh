@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 blocked=0
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
-if [ ! -f "$sdk/platforms/android-37/android.jar" ]; then
+if [ ! -f "$sdk/platforms/android-37/android.jar" ] && [ ! -f "$sdk/platforms/android-37.0/android.jar" ]; then
     echo "Missing Android SDK platform 37"
     blocked=1
 fi
@@ -11,7 +11,7 @@ if ! command -v gradle >/dev/null; then
     echo "Missing Gradle"
     blocked=1
 fi
-if [ ! -f ../ui/build.gradle ]; then
+if [ ! -f ../ui/build.gradle ] && [ ! -f ../../ui/build.gradle ]; then
     echo "Missing sibling SmallThingz/ui checkout"
     blocked=1
 fi

@@ -49,14 +49,15 @@ inline bool onboardingTest(const QString &root) {
   };
   QByteArray second;
   {
-    VaultShell shell; shell.resize(1000,650); shell.show();
+    VaultShell shell; shell.resize(900,520); shell.show();
     ONBOARD_CHECK(wait([&]{return shell.fixtureReady();}));
-    ONBOARD_CHECK(shell.fixtureCatalogState().vaults.isEmpty() && !shell.fixtureWindow());
+    ONBOARD_CHECK(shell.fixtureCatalogState().vaults.isEmpty() && shell.fixtureWindow());
     ONBOARD_CHECK(!shell.findChild<QComboBox *>("vaultSelector")->isVisible());
-    auto create = shell.findChild<QPushButton *>("createVault");
-    ONBOARD_CHECK(create && create->isVisible() && create->isEnabled());
-    ONBOARD_CHECK(shell.findChild<QPushButton *>("openExistingVault")->isVisible());
-    create->click();
+    ONBOARD_CHECK(!shell.findChild<QPushButton *>("createVault")->isVisible());
+    auto *first = shell.fixtureWindow()->findChild<QLineEdit *>("password");
+    ONBOARD_CHECK(first && first->isVisible() && shell.fixtureWindow()->isCreating());
+    QCoreApplication::processEvents();
+    ONBOARD_CHECK(qAbs(first->mapTo(&shell, first->rect().center()).x()-shell.rect().center().x())<4);
     ONBOARD_CHECK(shell.fixtureSlot()=="personal" && VaultDir("personal").inspect()==Presence::Absent);
     ONBOARD_CHECK(enter(shell.fixtureWindow(),true));
     ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureCatalogState().selected=="personal";}));
@@ -68,6 +69,9 @@ inline bool onboardingTest(const QString &root) {
     auto *pw = w->findChild<QLineEdit *>("password");
     ONBOARD_CHECK(sync && sync->isVisible() && pw);
     w->fixtureHelperDir(root);
+    pw->setText("synthetic-onboarding-password");
+    sync->click();
+    ONBOARD_CHECK(w->settled() && w->message().contains("centeral-passwords") && pw->text().isEmpty());
     auto helper = [&](QString name, QByteArray script) {
       QFile file(root + "/" + name);
       return file.open(QIODevice::WriteOnly) && file.write("#!/bin/sh\n") == 10 &&
@@ -75,6 +79,9 @@ inline bool onboardingTest(const QString &root) {
     };
     const QByteArray account(64, 'a');
     ONBOARD_CHECK(helper("centeral-passwords", "test \"$*\" = --identity && echo " + account));
+    pw->setText("synthetic-onboarding-password");
+    sync->click();
+    ONBOARD_CHECK(w->settled() && w->message().contains("mypass-sync") && pw->text().isEmpty());
     auto marker = root + "/started";
     ONBOARD_CHECK(helper("mypass-sync", "touch \"$XDG_DATA_HOME/../started\"\n"
         "test $# = 0 && IFS= read -r line && test \"$line\" = "
@@ -99,14 +106,21 @@ inline bool onboardingTest(const QString &root) {
     ONBOARD_CHECK(box && !w->canSwitch());
     for (auto *button : box->buttons())
       if (box->buttonRole(button) == QMessageBox::AcceptRole) button->click();
-    ONBOARD_CHECK(wait([&]{return w->settled();}) && w->message().startsWith("Passwords synced") &&
+    ONBOARD_CHECK(wait([&]{return w->settled();}) && w->message().startsWith("Sync finished on this device") &&
                   pw->text().isEmpty() && pw->isVisible() && QFile::exists(marker));
+    ONBOARD_CHECK(helper("mypass-sync", "exit 1"));
+    box = prompt();
+    ONBOARD_CHECK(box);
+    for (auto *button : box->buttons())
+      if (box->buttonRole(button) == QMessageBox::AcceptRole) button->click();
+    ONBOARD_CHECK(wait([&]{return w->settled();}) && w->message().startsWith("Sync did not finish") &&
+                  pw->text().isEmpty() && pw->isVisible());
     ONBOARD_CHECK(helper("centeral-passwords", "echo invalid"));
     ONBOARD_CHECK(!prompt() && w->settled() && pw->text().isEmpty());
 
   }
   {
-    VaultShell shell; shell.resize(1000,650); shell.show();
+    VaultShell shell; shell.resize(900,520); shell.show();
     ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureWindow();}));
     ONBOARD_CHECK(shell.fixtureSlot()=="personal" && shell.fixtureCatalogState().vaults.size()==1);
     auto *password = shell.fixtureWindow()->findChild<QLineEdit *>("password");
@@ -124,7 +138,7 @@ inline bool onboardingTest(const QString &root) {
     ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureCatalogState().selected==second;}));
   }
   {
-    VaultShell shell; shell.resize(1000,650); shell.show();
+    VaultShell shell; shell.resize(900,520); shell.show();
     ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureWindow();}));
     ONBOARD_CHECK(shell.fixtureSlot()==second && shell.fixtureCatalogState().vaults.size()==2);
     ONBOARD_CHECK(shell.fixtureWindow()->findChild<QLineEdit *>("password")->text().isEmpty());
@@ -134,7 +148,7 @@ inline bool onboardingTest(const QString &root) {
   const QString dir = QString::fromUtf8(xdg) + "/mypass";
   ONBOARD_CHECK(QDir(dir).rename(QString::fromLatin1(second),"synthetic-offline-slot"));
   {
-    VaultShell shell; shell.resize(1000,650); shell.show();
+    VaultShell shell; shell.resize(900,520); shell.show();
     ONBOARD_CHECK(wait([&]{return shell.fixtureReady();}));
     ONBOARD_CHECK(!shell.fixtureWindow() && shell.fixtureCatalogState().unavailable &&
           shell.fixtureCatalogState().selected.isEmpty() &&

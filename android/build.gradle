@@ -5,3 +5,4 @@ buildscript {
         classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0'
     }
 }
+project(':native-ui').layout.buildDirectory = layout.buildDirectory.dir('native-ui')

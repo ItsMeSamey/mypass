@@ -8,9 +8,10 @@ url='https://github.com/ItsMeSamey/mypass'
 license=('MIT')
 depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'hicolor-icon-theme')
 makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf')
-_ui_pin=0be9246371e841ccd31e7c30f21aa2ca97405adf
-source=("smallthingz-ui-${_ui_pin}.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/${_ui_pin}")
-sha256sums=('cfef84c15a850d4251cd475268eeb9815576e07ae41a127ed4a772e900ce4dbd')
+_ui_pin=3718e568109d572d02e2f3b9ca4f70f399aa57b8
+# Put the verified git archive in SRCDEST before building.
+source=("smallthingz-ui-${_ui_pin}.tar.gz")
+sha256sums=('fa108a1d95f2604f646459b91419f4516f797ce72b00d20368356ee405082a83')
 # Keep the exact tested executable and private shared library.
 options=('!debug' '!lto' '!strip')
 
@@ -27,7 +28,7 @@ build(){
     # Resolve the exact locked public graph once, before any compilation.
     cargo metadata --manifest-path core/Cargo.toml --locked --offline --filter-platform x86_64-unknown-linux-gnu --format-version=1 >"$srcdir/mypass-metadata.json" || return 1
     cargo rustc --manifest-path core/Cargo.toml --release --lib --crate-type cdylib --locked --offline || return 1
-    cargo build --manifest-path core/Cargo.toml --release --bin mypassd --locked --offline || return 1
+    cargo build --manifest-path core/Cargo.toml --release --features centeral --bin mypass-sync --bin mypassd --locked --offline || return 1
     local lib="$CARGO_TARGET_DIR/release/libmypass_core.so" digest
     digest=$(sha256sum "$lib"|cut -d ' ' -f1) || return 1
     [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -63,7 +64,7 @@ check(){
     # The TOTP release touches the local actor, persistent history, wire framing
     # and locator. Exercise the actual lib + integration + daemon tests in one
     # release-profile invocation, reusing the same dependency target.
-    cargo test --manifest-path "$startdir/core/Cargo.toml" --release --lib --test local --bin mypassd --locked --offline -- --test-threads=1 || return 1
+    cargo test --features centeral --manifest-path "$startdir/core/Cargo.toml" --release --lib --test local --bin mypassd --locked --offline -- --test-threads=1 || return 1
     XDG_RUNTIME_DIR="$registry_fixture/runtime" XDG_DATA_HOME="$registry_fixture/data" \
       python3 -I -B "$startdir/packaging/test-registry.py" "$CARGO_TARGET_DIR/release/mypassd" "$registry_fixture" || return 1
     ctest --test-dir "$srcdir/qt" --output-on-failure --no-tests=error --parallel 1
@@ -72,6 +73,7 @@ check(){
 package(){
     _mypass_approved || return 1
     DESTDIR="$pkgdir" cmake --install "$srcdir/qt" || return 1
+    install -Dm755 "$srcdir/target/release/mypass-sync" "$pkgdir/usr/bin/mypass-sync" || return 1
     install -Dm755 "$srcdir/target/release/mypassd" "$pkgdir/usr/lib/mypass/mypassd" || return 1
     install -Dm644 "$startdir/desktop/service/mypass.socket" "$pkgdir/usr/lib/systemd/user/mypass.socket" || return 1
     install -Dm644 "$startdir/desktop/service/mypass.service" "$pkgdir/usr/lib/systemd/user/mypass.service" || return 1

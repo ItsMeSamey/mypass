@@ -32,4 +32,4 @@ fn token() -> Result<Id> {
 #[cfg(feature = "centeral")]
 mod sync;
 #[cfg(feature = "centeral")]
-pub use sync::sync_stdio;
+pub use sync::{sync_stdio,mobile_stdio};

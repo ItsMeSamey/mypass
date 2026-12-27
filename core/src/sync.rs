@@ -267,3 +267,6 @@ mod tests {
         }
     }
 }
+
+mod mobile;
+pub use mobile::mobile_stdio;
