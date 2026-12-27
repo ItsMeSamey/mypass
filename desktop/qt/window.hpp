@@ -192,6 +192,10 @@ inline bool receiptMatches(const PendingWrite &w, const Answer &a) {
 // Only an explicit user Copy creates this transient clipboard lease. It
 // belongs to QApplication, not to a vault window, so locking/switching does
 // not accidentally cancel expiry. Never touch PRIMARY or external content.
+inline bool ownsCopyLease(bool owns, const QByteArray &expected,
+                          const QByteArray &current) {
+  return owns && !expected.isEmpty() && expected == current;
+}
 class ClipboardLease final : public QObject {
   QTimer timer;
   QByteArray marker;
@@ -201,10 +205,12 @@ class ClipboardLease final : public QObject {
     connect(qApp,&QCoreApplication::aboutToQuit,this,[this]{ expire(); });
   }
   void expire() {
+    timer.stop();
     if (marker.isEmpty()) return;
     auto *c = QApplication::clipboard();
     const auto *m = c->mimeData(QClipboard::Clipboard);
-    if (c->ownsClipboard() && m && m->data("application/x-mypass-copy-lease")==marker)
+    if (m && ownsCopyLease(c->ownsClipboard(), marker,
+                          m->data("application/x-mypass-copy-lease")))
       c->clear(QClipboard::Clipboard);
     marker.clear();
   }
@@ -213,6 +219,9 @@ public:
     static auto *owner = new ClipboardLease;
     return *owner;
   }
+#ifdef MYPASS_TEST_HARNESS
+  void fixtureExpire() { expire(); }
+#endif
   void publish(const QString &password) {
     marker = QUuid::createUuid().toRfc4122();
     auto *mime = new QMimeData;
@@ -1264,6 +1273,8 @@ private:
       detailLayout->addWidget(label);
     }
     detailTitle.setFont(titleFont);
+    detailInfo.setObjectName("detailInformation");
+    revealed.setObjectName("detailRevealedPassword");
     view.setObjectName("details"); reveal.setObjectName("revealPassword");
     copy.setObjectName("copyPassword");
     detailLayout->addWidget(&view); detailLayout->addWidget(&edit);
@@ -1300,7 +1311,14 @@ private:
       }
       request(unlock ? MYPASS_UNLOCK : MYPASS_CREATE, std::move(b));
     });
-    connect(&password, &QLineEdit::returnPressed, &enter, &QPushButton::click);
+    connect(&password, &QLineEdit::returnPressed, this, [this] {
+      if (confirmation.isVisible() && confirmation.text().isEmpty()) {
+        confirmation.setFocus(Qt::OtherFocusReason);
+      } else {
+        enter.click();
+      }
+    });
+    connect(&confirmation, &QLineEdit::returnPressed, &enter, &QPushButton::click);
     connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) { if (state != Qt::ApplicationActive) hideReveal(); });
     connect(&lock, &QPushButton::clicked, this, [this] { seal(); });
     connect(&tabs, &QTabBar::currentChanged, this, [this] {

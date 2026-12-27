@@ -19,9 +19,24 @@ inline bool onboardingTest(const QString &root) {
     auto add = w->findChild<QPushButton *>("new");
     if (!pw || !confirm || !submit || !add || !pw->isVisible() || add->isVisible() ||
         confirm->isVisible()!=create) return false;
+    auto pressEnter = [](QLineEdit *field) {
+      QKeyEvent press(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+      QKeyEvent release(QEvent::KeyRelease, Qt::Key_Return, Qt::NoModifier);
+      QApplication::sendEvent(field, &press);
+      QApplication::sendEvent(field, &release);
+    };
+    QApplication::setActiveWindow(w->window());
+    pw->setFocus(Qt::OtherFocusReason);
+    if (!wait([&] { return pw->hasFocus(); })) return false;
     pw->setText("synthetic-onboarding-password");
-    if (create) confirm->setText("synthetic-onboarding-password");
-    submit->click();
+    if (create) {
+      pressEnter(pw);
+      if (!wait([&] { return confirm->hasFocus(); }) || !w->settled()) return false;
+      confirm->setText("synthetic-onboarding-password");
+      pressEnter(confirm);
+    } else {
+      pressEnter(pw);
+    }
     return wait([&] { return w->settled() && add->isEnabled() && add->isVisible(); });
   };
   QByteArray second;

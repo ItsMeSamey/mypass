@@ -339,6 +339,74 @@ inline bool uiTest(Window &w) {
   CHECK(!find(first)->isHidden() && !find(second)->isHidden());
   for (const auto &id : initial) CHECK(find(id)->isHidden());
   types->setCurrentIndex(0);
+  // Exercise the actual linked detail read and explicit export through Qt's
+  // private offscreen clipboard. The offscreen platform need not report native
+  // ownership; the ownership predicate below tests BOTH branches explicitly.
+  CHECK(QApplication::platformName() == "offscreen");
+  auto *clipboard = QApplication::clipboard();
+  clipboard->setText("synthetic-before-copy", QClipboard::Clipboard);
+  const bool primary = clipboard->supportsSelection();
+  if (primary) clipboard->setText("synthetic-primary", QClipboard::Selection);
+  auto *detail = w.findChild<QLabel *>("detailInformation");
+  auto *detailSecret = w.findChild<QLabel *>("detailRevealedPassword");
+  CHECK(detail && detailSecret);
+  QApplication::setActiveWindow(&w);
+  QCoreApplication::processEvents();
+  CHECK(w.isActiveWindow());
+  tree->setCurrentItem(find(first));
+  CHECK(detail->text().contains("synthetic-one") &&
+        !detail->text().contains("test-only-password-one") &&
+        detailSecret->text().isEmpty());
+  button("details")->click();
+  CHECK(wait() && detail->text().contains("https://example.invalid") &&
+        !detail->text().contains("test-only-password-one"));
+  button("revealPassword")->click();
+  CHECK(wait() && detailSecret->text()=="test-only-password-one" &&
+        detailSecret->textInteractionFlags()==Qt::NoTextInteraction &&
+        clipboard->text(QClipboard::Clipboard)=="synthetic-before-copy");
+  QElapsedTimer revealTime; revealTime.start();
+  while (!detailSecret->text().isEmpty() && revealTime.elapsed()<6500) {
+    QCoreApplication::processEvents(); QThread::msleep(15);
+  }
+  CHECK(detailSecret->text().isEmpty());
+  button("revealPassword")->click();
+  CHECK(wait() && detailSecret->text()=="test-only-password-one");
+  tree->setCurrentItem(find(second));
+  CHECK(detailSecret->text().isEmpty());
+  tree->setCurrentItem(find(first));
+  button("copyPassword")->click();
+  CHECK(wait() && clipboard->text(QClipboard::Clipboard)=="test-only-password-one" &&
+        detailSecret->text().isEmpty());
+  const auto marker = clipboard->mimeData(QClipboard::Clipboard)->data("application/x-mypass-copy-lease");
+  CHECK(marker.size()==16 && ownsCopyLease(true,marker,marker) &&
+        !ownsCopyLease(false,marker,marker) && !ownsCopyLease(true,marker,{}) &&
+        !ownsCopyLease(true,{},{}));
+  // Replacement by newer clipboard content must survive the original lease.
+  clipboard->setText("synthetic-newer-owner", QClipboard::Clipboard);
+  ClipboardLease::instance().fixtureExpire();
+  CHECK(clipboard->text(QClipboard::Clipboard)=="synthetic-newer-owner");
+  button("copyPassword")->click();
+  CHECK(wait() && clipboard->text(QClipboard::Clipboard)=="test-only-password-one");
+  const auto marker2 = clipboard->mimeData(QClipboard::Clipboard)->data("application/x-mypass-copy-lease");
+  CHECK(marker2.size()==16 && marker2!=marker && !ownsCopyLease(true,marker,marker2));
+  button("revealPassword")->click();
+  CHECK(wait() && detailSecret->text()=="test-only-password-one");
+  button("lock")->click();
+  CHECK(wait() && !detailSecret->isVisible() && detailSecret->text().isEmpty() &&
+        clipboard->text(QClipboard::Clipboard)=="test-only-password-one");
+  const bool reportsOwnership = clipboard->ownsClipboard();
+  ClipboardLease::instance().fixtureExpire();
+  CHECK(reportsOwnership ? clipboard->text(QClipboard::Clipboard).isEmpty()
+                         : clipboard->text(QClipboard::Clipboard)=="test-only-password-one");
+  if (primary) CHECK(clipboard->text(QClipboard::Selection)=="synthetic-primary");
+  // This is a private synthetic clipboard. Clear fixture content regardless
+  // of offscreen ownership limitations, never claim native compositor proof.
+  clipboard->clear(QClipboard::Clipboard);
+  if (primary) clipboard->clear(QClipboard::Selection);
+  pw->setText("synthetic-view-only-passphrase");
+  button("enter")->click();
+  CHECK(wait() && ids().contains(first) && ids().contains(second));
+  qInfo() << "PASS linked details, reveal timeout/selection/lock, copy lease and replacement";
   bool editedLogin = false, lockRemasked = false;
   auto openLogin = [&](const QString &id, const QString &name,
                        const QString &before, bool lockDuringReveal) {
