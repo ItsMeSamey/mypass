@@ -120,8 +120,21 @@ inline bool boundIdentityTest(const QString &root) {
   CHECK(bound.lock() == MYPASS_OK);
   CHECK(QFile::rename(first, first + ".saved"));
   CHECK(QFile::rename(other, first));
-  CHECK(bound.call(MYPASS_UNLOCK, password).status == MYPASS_CONFLICT);
-  CHECK(bound.close() == MYPASS_OK);
+  const auto locked = bound.current();
+  const auto refused = bound.call(MYPASS_UNLOCK, password);
+  // Engine::unlock intentionally maps an authenticated but different vault ID
+  // to Authentication, just like an invalid encrypted document. No promotion.
+  CHECK(refused.status == MYPASS_AUTHENTICATION && refused.payload.bytes.isEmpty() &&
+        bound.current() == locked);
+  const auto hidden = bound.call(MYPASS_LIVE);
+  CHECK(hidden.status == MYPASS_LOCKED && hidden.payload.bytes.isEmpty() &&
+        bound.current() == locked);
+  CHECK(QFile::rename(first, other));
+  CHECK(QFile::rename(first + ".saved", first));
+  CHECK(bound.call(MYPASS_UNLOCK, password).status == MYPASS_OK &&
+        bound.current() != locked);
+  CHECK(bound.lock() == MYPASS_OK && bound.close() == MYPASS_OK);
+  qInfo() << "PASS same-client replacement rejected, original restored and unlocked";
   return true;
 }
 
@@ -240,14 +253,21 @@ inline bool uiTest(Window &w) {
   const auto initial = ids();
   CHECK(button("newLogin") && button("newLogin")->isEnabled());
   QString first, second;
-  bool revealed = false;
+  bool revealed = true, inactiveDenied = true;
   auto addLogin = [&](const QString &name, const QString &secret, QString &id) {
     const auto before = ids();
     bool filled = false;
-    QTimer::singleShot(0, &w, [&] {
+    QTimer waiter;
+    QElapsedTimer activation;
+    activation.start();
+    QObject::connect(&waiter, &QTimer::timeout, &w, [&] {
       auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-      if (!dialog || dialog->objectName() != "loginEditor")
+      if (!dialog || dialog->objectName() != "loginEditor") return;
+      if (!dialog->isVisible() || !dialog->isActiveWindow()) {
+        if (activation.elapsed() >= 2000) { waiter.stop(); dialog->reject(); }
         return;
+      }
+      waiter.stop();
       auto title = dialog->findChild<QLineEdit *>("loginTitle");
       auto site = dialog->findChild<QLineEdit *>("loginOrigin");
       auto user = dialog->findChild<QLineEdit *>("loginUsername");
@@ -265,17 +285,28 @@ inline bool uiTest(Window &w) {
       pass->setText(secret);
       const bool masked = pass->echoMode() == QLineEdit::Password &&
                           !shownText->isVisible() && shownText->text().isEmpty();
+      // Exercise the actual Qt active-window predicate after a real modal
+      // activation. Explicit synthetic deactivation must not expose the text.
+      QApplication::setActiveWindow(nullptr);
+      const bool inactive = !dialog->isActiveWindow();
       QMetaObject::invokeMethod(reveal, "pressed");
-      const bool shown = shownText->isVisible() && shownText->text() == secret &&
+      inactiveDenied = inactiveDenied && inactive && !shownText->isVisible() && shownText->text().isEmpty();
+      QMetaObject::invokeMethod(reveal, "released");
+      QApplication::setActiveWindow(dialog);
+      const bool active = dialog->isActiveWindow();
+      QMetaObject::invokeMethod(reveal, "pressed");
+      const bool shown = active && shownText->isVisible() && shownText->text() == secret &&
                          shownText->textInteractionFlags() == Qt::NoTextInteraction &&
                          pass->echoMode() == QLineEdit::Password;
       QMetaObject::invokeMethod(reveal, "released");
-      revealed = revealed || (masked && shown && !shownText->isVisible() &&
+      revealed = revealed && (masked && shown && !shownText->isVisible() &&
                                shownText->text().isEmpty());
       filled = masked && pass->echoMode() == QLineEdit::Password;
       actions->button(QDialogButtonBox::Save)->click();
     });
+    waiter.start(5);
     button("newLogin")->click();
+    waiter.stop();
     if (!wait() || !filled)
       return false;
     const auto added = ids() - before;
@@ -286,7 +317,9 @@ inline bool uiTest(Window &w) {
   };
   CHECK(addLogin("synthetic-one", "test-only-password-one", first));
   CHECK(addLogin("synthetic-two", "test-only-password-two", second));
-  CHECK(revealed && first != second && !initial.contains(first) &&
+  CHECK(inactiveDenied);
+  CHECK(revealed);
+  CHECK(first != second && !initial.contains(first) &&
         !initial.contains(second) && ids().size() == 3);
   bool editedLogin = false, lockRemasked = false;
   auto openLogin = [&](const QString &id, const QString &name,
@@ -296,10 +329,15 @@ inline bool uiTest(Window &w) {
       return false;
     tree->setCurrentItem(row);
     QTimer waiter;
+    QElapsedTimer activation;
+    activation.start();
     QObject::connect(&waiter, &QTimer::timeout, &w, [&] {
       auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-      if (!dialog || dialog->objectName() != "loginEditor")
+      if (!dialog || dialog->objectName() != "loginEditor") return;
+      if (!dialog->isVisible() || !dialog->isActiveWindow()) {
+        if (activation.elapsed() >= 2000) { waiter.stop(); dialog->reject(); }
         return;
+      }
       waiter.stop();
       auto site = dialog->findChild<QLineEdit *>("loginOrigin");
       auto user = dialog->findChild<QLineEdit *>("loginUsername");
@@ -346,14 +384,22 @@ inline bool uiTest(Window &w) {
     if (!button(action) || !button(action)->isEnabled()) return false;
     const auto before = ids();
     bool filled = false;
-    QTimer::singleShot(0, &w, [&] {
+    QTimer waiter;
+    QElapsedTimer activation; activation.start();
+    QObject::connect(&waiter, &QTimer::timeout, &w, [&] {
       auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-      if (!dialog || dialog->objectName() != editorName)
+      if (!dialog || dialog->objectName() != editorName) return;
+      if (!dialog->isVisible() || !dialog->isActiveWindow()) {
+        if (activation.elapsed() >= 2000) { waiter.stop(); dialog->reject(); }
         return;
+      }
+      waiter.stop();
       filled = fill(dialog);
       if (!filled) dialog->reject();
     });
+    waiter.start(5);
     button(action)->click();
+    waiter.stop();
     if (!wait() || !filled) return false;
     const auto added = ids() - before;
     if (added.size() != 1) return false;
@@ -421,9 +467,14 @@ inline bool uiTest(Window &w) {
     tree->setCurrentItem(row);
     bool edited = false;
     QTimer waiter;
+    QElapsedTimer activation; activation.start();
     QObject::connect(&waiter, &QTimer::timeout, &w, [&] {
       auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
       if (!dialog || dialog->objectName() != editorName) return;
+      if (!dialog->isVisible() || !dialog->isActiveWindow()) {
+        if (activation.elapsed() >= 2000) { waiter.stop(); dialog->reject(); }
+        return;
+      }
       waiter.stop();
       edited = edit(dialog);
       if (!edited) dialog->reject();
