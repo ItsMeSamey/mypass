@@ -14,6 +14,17 @@ class ProviderManifestTest(unittest.TestCase):
         for manifest in manifests:
             self.assertEqual(ET.parse(manifest).findall(".//service"), [], str(manifest))
 
+    def test_sync_stays_in_its_variant(self):
+        for variant, suffix in (("debug", ".syncqa"), ("release", "")):
+            manifests = [ET.parse(ROOT / "app/src" / source / "AndroidManifest.xml")
+                         for source in ("main", variant)]
+            def centeral_names(path):
+                return [value for doc in manifests for tag in doc.findall(path)
+                        if (value := tag.get(ANDROID + "name", "")).startswith("com.smallthingz.centeral")]
+            peer = "com.smallthingz.centeral" + suffix
+            self.assertEqual(centeral_names("./queries/package"), [peer])
+            self.assertEqual(centeral_names("./uses-permission"), [peer + ".permission.SYNC"])
+
     def test_reference_requires_system_and_is_disabled(self):
         expected = {
             "dev.mypass.MyPassAutofillService": ("BIND_AUTOFILL_SERVICE", "autofill-service"),

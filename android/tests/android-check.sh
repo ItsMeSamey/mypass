@@ -15,6 +15,13 @@ if [ ! -f ../ui/build.gradle ] && [ ! -f ../../ui/build.gradle ]; then
     echo "Missing sibling SmallThingz/ui checkout"
     blocked=1
 fi
+if [ -z "${ANDROID_NDK_HOME:-}" ] || ! command -v cargo >/dev/null; then
+    echo "Set ANDROID_NDK_HOME and install Cargo with the aarch64-linux-android target"
+    blocked=1
+fi
 if [ "$blocked" = 1 ]; then exit 2; fi
 export ANDROID_HOME="$sdk"
-gradle --offline --no-daemon :native-ui:compileDebugKotlin :app:processDebugMainManifest :app:processDebugResources :app:compileDebugKotlin
+gradle --offline --no-daemon \
+    :app:processDebugResources :app:compileDebugJavaWithJavac :app:mergeDebugNativeLibs \
+    :app:processReleaseResources :app:compileReleaseJavaWithJavac :app:mergeReleaseNativeLibs
+python3 tests/test_providers.py

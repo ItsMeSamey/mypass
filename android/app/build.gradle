@@ -1,10 +1,26 @@
 apply plugin: 'com.android.application'
 repositories { google(); mavenCentral() }
+def nativeDir = layout.buildDirectory.dir('generated/mypassJni')
+def buildNative = tasks.register('buildNative', Exec) {
+    commandLine 'sh', rootProject.file('build-native.sh'), nativeDir.get().asFile
+    if (gradle.startParameter.offline) environment 'CARGO_NET_OFFLINE', 'true'
+    doLast {
+        def helper = nativeDir.get().file('arm64-v8a/libmypass.so').asFile
+        if (!helper.isFile() || helper.length() == 0) throw new GradleException("Missing native helper: $helper")
+    }
+}
+tasks.named('preBuild').configure { dependsOn buildNative }
+
 android {
     namespace = 'dev.mypass'
     compileSdk = 37
     buildTypes { debug { applicationIdSuffix ".syncqa" } }
-    packaging { jniLibs { useLegacyPackaging = true } }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            keepDebugSymbols += ['**/libmypass.so'] // Already stripped by the NDK.
+        }
+    }
     defaultConfig {
         applicationId = 'dev.mypass'
         minSdk = 34
@@ -15,6 +31,7 @@ android {
     // Reuse the one authoritative Java JNI declaration, not a copied V1 API.
     sourceSets {
         main {
+            jniLibs.setSrcDirs([nativeDir])
             java {
                 srcDir '../../core/bindings'
                 exclude '**/Smoke.java'
