@@ -1,0 +1,23 @@
+[Unit]
+Description=MyPass session request
+
+[Service]
+StandardInput=socket
+ExecStart=/usr/lib/mypass/resume
+RuntimeMaxSec=3
+LimitCORE=0
+CapabilityBoundingSet=CAP_SYS_PTRACE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=~@debug @mount @reboot @swap @module @raw-io @clock

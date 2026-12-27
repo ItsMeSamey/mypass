@@ -467,9 +467,10 @@ class Window final : public QWidget {
   bool unsafe = false, recoveryOnly = false, requiresUnlock = false;
   QTimer idle, codeTimer, syncWake;
   SessionKey cache;
+  QAction *resume = nullptr;
   bool keep = false;
   static constexpr int hourMs = 60 * 60 * 1000;
-  qint64 lockAt = 0;
+  qint64 lockAt = 0, renewedAt = -60000;
   static qint64 bootMs() {
     timespec t{};
     if (clock_gettime(CLOCK_BOOTTIME, &t)) return -1;
@@ -477,6 +478,10 @@ class Window final : public QWidget {
   }
   void refreshIdle(qint64 now) {
     if (keep) { idle.stop(); return; }
+    if (now >= 0 && now - renewedAt >= 30000) {
+      renewedAt = now;
+      cache.timeout(hourMs / 1000);
+    }
     lockAt = now + hourMs;
     idle.start(now < 0 ? 0 : hourMs);
   }
@@ -1783,10 +1788,14 @@ class Window final : public QWidget {
                     requiresUnlock = true;
                 }
                 if ((op == MYPASS_UNLOCK || op == MYPASS_CREATE) && result->verifiedOrigin != Id{} &&
-                    (result->status == MYPASS_OK || result->status == MYPASS_COMMITTED) && stay->isChecked()) {
+                    (result->status == MYPASS_OK || result->status == MYPASS_COMMITTED) && resume->isChecked()) {
                   cache.bind(result->verifiedOrigin);
-                  keep = cache.save(input->bytes);
-                  if (!keep) syncWarning = "Session keyring unavailable. MyPass will lock after one hour.";
+                  keep = stay->isChecked();
+                  renewedAt = bootMs();
+                  if (!cache.save(input->bytes, keep ? 0 : hourMs / 1000)) {
+                    keep = false;
+                    syncWarning = "Session keyring unavailable.";
+                  }
                 }
                 wipe(input->bytes);
                 receive(op, *result);
@@ -1939,8 +1948,7 @@ public:
       if (requiresUnlock && !unsafe && expectedOrigin != Id{} && !busy && password.text().isEmpty()) {
         cache.bind(expectedOrigin);
         Buffer saved;
-        if (cache.restore(saved.bytes)) {
-          stay->setChecked(true);
+        if (resume->isChecked() && cache.restore(saved.bytes)) {
           request(MYPASS_UNLOCK, std::move(saved.bytes));
         }
       } else discoverVault();
@@ -2033,6 +2041,9 @@ private:
     settings = new smallthingz::IconButton("Settings","preferences-system",QStyle::SP_FileDialogDetailedView);
     settings->setObjectName("vaultSettings");
     auto vaultMenu = new QMenu(settings);
+    resume = vaultMenu->addAction("Resume after closing");
+    resume->setCheckable(true);
+    resume->setChecked(QSettings("ItsMeSamey","MyPass").value("resume/" + stayKey(),true).toBool());
     stay = vaultMenu->addAction("Stay unlocked until I lock");
     stay->setCheckable(true);
     stay->setChecked(QSettings("ItsMeSamey","MyPass").value(stayKey(),false).toBool());
@@ -2045,20 +2056,22 @@ private:
     connect(createVault,&QAction::triggered,this,[this]{
       if (active && !busy && anotherVault) { createAfterLock = true; seal(); }
     });
+    stay->setEnabled(resume->isChecked());
+    connect(resume,&QAction::triggered,this,[this](bool on){
+      QSettings("ItsMeSamey","MyPass").setValue("resume/" + stayKey(),on);
+      stay->setEnabled(on);
+      if (!on) {
+        cache.forget();
+        stay->setChecked(false);
+        QSettings("ItsMeSamey","MyPass").setValue(stayKey(),false);
+        keep=false;
+        refreshIdle(bootMs());
+      }
+    });
     connect(stay,&QAction::triggered,this,[this](bool on){
-      if (!active || busy) return;
-      if (on) {
-        QMessageBox box(QMessageBox::Warning,"Stay unlocked",
-            "From your next unlock, save the master password in the Linux session keyring? Programs sharing that keyring can read it. Lock removes it.",
-            QMessageBox::Cancel | QMessageBox::Yes,this);
-        box.setDefaultButton(QMessageBox::Cancel);
-        editor=&box;
-        const bool accept=box.exec()==QMessageBox::Yes;
-        editor=nullptr;
-        if (!active || !accept) { stay->setChecked(false); return; }
-      } else cache.forget();
       QSettings("ItsMeSamey","MyPass").setValue(stayKey(),on);
-      keep=on;
+      keep = on && cache.timeout(0);
+      renewedAt = -60000;
       refreshIdle(bootMs());
     });
     connect(sync,&QAction::triggered,this,[this](bool on){ changeSync(on); });

@@ -1,0 +1,13 @@
+[Unit]
+Description=MyPass local session access
+
+[Socket]
+ListenSequentialPacket=/run/mypass-resume.sock
+Accept=yes
+SocketMode=0666
+MaxConnections=16
+MaxConnectionsPerSource=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
