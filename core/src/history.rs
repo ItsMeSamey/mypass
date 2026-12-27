@@ -743,3 +743,14 @@ mod reserve_tests {
         h.validate().unwrap();
     }
 }
+
+#[cfg(feature = "centeral")]
+impl History {
+    pub(crate) fn logins(&self) -> Result<Self> {
+        let rows = self.revisions.iter().filter(|r| matches!(r.record.item, Item::Login { .. }));
+        let filtered = Self { revisions: rows.cloned().collect() };
+        // Never include another record type to complete a mixed lineage.
+        filtered.validate()?;
+        Ok(filtered)
+    }
+}

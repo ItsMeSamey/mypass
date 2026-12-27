@@ -23,6 +23,8 @@ inline bool onboardingTest(const QString &root) {
     auto confirm = w->findChild<QLineEdit *>("confirmation");
     auto submit = w->findChild<QPushButton *>("enter");
     auto add = w->findChild<QPushButton *>("new");
+    auto sync = w->findChild<QPushButton *>("syncPasswords");
+    if (!sync || sync->isVisible() == create) return false;
     if (!pw || !confirm || !submit || !add || !pw->isVisible() || add->isVisible() ||
         confirm->isVisible()!=create) return false;
     auto pressEnter = [](QLineEdit *field) {
@@ -43,7 +45,7 @@ inline bool onboardingTest(const QString &root) {
     } else {
       pressEnter(pw);
     }
-    return wait([&] { return w->settled() && add->isEnabled() && add->isVisible(); });
+    return wait([&] { return w->settled() && add->isEnabled() && add->isVisible() && !sync->isVisible(); });
   };
   QByteArray second;
   {
@@ -61,6 +63,47 @@ inline bool onboardingTest(const QString &root) {
     shell.fixtureWindow()->findChild<QPushButton *>("lock")->click();
     ONBOARD_CHECK(wait([&]{return shell.fixtureWindow()->canSwitch();}));
     ONBOARD_CHECK(!shell.fixtureWindow()->findChild<QTreeWidget *>()->isVisible());
+    auto *w = shell.fixtureWindow();
+    auto *sync = w->findChild<QPushButton *>("syncPasswords");
+    auto *pw = w->findChild<QLineEdit *>("password");
+    ONBOARD_CHECK(sync && sync->isVisible() && pw);
+    w->fixtureHelperDir(root);
+    auto helper = [&](QString name, QByteArray script) {
+      QFile file(root + "/" + name);
+      return file.open(QIODevice::WriteOnly) && file.write("#!/bin/sh\n") == 10 &&
+             file.write(script) == script.size() && fchmod(file.handle(), 0700) == 0;
+    };
+    const QByteArray account(64, 'a');
+    ONBOARD_CHECK(helper("centeral-passwords", "test \"$*\" = --identity && echo " + account));
+    auto marker = root + "/started";
+    ONBOARD_CHECK(helper("mypass-sync", "touch \"$XDG_DATA_HOME/../started\"\n"
+        "test $# = 0 && IFS= read -r line && test \"$line\" = "
+        "'{\"account\":\"" + account + "\",\"origin\":\"" +
+        hexId(shell.fixtureCatalogState().vaults.first().origin) +
+        "\",\"password\":\"synthetic-onboarding-password\",\"path\":\"'\"$XDG_DATA_HOME\"'/mypass/personal/vault.mypass\"}'\n"));
+    auto prompt = [&]() -> QMessageBox * {
+      pw->setText("synthetic-onboarding-password");
+      sync->click();
+      if (!wait([&]{ return QApplication::activeModalWidget() || w->settled(); })) return nullptr;
+      return qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+    };
+    auto *box = prompt();
+    ONBOARD_CHECK(box && box->text().contains(QString::fromLatin1(account)) &&
+                  box->text().contains("Trash") && box->defaultButton() == box->button(QMessageBox::Cancel));
+    box->reject();
+    ONBOARD_CHECK(w->settled() && pw->text().isEmpty() && !QFile::exists(marker));
+    ONBOARD_CHECK(prompt());
+    w->deactivate();
+    ONBOARD_CHECK(wait([&]{return w->settled();}) && pw->text().isEmpty() && !QFile::exists(marker));
+    box = prompt();
+    ONBOARD_CHECK(box && !w->canSwitch());
+    for (auto *button : box->buttons())
+      if (box->buttonRole(button) == QMessageBox::AcceptRole) button->click();
+    ONBOARD_CHECK(wait([&]{return w->settled();}) && w->message().startsWith("Passwords synced") &&
+                  pw->text().isEmpty() && pw->isVisible() && QFile::exists(marker));
+    ONBOARD_CHECK(helper("centeral-passwords", "echo invalid"));
+    ONBOARD_CHECK(!prompt() && w->settled() && pw->text().isEmpty());
+
   }
   {
     VaultShell shell; shell.resize(1000,650); shell.show();

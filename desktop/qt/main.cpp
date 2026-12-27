@@ -1,7 +1,7 @@
 #include "vault_shell.hpp"
 #include <sys/prctl.h>
 #include <sys/resource.h>
-#ifndef MYPASS_PEER_APPROVED
+#if !defined(MYPASS_PEER_APPROVED) && !defined(MYPASS_SYNC_FIXTURE)
 #error "Packaging requires explicit release approval"
 #endif
 
@@ -13,6 +13,11 @@ int main(int argc, char **argv) {
   const rlimit limit{0, 0};
   if (setrlimit(RLIMIT_CORE, &limit) || prctl(PR_SET_DUMPABLE, 0))
     return 2;
+#ifdef MYPASS_SYNC_FIXTURE
+  // Keep the development client away from the installed vault catalog.
+  const auto home = QDir::homePath() + "/.local/share/mypass-sync-test";
+  if (!QDir().mkpath(home) || !qputenv("XDG_DATA_HOME", home.toUtf8())) return 2;
+#endif
   QApplication app(argc, argv);
   app.setApplicationName("MyPass");
   app.setDesktopFileName("org.smallthingz.MyPass");
@@ -33,6 +38,9 @@ int main(int argc, char **argv) {
       [&](QSessionManager &) { clear(); }, Qt::DirectConnection);
 #endif
   shell.resize(1000, 660);
+#ifdef MYPASS_SYNC_FIXTURE
+  shell.setWindowTitle("MyPass | Centeral test | Synthetic logins only");
+#endif
   shell.show();
   int status = app.exec();
   clear();

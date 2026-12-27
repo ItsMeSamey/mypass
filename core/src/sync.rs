@@ -1,0 +1,269 @@
+//! Only this trusted helper sees the master password. Centeral holds opaque
+//! snapshots, one per enrolled writer. An old snapshot cannot remove a revision.
+use crate::{crypto::Session, engine::Engine, history::History, Error, Id, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{self, Read, Write},
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX: usize = 3 * 1024 * 1024;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    path: PathBuf,
+    password: String,
+    account: String,
+    origin: String,
+}
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.password.zeroize()
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    account: String,
+    device: String,
+    vault: Id,
+    logins: History,
+}
+
+fn key(account: &str, password: &[u8]) -> Result<Session> {
+    let salt = Sha256::digest(format!("MyPass/Centeral/logins/v1/{account}"));
+    Session::derive(password, salt[..16].try_into().unwrap())
+}
+fn read<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
+    let mut b = [0; N];
+    r.read_exact(&mut b).map_err(|_| Error::Io)?;
+    Ok(b)
+}
+fn device(r: &mut impl Read) -> Result<String> {
+    let id = read::<64>(r)?;
+    if !id.iter().all(u8::is_ascii_hexdigit) {
+        return Err(Error::Invalid);
+    }
+    String::from_utf8(id.to_vec()).map_err(|_| Error::Invalid)
+}
+fn exchange(input: &Input, engine: &mut Engine, stream: &mut impl Read) -> Result<Vec<u8>> {
+    let owner = device(stream)?;
+    let session = key(&input.account, input.password.as_bytes())?;
+    let mut merged = engine.history().logins()?;
+    let mut local = None;
+    let mut total = 0;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let len = u32::from_be_bytes(read(stream)?) as usize;
+        if len == 0 {
+            break;
+        }
+        total += len;
+        if len > MAX || total > 32 * 1024 * 1024 || seen.len() >= 128 {
+            return Err(Error::TooLarge);
+        }
+        let source = device(stream)?;
+        if !seen.insert(source.clone()) {
+            return Err(Error::Conflict);
+        }
+        let mut bytes = vec![0; len];
+        stream.read_exact(&mut bytes).map_err(|_| Error::Io)?;
+        let plain = session.decrypt(&bytes)?;
+        let snap: Snapshot = serde_json::from_slice(&plain).map_err(|_| Error::Authentication)?;
+        if snap.account != input.account
+            || snap.device != source
+            || snap.vault == [0; 16]
+            || snap.logins.logins()?.count() != snap.logins.count()
+        {
+            return Err(Error::Authentication);
+        }
+        merged.merge(&snap.logins)?;
+        if source == owner {
+            if snap.vault != engine.id() {
+                return Err(Error::Conflict);
+            }
+            local = Some((snap.logins, bytes));
+        }
+    }
+    let output = if let Some((_, bytes)) = local.filter(|(h, _)| h.count() == merged.count()) {
+        bytes
+    } else {
+        let snapshot = Snapshot {
+            account: input.account.clone(),
+            device: owner,
+            vault: engine.id(),
+            logins: merged.clone(),
+        };
+        let size = crate::history::serialized_size(&snapshot)?;
+        if size + 64 > MAX {
+            return Err(Error::TooLarge);
+        }
+        let mut buf = Zeroizing::new(Vec::with_capacity(size));
+        serde_json::to_writer(&mut *buf, &snapshot).map_err(|_| Error::Invalid)?;
+        session.seal(&mut buf)?
+    };
+    engine.accept_logins(&input.path, &merged)?;
+    Ok(output)
+}
+fn run(input: Input) -> Result<()> {
+    if !input.path.is_absolute()
+        || input.account.len() != 64
+        || !input.account.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(Error::Invalid);
+    }
+    let mut engine = Engine::unlock(&input.path, input.password.as_bytes(), None)?;
+    if data_encoding::HEXLOWER.encode(&engine.creation()) != input.origin {
+        return Err(Error::Conflict);
+    }
+    let bridge = std::env::current_exe()
+        .map_err(|_| Error::Io)?
+        .with_file_name("centeral-passwords");
+    let mut child = Command::new(bridge)
+        .arg(&input.account)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| Error::Unavailable)?;
+    let result = exchange(
+        &input,
+        &mut engine,
+        &mut child.stdout.take().ok_or(Error::Io)?,
+    );
+    let mut sink = child.stdin.take().ok_or(Error::Io)?;
+    let sent = result.and_then(|bytes| {
+        sink.write_all(&(bytes.len() as u32).to_be_bytes())
+            .and_then(|_| sink.write_all(&bytes))
+            .map_err(|_| Error::Io)
+    });
+    drop(sink);
+    if !child.wait().map_err(|_| Error::Io)?.success() {
+        return Err(Error::Unavailable);
+    }
+    sent
+}
+pub fn sync_stdio() -> bool {
+    let mut buf = Zeroizing::new(Vec::with_capacity(65537));
+    io::stdin().take(65537).read_to_end(&mut buf).is_ok()
+        && buf.len() <= 65536
+        && serde_json::from_slice(&buf).is_ok_and(|input| run(input).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        history::{Change, View},
+        token, Item,
+    };
+    fn login(s: &str) -> Item {
+        Item::Login {
+            title: "Fixture".into(),
+            origin: "example.test".into(),
+            username: "fixture".into(),
+            password: s.into(),
+        }
+    }
+    fn frame(owner: &str, entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = owner.as_bytes().to_vec();
+        for (device, b) in entries {
+            out.extend((b.len() as u32).to_be_bytes());
+            out.extend(device.as_bytes());
+            out.extend(*b);
+        }
+        out.extend([0; 4]);
+        out
+    }
+    #[test]
+    fn two_vaults_keep_forks_and_reject_bad_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let make = |name: &str| {
+            let i = Input {
+                path: dir.path().join(name),
+                account: "c".repeat(64),
+                origin: "".into(),
+                password: "test fixture".into(),
+            };
+            let e = Engine::create(&i.path, i.password.as_bytes(), token().unwrap(), || Ok(()))
+                .unwrap();
+            (i, e)
+        };
+        let (ia, mut va) = make("a");
+        let (ib, mut vb) = make("b");
+        let root = va
+            .change(
+                &ia.path,
+                token().unwrap(),
+                Change::Insert(login("private-password")),
+                || Ok(()),
+            )
+            .unwrap()
+            .item;
+        va.change(
+            &ia.path,
+            token().unwrap(),
+            Change::Insert(Item::SecureNote {
+                title: "local".into(),
+                body: "only".into(),
+            }),
+            || Ok(()),
+        )
+        .unwrap();
+        let first = exchange(&ia, &mut va, &mut frame(&a, &[]).as_slice()).unwrap();
+        assert!(!first.windows(16).any(|w| w == b"private-password"));
+        let second = exchange(&ib, &mut vb, &mut frame(&b, &[(&a, &first)]).as_slice()).unwrap();
+        assert_eq!(vb.history().count(), 1);
+        assert!(vb.history().reveal(root).unwrap() == &login("private-password"));
+        va.change(&ia.path, token().unwrap(), Change::Delete(root), || Ok(()))
+            .unwrap();
+        vb.change(
+            &ib.path,
+            token().unwrap(),
+            Change::Replace(root, login("offline edit")),
+            || Ok(()),
+        )
+        .unwrap();
+        let edit = exchange(
+            &ib,
+            &mut vb,
+            &mut frame(&b, &[(&a, &first), (&b, &second)]).as_slice(),
+        )
+        .unwrap();
+        let both = exchange(
+            &ia,
+            &mut va,
+            &mut frame(&a, &[(&b, &edit), (&a, &first)]).as_slice(),
+        )
+        .unwrap();
+        let replay = exchange(
+            &ib,
+            &mut vb,
+            &mut frame(&b, &[(&a, &both), (&b, &edit)]).as_slice(),
+        )
+        .unwrap();
+        let before = vb.snapshot();
+        let old = exchange(
+            &ib,
+            &mut vb,
+            &mut frame(&b, &[(&a, &first), (&b, &replay)]).as_slice(),
+        )
+        .unwrap();
+        assert_eq!(replay, old);
+        let mut bad = both.clone();
+        bad[65] ^= 1;
+        for (id, payload) in [(&a, bad.as_slice()), (&b, &both), (&b, &second[..20])] {
+            assert!(exchange(&ib, &mut vb, &mut frame(&b, &[(id, payload)]).as_slice()).is_err());
+        }
+        assert_eq!(before, vb.snapshot());
+        let reopened = Engine::unlock(&ib.path, ib.password.as_bytes(), Some(vb.id())).unwrap();
+        assert_eq!(reopened.history().count(), 3);
+        for view in [View::Trash, View::Live] {
+            assert!(reopened.history().summaries(view)[0].conflict)
+        }
+    }
+}

@@ -29,3 +29,11 @@ opt-level = 2
 
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+centeral = []
+
+[[bin]]
+name = "mypass-sync"
+path = "src/bin/mypass-sync.rs"
+required-features = ["centeral"]

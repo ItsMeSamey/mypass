@@ -474,6 +474,7 @@ class Window final : public QWidget {
   QByteArray revealLease;
   QLineEdit password, confirmation, search;
   QLabel status;
+  QPushButton sync{"Sync passwords via Centeral…"};
   QPushButton enter{"&Create vault"}, lock{"&Lock"}, add{"&New note…"},
       addLogin{"New &login…"}, addCard{"New &card…"},
       addIdentity{"New &identity…"}, addTotp{"New &authenticator…"}, edit{"&Open entry…"}, move{"Move to &Trash"}, resolve{"Check receipt"};
@@ -585,6 +586,8 @@ class Window final : public QWidget {
     password.setVisible(gate);
     confirmation.setVisible(gate && directory && !created && !requiresUnlock);
     confirmation.setEnabled(gate && !busy && !failed);
+    sync.setVisible(gate && directory && requiresUnlock && !recovering());
+    sync.setEnabled(gate && !busy && !failed && !stop);
     enter.setVisible(gate);
     enter.setEnabled(gate && !busy && !failed);
     password.setEnabled(gate && !busy && !failed);
@@ -1368,6 +1371,103 @@ class Window final : public QWidget {
     }
     reload();
   }
+  QString helperDir = QCoreApplication::applicationDirPath();
+
+  // Run on the vault worker. Retirement waits for the helper to exit.
+  bool runSync(QString &account, Buffer &secret) {
+    const bool identify = account.isEmpty();
+    Id origin{};
+    PendingWrite pending;
+    if (stop || !directory->prepare(false, origin, pending) ||
+        expectedOrigin == Id{} || origin != expectedOrigin || pending.id != Id{})
+      return false;
+    QProcess child;
+    child.setStandardErrorFile(QProcess::nullDevice());
+    if (identify)
+      child.start(helperDir + "/centeral-passwords", {"--identity"}, QIODevice::ReadOnly);
+    else
+      child.start(helperDir + "/mypass-sync", {}, QIODevice::WriteOnly);
+    if (!child.waitForStarted(3000) || stop) return false;
+    if (!identify) {
+      Buffer wire;
+      auto pass = QString::fromUtf8(secret.bytes);
+      wipe(secret.bytes);
+      auto receipt = QByteArray(reinterpret_cast<const char *>(origin.data()), 16).toHex();
+      wire.bytes = QJsonDocument(QJsonObject{
+          {"path", QString::fromUtf8(path)}, {"password", pass}, {"account", account},
+          {"origin", QString::fromLatin1(receipt)}}).toJson(QJsonDocument::Compact);
+      wipeText(pass);
+      if (stop || child.write(wire.bytes) != wire.bytes.size() || child.write("\n", 1) != 1)
+        return false;
+      child.closeWriteChannel();
+    }
+    QDeadlineTimer deadline(identify ? 5000 : 120000);
+    while (child.state() != QProcess::NotRunning) {
+      if (stop || deadline.hasExpired() || (identify && child.bytesAvailable() > 65)) {
+        child.kill();
+        child.waitForFinished();
+        return false;
+      }
+      child.waitForFinished(50);
+    }
+    if (child.exitStatus() != QProcess::NormalExit || child.exitCode() != 0) return false;
+    if (!identify) return directory->check(false);
+    auto output = child.readAllStandardOutput();
+    if (output.size() != 65 || !output.endsWith('\n')) return false;
+    output.chop(1);
+    if (QByteArray::fromHex(output).toHex() != output) return false;
+    account = QString::fromLatin1(output);
+    return true;
+  }
+  void finishSync(const QString &message) {
+    password.setText({});
+    busy = false;
+    status.setText(message);
+    controls();
+    password.setFocus();
+  }
+  void syncPasswords(QString account = {}) {
+    auto secret = std::make_shared<Buffer>();
+    const bool identify = account.isEmpty();
+    if (identify) {
+      if (!sync.isVisible() || !sync.isEnabled()) return;
+      Buffer check;
+      check.bytes = password.text().toUtf8();
+      if (check.bytes.isEmpty() || check.bytes.size() > 1024)
+        return finishSync("Enter a password of 1 to 1024 UTF-8 bytes.");
+      busy = true;
+      controls();
+    } else {
+      secret->bytes = password.text().toUtf8();
+      password.setText({});
+    }
+    status.setText(identify ? "Checking Centeral account…" : "Syncing passwords…");
+    QMetaObject::invokeMethod(worker, [this, epoch = generation, identify, account, secret]() mutable {
+      const bool ok = runSync(account, *secret);
+      wipe(secret->bytes);
+      QMetaObject::invokeMethod(this, [this, epoch, identify, account, ok] {
+        if (epoch != generation) return;
+        if (!identify)
+          return finishSync(ok ? "Passwords synced. Vault locked." : "Sync failed. Vault locked.");
+        if (!ok) return finishSync("Could not verify the vault or Centeral account.");
+        auto box = new QMessageBox(QMessageBox::Warning, "Sync passwords via Centeral",
+            "Sync this vault’s login history, including Trash, with Centeral account\n" +
+            account + "\n\nOnly one vault can sync per account on this device. "
+            "Use the same master password on all devices.", QMessageBox::Cancel, this);
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        auto accept = box->addButton("Sync passwords", QMessageBox::AcceptRole);
+        box->setDefaultButton(QMessageBox::Cancel);
+        editor = box;
+        connect(box, &QDialog::finished, this, [this, epoch, account, box, accept] {
+          editor = nullptr;
+          if (generation != epoch) return;
+          if (box->clickedButton() == accept) syncPasswords(account);
+          else finishSync("Sync canceled. Vault locked.");
+        });
+        box->open();
+      });
+    });
+  }
   void request(int op, QByteArray data = {}) {
     const bool permitted =
         recoveryOnly
@@ -1624,6 +1724,9 @@ private:
     formLayout->addWidget(&password);
     formLayout->addWidget(&confirmation);
     formLayout->addWidget(&enter);
+    formLayout->addWidget(&sync);
+    sync.setObjectName("syncPasswords");
+    connect(&sync, &QPushButton::clicked, this, [this] { syncPasswords(); });
     gate->addStretch();
     gate->addWidget(form, 0, Qt::AlignHCenter);
     gate->addStretch();
@@ -1756,6 +1859,7 @@ private:
 
 public:
 #ifdef MYPASS_TEST_HARNESS
+  void fixtureHelperDir(const QString &dir) { helperDir = dir; }
   Ref fixtureSelected() const {
     const auto i = index();
     return i >= 0 && i < rows.size() ? rows.at(i).ref : Ref{};

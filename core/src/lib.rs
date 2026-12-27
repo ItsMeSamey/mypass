@@ -28,3 +28,8 @@ fn token() -> Result<Id> {
     let id = crypto::random::<16>()?;
     if id == [0;16] { Err(Error::Random) } else { Ok(id) }
 }
+
+#[cfg(feature = "centeral")]
+mod sync;
+#[cfg(feature = "centeral")]
+pub use sync::sync_stdio;

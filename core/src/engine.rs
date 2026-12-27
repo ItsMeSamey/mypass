@@ -453,3 +453,21 @@ mod migration_tests {
         assert_eq!(e.receipt(&dest,[2;16]),Ok(Some(root)));
     }
 }
+
+#[cfg(feature = "centeral")]
+impl Engine {
+    pub(crate) fn creation(&self) -> Id { self.document.created_by }
+
+    pub(crate) fn accept_logins(&mut self, path: &Path, incoming: &History) -> Result<()> {
+        let mut next = self.document.clone();
+        next.history.merge(incoming)?;
+        if next.history.receipt(next.created_by).is_some()
+            || next.migrated_by.is_some_and(|id| next.history.receipt(id).is_some()) {
+            return Err(Error::Conflict);
+        }
+        if next.history.identical(self.history()) {
+            return storage::confirm(path, &self.committed);
+        }
+        self.publish(path, next, || Ok(()))
+    }
+}
