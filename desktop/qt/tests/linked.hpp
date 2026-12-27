@@ -340,10 +340,170 @@ inline bool uiTest(Window &w) {
   pw->setText("synthetic-view-only-passphrase");
   button("enter")->click();
   CHECK(wait() && ids().size() == 3 && ids().contains(first) && ids().contains(second));
+  QString cardId, identityId;
+  auto createExtra = [&](const char *action, const char *editorName,
+                         const std::function<bool(QDialog *)> &fill, QString &id) {
+    if (!button(action) || !button(action)->isEnabled()) return false;
+    const auto before = ids();
+    bool filled = false;
+    QTimer::singleShot(0, &w, [&] {
+      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog || dialog->objectName() != editorName)
+        return;
+      filled = fill(dialog);
+      if (!filled) dialog->reject();
+    });
+    button(action)->click();
+    if (!wait() || !filled) return false;
+    const auto added = ids() - before;
+    if (added.size() != 1) return false;
+    id = *added.begin();
+    return true;
+  };
+  CHECK(createExtra("newCard", "cardEditor", [&](QDialog *dialog) {
+    auto title = dialog->findChild<QLineEdit *>("supplementalTitle");
+    auto holder = dialog->findChild<QLineEdit *>("cardHolder");
+    auto number = dialog->findChild<QLineEdit *>("cardNumber");
+    auto cvv = dialog->findChild<QLineEdit *>("cardCvv");
+    auto month = dialog->findChild<QSpinBox *>("cardMonth");
+    auto year = dialog->findChild<QSpinBox *>("cardYear");
+    auto revealNumber = dialog->findChild<QPushButton *>("cardRevealNumber");
+    auto revealCvv = dialog->findChild<QPushButton *>("cardRevealCvv");
+    auto shown = dialog->findChild<QLabel *>("cardRevealed");
+    auto actions = dialog->findChild<QDialogButtonBox *>();
+    if (!title || !holder || !number || !cvv || !month || !year ||
+        !revealNumber || !revealCvv || !shown || !actions) return false;
+    title->setText("Synthetic card");
+    holder->setText("Fixture holder");
+    number->setText("１２３４５６７８");
+    cvv->setText("000");
+    month->setValue(12);
+    year->setValue(2030);
+    actions->button(QDialogButtonBox::Save)->click();
+    if (!dialog->isVisible()) return false; // non-ASCII digits rejected
+    number->setText("0000000000000000");
+    if (number->echoMode() != QLineEdit::Password || cvv->echoMode() != QLineEdit::Password ||
+        shown->isVisible() || !shown->text().isEmpty()) return false;
+    QMetaObject::invokeMethod(revealNumber, "pressed");
+    const bool pan = shown->isVisible() && shown->text() == number->text() &&
+                     shown->textInteractionFlags() == Qt::NoTextInteraction;
+    QMetaObject::invokeMethod(revealCvv, "pressed");
+    const bool code = shown->isVisible() && shown->text() == cvv->text();
+    QEvent inactive(QEvent::WindowDeactivate);
+    QCoreApplication::sendEvent(dialog, &inactive);
+    const bool remasked = !shown->isVisible() && shown->text().isEmpty();
+    QMetaObject::invokeMethod(revealCvv, "released");
+    if (!pan || !code || !remasked || shown->isVisible() || !shown->text().isEmpty()) return false;
+    actions->button(QDialogButtonBox::Save)->click();
+    return true;
+  }, cardId));
+  CHECK(createExtra("newIdentity", "identityEditor", [&](QDialog *dialog) {
+    auto title = dialog->findChild<QLineEdit *>("supplementalTitle");
+    auto name = dialog->findChild<QLineEdit *>("identityName");
+    auto email = dialog->findChild<QLineEdit *>("identityEmail");
+    auto phone = dialog->findChild<QLineEdit *>("identityPhone");
+    auto address = dialog->findChild<QPlainTextEdit *>("identityAddress");
+    auto actions = dialog->findChild<QDialogButtonBox *>();
+    if (!title || !name || !email || !phone || !address || !actions) return false;
+    title->setText("Synthetic identity");
+    name->setText("Fixture person");
+    email->setText("fixture@example.invalid");
+    phone->setText("000");
+    address->setPlainText("Synthetic line one\nSynthetic line two");
+    actions->button(QDialogButtonBox::Save)->click();
+    return true;
+  }, identityId));
+  CHECK(ids().size() == 5 && cardId != identityId);
+  auto openExtra = [&](const QString &id, const char *editorName,
+                       const std::function<bool(QDialog *)> &edit) {
+    auto row = find(id);
+    if (!row) return false;
+    tree->setCurrentItem(row);
+    bool edited = false;
+    QTimer waiter;
+    QObject::connect(&waiter, &QTimer::timeout, &w, [&] {
+      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog || dialog->objectName() != editorName) return;
+      waiter.stop();
+      edited = edit(dialog);
+      if (!edited) dialog->reject();
+    });
+    waiter.start(5);
+    button("edit")->click();
+    const bool settled = wait();
+    waiter.stop();
+    return settled && edited;
+  };
+  CHECK(openExtra(cardId, "cardEditor", [&](QDialog *dialog) {
+    auto holder = dialog->findChild<QLineEdit *>("cardHolder");
+    auto number = dialog->findChild<QLineEdit *>("cardNumber");
+    auto cvv = dialog->findChild<QLineEdit *>("cardCvv");
+    auto actions = dialog->findChild<QDialogButtonBox *>();
+    if (!holder || !number || !cvv || !actions || holder->text() != "Fixture holder" ||
+        number->text() != "0000000000000000" || cvv->text() != "000" ||
+        number->echoMode() != QLineEdit::Password || cvv->echoMode() != QLineEdit::Password) return false;
+    holder->setText("Updated fixture holder");
+    actions->button(QDialogButtonBox::Save)->click();
+    return true;
+  }));
+  // Model a valid imported identity with presentation-normalized fields.
+  // This test-only request uses the same production actor/receipt path.
+  tree->setCurrentItem(find(identityId));
+  const auto priorIdentity = w.fixtureSelected();
+  SupplementalData imported(SupplementalKind::Identity);
+  imported.title = "Synthetic identity";
+  imported.name = "Fixture person";
+  imported.email = "fixture@example.invalid";
+  imported.phone = QString::fromUtf8("000\r\n000");
+  imported.address = QString::fromUtf8("Synthetic line one\r\nSynthetic\xc2\xa0line two");
+  CHECK(imported.valid());
+  w.fixtureReplace(priorIdentity, imported.encoded());
+  CHECK(wait() && find(identityId));
+  tree->setCurrentItem(find(identityId));
+  const auto importedRef = w.fixtureSelected();
+  CHECK(importedRef.id == priorIdentity.id && importedRef.revision != priorIdentity.revision);
+  CHECK(openExtra(identityId, "identityEditor", [&](QDialog *dialog) {
+    auto actions = dialog->findChild<QDialogButtonBox *>();
+    if (!actions) return false;
+    actions->button(QDialogButtonBox::Save)->click();
+    return true;
+  }));
+  tree->setCurrentItem(find(identityId));
+  const auto noOp = w.fixtureSelected();
+  CHECK(noOp.id == importedRef.id && noOp.revision == importedRef.revision);
+  CHECK(openExtra(identityId, "identityEditor", [&](QDialog *dialog) {
+    auto name = dialog->findChild<QLineEdit *>("identityName");
+    auto address = dialog->findChild<QPlainTextEdit *>("identityAddress");
+    auto actions = dialog->findChild<QDialogButtonBox *>();
+    if (!name || !address || !actions || name->text() != "Fixture person" ||
+        address->toPlainText() != "Synthetic line one\nSynthetic line two") return false;
+    name->setText("Updated fixture person");
+    actions->button(QDialogButtonBox::Save)->click();
+    return true;
+  }));
+  tree->setCurrentItem(find(identityId));
+  const auto editedIdentity = w.fixtureSelected();
+  CHECK(editedIdentity.id == importedRef.id && editedIdentity.revision != importedRef.revision);
+  CHECK(openExtra(cardId, "cardEditor", [&](QDialog *dialog) {
+    auto number = dialog->findChild<QLineEdit *>("cardNumber");
+    auto reveal = dialog->findChild<QPushButton *>("cardRevealNumber");
+    auto shown = dialog->findChild<QLabel *>("cardRevealed");
+    if (!number || !reveal || !shown) return false;
+    number->setText("1111111111111111");
+    QMetaObject::invokeMethod(reveal, "pressed");
+    if (!shown->isVisible() || shown->text() != number->text()) return false;
+    button("lock")->click();
+    return number->echoMode() == QLineEdit::Password && !shown->isVisible() && shown->text().isEmpty();
+  }));
+  CHECK(tree->topLevelItemCount() == 0 && pw->isVisible() &&
+        !button("newCard")->isEnabled() && !button("newIdentity")->isEnabled());
+  pw->setText("synthetic-view-only-passphrase");
+  button("enter")->click();
+  CHECK(wait() && ids().size() == 5 && ids().contains(cardId) && ids().contains(identityId));
   button("lock")->click();
   CHECK(wait() && w.message() == "Locked");
   qInfo() << "PASS offscreen Qt create, add, edit, trash, lock, unlock, "
-             "restore, rejected write, same-site login identities, masked reveal, locked draft and relock";
+             "restore, rejected write, same-site login identities, masked reveal, locked draft and relock, card/identity revisions";
   return true;
 }
 // Production controller and actual core share the same private slot, while
@@ -378,8 +538,8 @@ inline bool productPathTest(const QString &root) {
   const auto list = s.call(MYPASS_LIVE);
   QList<Row> rows;
   CHECK(list.status == MYPASS_OK && parseList(list.payload.bytes, false, rows) &&
-        rows.size() == 3);
-  int matchingNote = 0;
+        rows.size() == 5);
+  int matchingNote = 0, matchingCards = 0, matchingIdentities = 0;
   QSet<QString> matchingLogins;
   for (const auto &row : rows) {
     auto item = s.call(MYPASS_READ_LOCAL, reference(row.ref));
@@ -395,6 +555,22 @@ inline bool productPathTest(const QString &root) {
         CHECK((name == "synthetic-one" && secret == "test-only-password-updated") ||
               (name == "synthetic-two" && secret == "test-only-password-two"));
         matchingLogins.insert(name);
+      } else if (obj.contains("card")) {
+        const auto card = obj.value("card").toObject();
+        CHECK(card.value("title").toString() == "Synthetic card" &&
+              card.value("holder").toString() == "Updated fixture holder" &&
+              card.value("number").toString() == "0000000000000000" &&
+              card.value("cvv").toString() == "000" && card.value("expiry_month").toInt() == 12 &&
+              card.value("expiry_year").toInt() == 2030);
+        ++matchingCards;
+      } else if (obj.contains("identity")) {
+        const auto identity = obj.value("identity").toObject();
+        CHECK(identity.value("title").toString() == "Synthetic identity" &&
+              identity.value("name").toString() == "Updated fixture person" &&
+              identity.value("email").toString() == "fixture@example.invalid" &&
+              identity.value("phone").toString() == QString::fromUtf8("000\r\n000") &&
+              identity.value("address").toString() == QString::fromUtf8("Synthetic line one\r\nSynthetic\xc2\xa0line two"));
+        ++matchingIdentities;
       } else {
         CHECK(obj.value("secure_note").toObject().value("title") == "UI updated");
         ++matchingNote;
@@ -402,7 +578,7 @@ inline bool productPathTest(const QString &root) {
     }
     wipe(item.payload.bytes);
   }
-  CHECK(matchingNote == 1 && matchingLogins.size() == 2);
+  CHECK(matchingNote == 1 && matchingLogins.size() == 2 && matchingCards == 1 && matchingIdentities == 1);
   PendingWrite rejected{};
   s.beforeWrite = [&](int op, Id id, Id target) {
     rejected = {op, id, target};
@@ -421,7 +597,7 @@ inline bool productPathTest(const QString &root) {
         sameOrigin == origin && none.id == Id{});
   const auto after = s.call(MYPASS_LIVE);
   CHECK(after.status == MYPASS_OK && parseList(after.payload.bytes, false, rows) &&
-        rows.size() == 3);
+        rows.size() == 5);
   CHECK(s.lock() == MYPASS_OK && s.close() == MYPASS_OK);
   qInfo() << "PASS product VaultDir create, lock/reopen, origin, exclusive UI "
              "coordinator, actual rejected submit and intact history";

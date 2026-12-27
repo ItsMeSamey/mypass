@@ -1,7 +1,9 @@
 #pragma once
 #include "vault_dir.hpp"
 #include <QtWidgets>
+#include <QDate>
 #include <memory>
+#include <functional>
 #if __has_include(<smallthingz/sharp_style.hpp>)
 #include <smallthingz/sharp_style.hpp>
 #define MP_SHARED_STYLE
@@ -20,6 +22,19 @@ inline void wipeText(QString &text) {
       p[i] = 0;
   }
   text.clear();
+}
+// Qt editors can normalize imported CRLF, NBSP or separator characters.
+// Preserve a field byte-for-byte when its displayed value was not changed.
+inline QString unchangedField(const QString &value, const QString &displayed,
+                              const QString &original) {
+  return value == displayed ? original : value;
+}
+inline QString editablePlainText(const QPlainTextEdit &field) {
+  // Unlike toPlainText(), raw text retains NBSP. Qt's document represents
+  // paragraph boundaries as U+2029; the editable representation uses LF.
+  auto value = field.document()->toRawText();
+  value.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+  return value;
 }
 struct LoginData {
   QString title, origin, username, password;
@@ -69,6 +84,99 @@ protected:
     QLineEdit::keyPressEvent(event);
   }
 };
+enum class SupplementalKind { Card, Identity };
+struct SupplementalData {
+  SupplementalKind kind;
+  QString title, holder, number, cvv, name, email, phone, address;
+  int month = 1, year = QDate::currentDate().year();
+  explicit SupplementalData(SupplementalKind k) : kind(k) {}
+  SupplementalData(const SupplementalData &) = delete;
+  SupplementalData &operator=(const SupplementalData &) = delete;
+  ~SupplementalData() {
+    for (auto *field : {&title, &holder, &number, &cvv, &name, &email, &phone, &address})
+      wipeText(*field);
+  }
+  bool card() const { return kind == SupplementalKind::Card; }
+  static bool fits(const QString &s, qsizetype limit) {
+    Buffer b;
+    b.bytes = s.toUtf8();
+    return b.bytes.size() <= limit;
+  }
+  static bool digits(const QString &s) {
+    for (auto c : s)
+      if (c.unicode() < '0' || c.unicode() > '9')
+        return false;
+    return true;
+  }
+  bool valid() const {
+    if (title.trimmed().isEmpty() || !fits(title, 512))
+      return false;
+    if (card())
+      return fits(holder, 512) && number.size() >= 8 && number.size() <= 19 &&
+             digits(number) && month >= 1 && month <= 12 && year >= 1000 &&
+             year <= 9999 && (cvv.isEmpty() || cvv.size() == 3 || cvv.size() == 4) &&
+             digits(cvv);
+    return fits(name, 512) && fits(email, 512) && fits(phone, 128) && fits(address, 4096);
+  }
+  bool same(const SupplementalData &other) const {
+    return kind == other.kind && title == other.title &&
+           (card() ? holder == other.holder && number == other.number &&
+                     cvv == other.cvv && month == other.month && year == other.year
+                   : name == other.name && email == other.email &&
+                     phone == other.phone && address == other.address);
+  }
+  bool decode(const QJsonObject &value) {
+    if (card()) {
+      if (value.size() != 6 || !value.value("title").isString() ||
+          !value.value("holder").isString() || !value.value("number").isString() ||
+          !value.value("cvv").isString() || !value.value("expiry_month").isDouble() ||
+          !value.value("expiry_year").isDouble())
+        return false;
+      month = value.value("expiry_month").toInt(-1);
+      year = value.value("expiry_year").toInt(-1);
+      if (value.value("expiry_month").toDouble() != month ||
+          value.value("expiry_year").toDouble() != year)
+        return false;
+      holder = value.value("holder").toString();
+      number = value.value("number").toString();
+      cvv = value.value("cvv").toString();
+    } else {
+      if (value.size() != 5 || !value.value("title").isString() ||
+          !value.value("name").isString() || !value.value("email").isString() ||
+          !value.value("phone").isString() || !value.value("address").isString())
+        return false;
+      name = value.value("name").toString();
+      email = value.value("email").toString();
+      phone = value.value("phone").toString();
+      address = value.value("address").toString();
+    }
+    title = value.value("title").toString();
+    return valid();
+  }
+  QByteArray encoded() const {
+    QJsonObject object;
+    if (card())
+      object.insert("card", QJsonObject{{"title", title}, {"holder", holder},
+          {"number", number}, {"expiry_month", month}, {"expiry_year", year}, {"cvv", cvv}});
+    else
+      object.insert("identity", QJsonObject{{"title", title}, {"name", name},
+          {"email", email}, {"phone", phone}, {"address", address}});
+    return QJsonDocument(object).toJson(QJsonDocument::Compact);
+  }
+};
+// Mask on deactivation/hidden dialogs, even if the application remains active.
+class MaskOnDeactivate final : public QObject {
+  std::function<void()> mask;
+public:
+  explicit MaskOnDeactivate(std::function<void()> fn) : mask(std::move(fn)) {}
+protected:
+  bool eventFilter(QObject *, QEvent *event) override {
+    if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide ||
+        event->type() == QEvent::Close)
+      mask();
+    return false;
+  }
+};
 inline bool receiptMatches(const PendingWrite &w, const Answer &a) {
   const auto &b = a.payload.bytes;
   if (w.id == Id{} || a.queried != w.id || a.status != MYPASS_OK)
@@ -114,7 +222,8 @@ class Window final : public QWidget {
   QLineEdit password, confirmation, search;
   QLabel status;
   QPushButton enter{"&Create vault"}, lock{"&Lock"}, add{"&New note…"},
-      addLogin{"New &login…"}, edit{"&Open entry…"}, move{"Move to &Trash"}, resolve{"Check receipt"};
+      addLogin{"New &login…"}, addCard{"New &card…"},
+      addIdentity{"New &identity…"}, edit{"&Open entry…"}, move{"Move to &Trash"}, resolve{"Check receipt"};
   QTabBar tabs;
   QTreeWidget tree;
   QPointer<QDialog> editor;
@@ -151,6 +260,8 @@ class Window final : public QWidget {
     search.setEnabled(ready);
     add.setEnabled(ready && !trash);
     addLogin.setEnabled(ready && !trash);
+    addCard.setEnabled(ready && !trash);
+    addIdentity.setEnabled(ready && !trash);
     edit.setEnabled(ready && !trash && selected);
     move.setText(trash ? "&Restore" : "&Move to Trash");
     move.setEnabled(ready && selected);
@@ -276,6 +387,7 @@ class Window final : public QWidget {
     text.setUndoRedoEnabled(false);
     text.setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
     text.setPlainText(body);
+    QString displayedTitle = name.text(), displayedBody = editablePlainText(text);
     layout.addRow("&Title", &name);
     layout.addRow("&Body", &text);
     QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
@@ -288,16 +400,28 @@ class Window final : public QWidget {
     dialog.resize(420, 300);
     bool ok = dialog.exec() == QDialog::Accepted;
     editor = nullptr;
+    auto nextTitle = unchangedField(name.text(), displayedTitle, title);
+    auto nextBody = unchangedField(editablePlainText(text), displayedBody, body);
+    wipeText(displayedTitle);
+    wipeText(displayedBody);
+    name.setText({});
+    text.clear();
     if (!ok || !active || epoch != generation || selected != index() ||
-        (!fresh && !selectedRef(expected)))
+        (!fresh && !selectedRef(expected))) {
+      wipeText(nextTitle); wipeText(nextBody);
       return;
-    if (name.text().trimmed().isEmpty()) {
+    }
+    if (nextTitle.trimmed().isEmpty()) {
+      wipeText(nextTitle); wipeText(nextBody);
       status.setText("A title is required.");
       return;
     }
-    if (!fresh && title == name.text() && body == text.toPlainText())
+    if (!fresh && title == nextTitle && body == nextBody) {
+      wipeText(nextTitle); wipeText(nextBody);
       return;
-    auto data = note(name.text(), text.toPlainText());
+    }
+    auto data = note(nextTitle, nextBody);
+    wipeText(nextTitle); wipeText(nextBody);
     if (!fresh)
       data.prepend(reference(expected));
     request(fresh ? MYPASS_INSERT : MYPASS_REPLACE, std::move(data));
@@ -363,6 +487,8 @@ class Window final : public QWidget {
       revealed.clear();
       revealed.hide();
     };
+    MaskOnDeactivate revealGuard(mask);
+    dialog.installEventFilter(&revealGuard);
     connect(&hide, &QTimer::timeout, &dialog, mask);
     connect(&reveal, &QPushButton::released, &dialog, mask);
     connect(&secret, &QLineEdit::textChanged, &dialog, [&](const QString &) { mask(); });
@@ -380,12 +506,16 @@ class Window final : public QWidget {
     layout.addRow(&warning);
     QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     layout.addRow(&buttons);
-    LoginData accepted;
+    LoginData accepted, displayed;
+    displayed.title = title.text();
+    displayed.origin = origin.text();
+    displayed.username = user.text();
+    displayed.password = secret.text();
     auto capture = [&] {
-      accepted.title = title.text();
-      accepted.origin = origin.text();
-      accepted.username = user.text();
-      accepted.password = secret.text();
+      accepted.title = unchangedField(title.text(), displayed.title, original.title);
+      accepted.origin = unchangedField(origin.text(), displayed.origin, original.origin);
+      accepted.username = unchangedField(user.text(), displayed.username, original.username);
+      accepted.password = unchangedField(secret.text(), displayed.password, original.password);
     };
     connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
       mask();
@@ -417,6 +547,176 @@ class Window final : public QWidget {
     editor = nullptr;
     if (!ok || !current() || !accepted.valid() ||
         (!fresh && accepted.same(original)))
+      return;
+    auto data = accepted.encoded();
+    if (!fresh)
+      data.prepend(reference(expected));
+    request(fresh ? MYPASS_INSERT : MYPASS_REPLACE, std::move(data));
+  }
+  void editSupplemental(bool fresh, SupplementalData &original, Ref expected = {}) {
+    if (!active || recovering() || busy || failed || stop ||
+        tabs.currentIndex() != 0 || (!fresh && !selectedRef(expected)))
+      return;
+    const auto epoch = generation;
+    auto current = [&] {
+      return active && !busy && !recovering() && !failed && !stop &&
+             epoch == generation && tabs.currentIndex() == 0 &&
+             (fresh || selectedRef(expected));
+    };
+    QDialog dialog(this);
+    editor = &dialog;
+    const bool card = original.card();
+    dialog.setWindowTitle(card ? (fresh ? "New card" : "Edit card")
+                               : (fresh ? "New identity" : "Edit identity"));
+    dialog.setObjectName(card ? "cardEditor" : "identityEditor");
+    QFormLayout layout(&dialog);
+    QLineEdit title(original.title), holder(original.holder), name(original.name),
+              email(original.email), phone(original.phone);
+    SecretLineEdit number(original.number), cvv(original.cvv);
+    QPlainTextEdit address;
+    address.setUndoRedoEnabled(false);
+    address.setPlainText(original.address);
+    address.setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
+    title.setObjectName("supplementalTitle");
+    holder.setObjectName("cardHolder");
+    number.setObjectName("cardNumber");
+    cvv.setObjectName("cardCvv");
+    name.setObjectName("identityName");
+    email.setObjectName("identityEmail");
+    phone.setObjectName("identityPhone");
+    address.setObjectName("identityAddress");
+    for (auto *field : {&title, &holder, &name, &email, &phone}) {
+      field->setMaxLength(field == &phone ? 128 : 512);
+      field->setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
+      field->setDragEnabled(false);
+    }
+    number.setMaxLength(19);
+    cvv.setMaxLength(4);
+    QSpinBox month, year;
+    month.setObjectName("cardMonth");
+    year.setObjectName("cardYear");
+    month.setRange(1, 12);
+    year.setRange(1000, 9999);
+    month.setValue(original.month);
+    year.setValue(original.year);
+    QPushButton revealNumber("Hold to reveal"), revealCvv("Hold to reveal");
+    revealNumber.setObjectName("cardRevealNumber");
+    revealCvv.setObjectName("cardRevealCvv");
+    QLabel revealed;
+    revealed.setObjectName("cardRevealed");
+    revealed.setTextFormat(Qt::PlainText);
+    revealed.setTextInteractionFlags(Qt::NoTextInteraction);
+    revealed.setOpenExternalLinks(false);
+    revealed.hide();
+    QTimer hide;
+    hide.setSingleShot(true);
+    hide.setInterval(5000);
+    auto mask = [&] {
+      hide.stop();
+      revealed.clear();
+      revealed.hide();
+    };
+    MaskOnDeactivate revealGuard(mask);
+    dialog.installEventFilter(&revealGuard);
+    connect(&hide, &QTimer::timeout, &dialog, mask);
+    connect(&dialog, &QDialog::finished, &dialog, [&](int) { mask(); });
+    connect(qApp, &QGuiApplication::applicationStateChanged, &dialog,
+            [&](Qt::ApplicationState state) {
+              if (state != Qt::ApplicationActive)
+                mask();
+            });
+    auto secretRow = [&](const QString &label, SecretLineEdit &field, QPushButton &reveal) {
+      auto *row = new QHBoxLayout;
+      reveal.setAutoDefault(false);
+      reveal.setAutoRepeat(false);
+      row->addWidget(&field, 1);
+      row->addWidget(&reveal);
+      layout.addRow(label, row);
+      connect(&reveal, &QPushButton::released, &dialog, mask);
+      connect(&field, &QLineEdit::textChanged, &dialog, [&](const QString &) { mask(); });
+      auto *selected = &field;
+      connect(&reveal, &QPushButton::pressed, &dialog, [&, selected] {
+        mask();
+        if (current() && dialog.isActiveWindow() && !selected->text().isEmpty()) {
+          revealed.setText(selected->text());
+          revealed.show();
+          hide.start();
+        }
+      });
+    };
+    layout.addRow("&Title", &title);
+    if (card) {
+      layout.addRow("&Cardholder", &holder);
+      secretRow("Card &number", number, revealNumber);
+      auto *expiry = new QHBoxLayout;
+      expiry->addWidget(&month);
+      expiry->addWidget(&year);
+      layout.addRow("&Expiry month / year", expiry);
+      secretRow("Security &code (optional)", cvv, revealCvv);
+      layout.addRow(&revealed);
+    } else {
+      layout.addRow("&Name", &name);
+      layout.addRow("&Email", &email);
+      layout.addRow("&Phone", &phone);
+      layout.addRow("&Address", &address);
+    }
+    QLabel warning;
+    warning.setTextFormat(Qt::PlainText);
+    warning.setWordWrap(true);
+    layout.addRow(&warning);
+    QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    layout.addRow(&buttons);
+    SupplementalData accepted(original.kind), displayed(original.kind);
+    displayed.title = title.text();
+    if (card) {
+      displayed.holder = holder.text();
+      displayed.number = number.text();
+      displayed.cvv = cvv.text();
+    } else {
+      displayed.name = name.text();
+      displayed.email = email.text();
+      displayed.phone = phone.text();
+      displayed.address = editablePlainText(address);
+    }
+    connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+      mask();
+      if (!current()) { dialog.reject(); return; }
+      accepted.title = unchangedField(title.text(), displayed.title, original.title);
+      if (card) {
+        accepted.holder = unchangedField(holder.text(), displayed.holder, original.holder);
+        accepted.number = unchangedField(number.text(), displayed.number, original.number);
+        accepted.cvv = unchangedField(cvv.text(), displayed.cvv, original.cvv);
+        accepted.month = month.value();
+        accepted.year = year.value();
+      } else {
+        accepted.name = unchangedField(name.text(), displayed.name, original.name);
+        accepted.email = unchangedField(email.text(), displayed.email, original.email);
+        accepted.phone = unchangedField(phone.text(), displayed.phone, original.phone);
+        accepted.address = unchangedField(editablePlainText(address), displayed.address, original.address);
+      }
+      if (!accepted.valid()) {
+        warning.setText(card ? "Enter a title, 8–19 ASCII digits, and an empty or 3–4 digit security code."
+                             : "Enter a title and fields within supported UTF-8 limits.");
+        for (auto *field : {&accepted.title, &accepted.holder, &accepted.number, &accepted.cvv,
+                            &accepted.name, &accepted.email, &accepted.phone, &accepted.address})
+          wipeText(*field);
+        return;
+      }
+      dialog.accept();
+    });
+    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    QShortcut lockEditor(QKeySequence("Ctrl+L"), &dialog);
+    connect(&lockEditor, &QShortcut::activated, this, [this] { seal(); });
+    QTimer::singleShot(30000, &dialog, &QDialog::reject);
+    dialog.resize(520, card ? 310 : 350);
+    const bool ok = dialog.exec() == QDialog::Accepted;
+    mask();
+    for (auto *field : {&title, &holder, &name, &email, &phone,
+                        static_cast<QLineEdit *>(&number), static_cast<QLineEdit *>(&cvv)})
+      field->setText({});
+    address.clear();
+    editor = nullptr;
+    if (!ok || !current() || !accepted.valid() || (!fresh && accepted.same(original)))
       return;
     auto data = accepted.encoded();
     if (!fresh)
@@ -482,8 +782,9 @@ class Window final : public QWidget {
       }
       controls();
       LoginData login;
+      SupplementalData card(SupplementalKind::Card), identity(SupplementalKind::Identity);
       QString title, body;
-      bool isLogin = false, isNote = false;
+      bool isLogin = false, isNote = false, isCard = false, isIdentity = false;
       {
         QJsonParseError parse;
         const auto doc = QJsonDocument::fromJson(b, &parse);
@@ -498,6 +799,10 @@ class Window final : public QWidget {
             login.username = value.value("username").toString();
             login.password = value.value("password").toString();
             isLogin = login.valid();
+          } else if (object.contains("card")) {
+            isCard = card.decode(object.value("card").toObject());
+          } else if (object.contains("identity")) {
+            isIdentity = identity.decode(object.value("identity").toObject());
           } else {
             const auto note = object.value("secure_note").toObject();
             if (note.size() == 2 && note.value("title").isString() &&
@@ -514,6 +819,10 @@ class Window final : public QWidget {
         editLogin(false, login, expected);
       else if (isNote)
         editNote(false, title, body, expected);
+      else if (isCard)
+        editSupplemental(false, card, expected);
+      else if (isIdentity)
+        editSupplemental(false, identity, expected);
       else
         status.setText("This entry type is not editable here.");
       wipeText(title);
@@ -760,6 +1069,8 @@ private:
     lock.setObjectName("lock");
     add.setObjectName("new");
     addLogin.setObjectName("newLogin");
+    addCard.setObjectName("newCard");
+    addIdentity.setObjectName("newIdentity");
     move.setObjectName("move");
     edit.setObjectName("edit");
     resolve.setObjectName("resolve");
@@ -777,6 +1088,8 @@ private:
     auto row = new QHBoxLayout;
     row->addWidget(&add);
     row->addWidget(&addLogin);
+    row->addWidget(&addCard);
+    row->addWidget(&addIdentity);
     row->addWidget(&edit);
     row->addWidget(&move);
     row->addStretch();
@@ -819,6 +1132,14 @@ private:
       LoginData login;
       editLogin(true, login);
     });
+    connect(&addCard, &QPushButton::clicked, this, [this] {
+      SupplementalData card(SupplementalKind::Card);
+      editSupplemental(true, card);
+    });
+    connect(&addIdentity, &QPushButton::clicked, this, [this] {
+      SupplementalData identity(SupplementalKind::Identity);
+      editSupplemental(true, identity);
+    });
     connect(&edit, &QPushButton::clicked, this, [this] {
       if (index() >= 0)
         request(MYPASS_READ_LOCAL, reference(rows.at(index()).ref));
@@ -846,6 +1167,20 @@ private:
   }
 
 public:
+#ifdef MYPASS_TEST_HARNESS
+  Ref fixtureSelected() const {
+    const auto i = index();
+    return i >= 0 && i < rows.size() ? rows.at(i).ref : Ref{};
+  }
+  void fixtureReplace(const Ref &expected, QByteArray data) {
+    if (!selectedRef(expected)) {
+      wipe(data);
+      return;
+    }
+    data.prepend(reference(expected));
+    request(MYPASS_REPLACE, std::move(data));
+  }
+#endif
   bool settled() const { return !busy; }
   QString message() const { return status.text(); }
   ~Window() override {
