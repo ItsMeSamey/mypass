@@ -8,11 +8,19 @@ ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
 class ProviderManifestTest(unittest.TestCase):
-    def test_no_service_in_app_manifests(self):
+    def test_only_system_bound_autofill_and_private_approval(self):
         manifests = list((ROOT / "app/src").rglob("AndroidManifest.xml"))
-        self.assertTrue(manifests)
-        for manifest in manifests:
-            self.assertEqual(ET.parse(manifest).findall(".//service"), [], str(manifest))
+        service, = [tag for path in manifests for tag in ET.parse(path).findall(".//service")]
+        self.assertEqual(service.get(ANDROID+"name"), ".MyPassAutofillService")
+        self.assertEqual(service.get(ANDROID+"permission"), "android.permission.BIND_AUTOFILL_SERVICE")
+        self.assertEqual(service.get(ANDROID+"exported"), "true")
+        action, = service.findall("intent-filter/action")
+        self.assertEqual(action.get(ANDROID+"name"), "android.service.autofill.AutofillService")
+        self.assertEqual(service.find("meta-data").get(ANDROID+"resource"), "@xml/mypass_autofill")
+        approval, = [tag for path in manifests for tag in ET.parse(path).findall(".//activity")
+                     if tag.get(ANDROID+"name") == ".FillApproval"]
+        self.assertEqual(approval.get(ANDROID+"exported"), "false")
+        self.assertFalse(approval.findall("intent-filter"))
 
     def test_sync_stays_in_its_variant(self):
         for variant, suffix in (("debug", ".syncqa"), ("release", "")):

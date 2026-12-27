@@ -14,6 +14,9 @@ internal data class LoginRow(val id: String, val title: String, val origin: Stri
     override fun toString() = "LoginRow(redacted)"
 }
 
+internal class Authenticator(val id: String, val title: String, val issuer: String, val account: String,
+                             val deleted: Boolean, val conflict: Boolean)
+
 /** Calls run on one worker. lock() may be called from the UI thread. */
 internal class LoginSession private constructor(context: Context, private val probe: File?) {
     constructor(context: Context) : this(context, null)
@@ -95,6 +98,30 @@ internal class LoginSession private constructor(context: Context, private val pr
     fun trash(row: LoginRow) = rows(JSONObject().put("op","trash").put("id",row.id))
     fun restore(row: LoginRow) = rows(JSONObject().put("op","restore").put("id",row.id))
     fun reveal(row: LoginRow) = request(JSONObject().put("op","reveal").put("id",row.id)).getString(0).toCharArray()
+
+    private fun authenticators(command: JSONObject): List<Authenticator>? {
+        val items = request(command)
+        if (items.optJSONObject(0)?.has("error") == true) return null
+        return List(items.length()) { i ->
+            val item = items.getJSONObject(i)
+            Authenticator(item.getString("id"), item.getString("title"), item.getString("issuer"),
+                item.getString("account"), item.getBoolean("deleted"), item.getBoolean("conflict"))
+        }
+    }
+
+    fun codes() = checkNotNull(authenticators(JSONObject().put("op", "authenticators")))
+    fun moveCode(item: Authenticator) = checkNotNull(authenticators(JSONObject()
+        .put("op", if (item.deleted) "restoreCode" else "trashCode").put("id", item.id)))
+
+    fun enroll(issuer: String, user: String, seed: CharArray) = try {
+        authenticators(JSONObject().put("op", "enroll").put("issuer", issuer).put("title", issuer)
+            .put("user", user).put("seed", String(seed).filterNot { it.isWhitespace() }.uppercase().trimEnd('=')))
+    } finally { seed.fill('\u0000') }
+
+    fun code(item: Authenticator): Pair<String, Int> {
+        val data = request(JSONObject().put("op", "code").put("id", item.id)).getJSONObject(0)
+        return data.getString("code") to data.getInt("remaining")
+    }
 
     private fun verifyProvider() {
         val pm = app.packageManager

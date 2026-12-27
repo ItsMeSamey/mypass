@@ -5,6 +5,13 @@
       android:icon="@mipmap/mypass" android:roundIcon="@mipmap/mypass">
     <receiver android:name=".ProbeControl" android:exported="true"
         android:process=":probe" android:permission="android.permission.DUMP"/>
+    <service android:name=".MyPassAutofillService" android:exported="true"
+        android:permission="android.permission.BIND_AUTOFILL_SERVICE">
+      <intent-filter><action android:name="android.service.autofill.AutofillService"/></intent-filter>
+      <meta-data android:name="android.autofill" android:resource="@xml/mypass_autofill"/>
+    </service>
+    <activity android:name=".FillApproval" android:exported="false"
+        android:excludeFromRecents="true" android:windowSoftInputMode="adjustResize"/>
     <activity android:name=".MainActivity" android:exported="true"
         android:excludeFromRecents="true" android:windowSoftInputMode="adjustResize">
       <intent-filter>

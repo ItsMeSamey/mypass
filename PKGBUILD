@@ -6,12 +6,12 @@ pkgdesc='Local personal password manager with encrypted Rust vault and Qt deskto
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
 license=('MIT')
-depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'hicolor-icon-theme')
+depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'hicolor-icon-theme' 'python')
 makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf')
-_ui_pin=3718e568109d572d02e2f3b9ca4f70f399aa57b8
+_ui_pin=b1b5baad32e3705fd5522aef8252b404fb2320b3
 # Put the verified git archive in SRCDEST before building.
 source=("smallthingz-ui-${_ui_pin}.tar.gz")
-sha256sums=('fa108a1d95f2604f646459b91419f4516f797ce72b00d20368356ee405082a83')
+sha256sums=('b558a23c7b09f4a143475dbcff1d74244ecfceaaf5559f3bedf2c446d41f92a2')
 # Keep the exact tested executable and private shared library.
 options=('!debug' '!lto' '!strip')
 
@@ -71,6 +71,7 @@ check(){
 }
 
 package(){
+    make -C "$startdir/browser" -f Companion.mk stage DESTDIR="$pkgdir" || return 1
     _mypass_approved || return 1
     DESTDIR="$pkgdir" cmake --install "$srcdir/qt" || return 1
     install -Dm755 "$srcdir/target/release/mypass-sync" "$pkgdir/usr/bin/mypass-sync" || return 1

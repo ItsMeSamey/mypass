@@ -540,6 +540,28 @@ class Window final : public QWidget {
   smallthingz::Panel *heading=nullptr;
   smallthingz::IconButton *otherTypes=nullptr;
   QScrollArea *detailPane=nullptr;
+  QListWidget *navigation=nullptr;
+  QWidget *rail=nullptr, *loginFields=nullptr;
+  QLabel *emptyMark=nullptr, *emptyTitle=nullptr, *detailMark=nullptr;
+  QBoxLayout *passwordSlot{}, *codeSlot{};
+  QLabel loginUser, loginSite, masked{"••••••••"};
+  smallthingz::IconButton *copyUser=nullptr;
+  static QString typeSymbol(int kind) {
+    static const QStringList icons{"view-grid","dialog-password","document-properties","wallet","user-identity","clock"};
+    return icons.value(kind,"document-properties");
+  }
+  QIcon glyph(const QString &name) const {
+    return smallthingz::systemIcon(*this,name,QStyle::SP_FileIcon);
+  }
+  void adapt() {
+    if (!rail) return;
+    const bool wide = width() >= qMax(780,fontMetrics().horizontalAdvance("Authenticator")*8+100);
+    const bool populated = active && !rows.isEmpty();
+    rail->setVisible(populated && wide);
+    kinds.setVisible(populated && !wide);
+    vaultName.setVisible((active && (wide || !populated)) || recoveryOnly);
+  }
+  void resizeEvent(QResizeEvent *e) override { QWidget::resizeEvent(e); adapt(); }
   QSplitter *entries=nullptr;
   QSpacerItem *centerSpace=nullptr, *bottomSpace=nullptr;
   QHBoxLayout *creationRow=nullptr;
@@ -588,6 +610,7 @@ class Window final : public QWidget {
   void hideReveal() {
     ++revealEpoch;
     revealed.clear();
+    revealed.hide(); masked.show();
     revealLease.clear();
     codeTimer.stop(); codeStart=codeEnd=0; codeLifetime=0;
     codeTime.clear(); codeTime.hide();
@@ -598,12 +621,13 @@ class Window final : public QWidget {
     const int left=qMin(code.remaining(QDateTime::currentMSecsSinceEpoch()),
                         qMax(0,codeLifetime-int(codeElapsed.elapsed())));
     if (left<=0) { hideReveal(); status.setText("Code expired. Show a new code."); return; }
-    codeTime.setText(QString("Expires in %1 s").arg((left+999)/1000));
+    codeTime.setText(QString("%1 s").arg((left+999)/1000));
     codeTime.show();
     codeTimer.start(qMin(250,left));
   }
   void showDetail() {
     hideReveal();
+    loginUser.clear(); loginSite.clear();
     const int i = index();
     if (!active || i < 0 || i >= rows.size()) {
       detailTitle.clear();
@@ -612,10 +636,25 @@ class Window final : public QWidget {
     }
     const auto &r = rows.at(i);
     detailTitle.setText(r.title.isEmpty() ? kindName(r.kind) : r.title);
+    detailMark->setPixmap(glyph(typeSymbol(r.kind)).pixmap(26));
+    const bool login = r.kind == 1 && !r.conflict;
+    auto slot = login ? passwordSlot : codeSlot;
+    if (slot->indexOf(&revealed) < 0) {
+      (login ? codeSlot : passwordSlot)->removeWidget(&revealed);
+      if (login) slot->addWidget(&revealed);
+      else slot->insertWidget(slot->indexOf(&codeTime), &revealed);
+      revealed.hide();
+    }
+    loginFields->setVisible(login);
+    detailInfo.setVisible(!login);
+    if (login) {
+      loginUser.setText(r.username);
+      loginSite.setText(r.origin);
+    }
     QString info = kindName(r.kind);
     if (r.kind == 1)
       info += "\n\nUsername: " + r.username + "\nWebsite: " + r.origin + "\nPassword: ••••••••";
-    if (r.kind == 5) info += "\n\nAccount: " + r.username + "\nIssuer: " + r.origin + "\nSeed cannot be revealed.";
+    if (r.kind == 5) info = r.username + "\n" + r.origin;
     if (r.conflict) info += "\nConflicting revisions — editing disabled";
     detailInfo.setText(info);
   }
@@ -626,6 +665,7 @@ class Window final : public QWidget {
     rows.clear();
     detailTitle.clear();
     detailInfo.clear();
+    loginUser.clear(); loginSite.clear();
     hideReveal();
     previewTotal = 0;
   }
@@ -678,7 +718,12 @@ class Window final : public QWidget {
     heading->setVisible(active || recoveryOnly);
     tabs.setVisible(active);
     kinds.setVisible(active);
-    const bool empty = !trash && rows.isEmpty();
+    const bool empty = rows.isEmpty();
+    emptyMark->setVisible(empty);
+    emptyTitle->setVisible(empty);
+    emptyTitle->setText(trash ? "Trash is empty" : "Add your first item");
+    if (empty) emptyMark->setPixmap(glyph(trash?"edit-delete":"dialog-password").pixmap(42));
+    navigation->setEnabled(ready);
     detailPane->setVisible(active && i>=0 && i<rows.size());
     entries->setVisible(!empty);
     search.setVisible(!empty);
@@ -693,7 +738,7 @@ class Window final : public QWidget {
     const bool unlock = created || requiresUnlock;
     gateTitle.setText(vaultName.text());
     progress.setVisible(gate && busy);
-    vaultName.setVisible(active || recoveryOnly);
+    adapt();
     status.setAlignment(active ? Qt::AlignLeft : Qt::AlignCenter);
     password.setVisible(gate);
     confirmation.setVisible(gate && directory && !unlock && incoming.isEmpty());
@@ -725,7 +770,9 @@ class Window final : public QWidget {
     for(auto *b:{&showCode,&copyCode,&replaceSeed}) {
       b->setVisible(authenticator); b->setEnabled(ready&&authenticator);
     }
-    for(auto *b:{&view,&edit}) b->setVisible(selected && !authenticator && !trash);
+    edit.setVisible(selected && !authenticator && !trash);
+    view.setVisible(selected && !authenticator && !trash && kind!=1);
+    copyUser->setEnabled(ready && kind==1 && !trash && !rows.at(i).username.isEmpty());
     for(auto *b:{&reveal,&copy}) b->setVisible(selected && kind == 1 && !trash);
     move.setVisible(selected);
     kinds.setEnabled(ready);
@@ -767,10 +814,16 @@ class Window final : public QWidget {
           &tree, {r.title.isEmpty() ? kindName(r.kind) : r.title,
                   r.conflict ? "Conflict" : kindName(r.kind), r.username});
       item->setData(0, Qt::UserRole, i);
+      item->setIcon(0,glyph(typeSymbol(r.kind)));
+      item->setData(0,smallthingz::SummaryDelegate::Subtitle,
+                    r.conflict ? QString("Conflict") : !r.username.isEmpty() ? r.username :
+                    !r.origin.isEmpty() ? r.origin : kindName(r.kind));
       item->setData(0, Qt::UserRole + 1, QString::fromLatin1(hex));
     }
     tree.header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    tree.header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    tree.header()->setVisible(false);
+    tree.setColumnHidden(1,true);
+    tree.setColumnHidden(2,true);
     tree.header()->setStretchLastSection(false);
     filter();
   }
@@ -862,6 +915,7 @@ class Window final : public QWidget {
     layout.addRow("&Body", &text);
     QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     layout.addRow(&buttons);
+    smallthingz::compactForm(layout);
     connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     QShortcut lockEditor(QKeySequence("Ctrl+L"), &dialog);
@@ -925,7 +979,7 @@ class Window final : public QWidget {
       field->setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
       field->setDragEnabled(false);
     }
-    origin.setPlaceholderText("Site or app (descriptive only)");
+    origin.setPlaceholderText("example.com");
     layout.addRow("&Title", &title);
     layout.addRow("&Site / app", &origin);
     layout.addRow("&Username", &user);
@@ -939,7 +993,8 @@ class Window final : public QWidget {
     passwordRow->addWidget(&reveal);
     layout.addRow("&Password", passwordRow);
     QSpinBox length; length.setRange(16,64); length.setValue(24);
-    QPushButton generate("Generate password");
+    QPushButton generate("Generate");
+    generate.setIcon(glyph("view-refresh"));
     generate.setObjectName("generatePassword");
     auto *generatorRow = new QHBoxLayout;
     generatorRow->addWidget(&length); generatorRow->addWidget(&generate);
@@ -991,6 +1046,7 @@ class Window final : public QWidget {
     layout.addRow(&warning);
     QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     layout.addRow(&buttons);
+    smallthingz::compactForm(layout);
     LoginData accepted, displayed;
     displayed.title = title.text();
     displayed.origin = origin.text();
@@ -1152,6 +1208,7 @@ class Window final : public QWidget {
     layout.addRow(&warning);
     QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     layout.addRow(&buttons);
+    smallthingz::compactForm(layout);
     SupplementalData accepted(original.kind), displayed(original.kind);
     displayed.title = title.text();
     if (card) {
@@ -1241,8 +1298,8 @@ class Window final : public QWidget {
     QSpinBox period; period.setObjectName("totpPeriod"); period.setRange(0,300);
     period.setSpecialValueText("Choose period"); period.setSuffix(" s");
     if(fresh){algorithm.setCurrentIndex(1);digits.setCurrentIndex(1);period.setValue(30);}
-    QLabel help(fresh ? "Enter the setup key supplied by the account. It is stored encrypted and cannot be revealed later."
-                      : "Enter the complete new setup key and its settings. The old key cannot be revealed. Saving replaces this revision and retains encrypted history.");
+    QLabel help(fresh ? "You can’t reveal this key after saving."
+                      : "Replace the key and verify its settings.");
     help.setTextFormat(Qt::PlainText);help.setWordWrap(true);
     layout.addRow(&help);
     layout.addRow("&Title",&title);layout.addRow("&Issuer (optional)",&issuer);
@@ -1257,6 +1314,7 @@ class Window final : public QWidget {
     QDialogButtonBox buttons(QDialogButtonBox::Save|QDialogButtonBox::Cancel);
     buttons.button(QDialogButtonBox::Save)->setText(fresh?"Save authenticator":"Replace authenticator");
     layout.addRow(&buttons);
+    smallthingz::compactForm(layout);
     Buffer accepted;bool accepting=false;
     auto clearSeed=[&]{seed.clearInput();};
     auto syncSave=[&]{
@@ -1402,7 +1460,7 @@ class Window final : public QWidget {
         copied(copyCode);
       }else if(intent==ReadIntent::View){
         codeStart=code.start;codeEnd=code.end;codeLifetime=left;codeElapsed.start();
-        revealed.setText(code.digits);updateCodeTime();
+        revealed.setText(code.digits);revealed.show();updateCodeTime();
       }
       return;
     }
@@ -1454,7 +1512,7 @@ class Window final : public QWidget {
         else if (isLogin && intent == ReadIntent::Reveal && isActiveWindow()) {
           const auto tag = QUuid::createUuid().toRfc4122();
           revealLease = tag;
-          revealed.setText(login.password);
+          revealed.setText(login.password);revealed.show();masked.hide();
           QTimer::singleShot(5000, this, [this, tag] { if (revealLease == tag) hideReveal(); });
         } else if (intent == ReadIntent::View) {
           if (isLogin) detailInfo.setText("Login\n\nUsername: " + login.username + "\nWebsite: " + login.origin + "\nPassword: ••••••••");
@@ -1887,6 +1945,7 @@ private:
     connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
     thread.start();
     auto root = new QVBoxLayout(this);
+    root->setSpacing(0);
     root->setContentsMargins(0,0,0,0);
 
     heading = new smallthingz::Panel(smallthingz::Surface::Side,nullptr,QBoxLayout::LeftToRight);
@@ -1897,10 +1956,14 @@ private:
     auto nameFont = font(); nameFont.setBold(true);
     nameFont.setPointSizeF(nameFont.pointSizeF()*1.4);
     vaultName.setFont(nameFont);
+    auto brand = new QLabel;
+    brand->setPixmap(glyph("vault").pixmap(24));
+    bar->addWidget(brand);
     bar->addWidget(&vaultName,1);
     bar->addWidget(&tabs);
     bar->addWidget(&kinds);
     symbol(lock,"system-lock-screen","Lock vault");
+    lock.setFixedWidth(32);
     lock.setToolTip("Lock vault (Ctrl+L)");
     settings = new smallthingz::IconButton("Settings","preferences-system",QStyle::SP_FileDialogDetailedView);
     settings->setObjectName("vaultSettings");
@@ -1940,17 +2003,23 @@ private:
     bar->addWidget(settings);
     bar->addWidget(&lock);
     root->addWidget(heading);
-    tabs.addTab("&All items");
-    tabs.addTab("&Trash");
+    tabs.addTab(glyph("view-grid"),"All items");
+    tabs.addTab(glyph("edit-delete"),"Trash");
     tabs.setShape(QTabBar::RoundedNorth);
     kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities", "Authenticators"});
     kinds.setObjectName("types");
     tree.setHeaderLabels({"Item", "Type", "Username"});
     tree.setRootIsDecorated(false);
+    tree.setItemDelegate(new smallthingz::SummaryDelegate(&tree));
+    tree.setMouseTracking(true);
+    tree.setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    tree.setSelectionBehavior(QAbstractItemView::SelectRows);
     tree.setUniformRowHeights(true);
     tree.setAccessibleName("Vault entries");
     search.setObjectName("searchVault");
     search.setClearButtonEnabled(true);
+    search.addAction(glyph("edit-find"),QLineEdit::LeadingPosition);
+    search.setToolTip("Search vault (Ctrl+F)");
     search.setPlaceholderText("Search vault");
     search.setAccessibleName("Search vault");
     addEye(password);
@@ -1982,15 +2051,29 @@ private:
     smallthingz::useFlatTabs(&tabs);
     smallthingz::useSlimBars(tree, "vault");
     auto gate = gatePanel.box();
-    auto form = new QWidget;
-    form->setMinimumWidth(360);
+    gate->setContentsMargins(16,12,16,12);
+    gate->setSpacing(0);
+    auto form = new smallthingz::Panel(smallthingz::Surface::Side);
+    const int unit = fontMetrics().height();
+    form->setMinimumWidth(qBound(320,unit*26,400));
     form->setMaximumWidth(460);
     auto formLayout = gateForm = new QVBoxLayout;
-    form->setLayout(formLayout);
-    formLayout->setContentsMargins(14,14,14,14);
+    form->box()->setContentsMargins(0,0,0,0);
+    form->box()->addLayout(formLayout);
+    formLayout->setContentsMargins(22,20,22,20);
     formLayout->setSpacing(10);
     for (QWidget *control : QList<QWidget *>{&enter,&password,&confirmation,&lock,&search,&kinds})
-      control->setMinimumHeight(fontMetrics().height()+12);
+      control->setMinimumHeight(unit+16);
+    auto mark=new QLabel;
+    mark->setPixmap(glyph("vault").pixmap(56));
+    auto appName=new QLabel("MyPass");
+    auto brandFont=font();brandFont.setBold(true);brandFont.setPointSizeF(font().pointSizeF()*1.85);
+    appName->setFont(brandFont);
+    gate->addStretch();
+    gate->addWidget(mark,0,Qt::AlignCenter);
+    gate->addSpacing(6);
+    gate->addWidget(appName,0,Qt::AlignCenter);
+    gate->addSpacing(18);
     password.setTextMargins(6,0,6,0);
     confirmation.setTextMargins(6,0,6,0);
     enter.setDefault(true);
@@ -1999,7 +2082,7 @@ private:
 
 
     gateTitle.setAlignment(Qt::AlignCenter);
-    auto titleFont = gateTitle.font(); titleFont.setPointSizeF(titleFont.pointSizeF()*1.35);
+    auto titleFont = gateTitle.font(); titleFont.setPointSizeF(titleFont.pointSizeF()*1.22);
     titleFont.setBold(true); gateTitle.setFont(titleFont);
     formLayout->addWidget(&gateTitle);
     progress.setRange(0,0);
@@ -2007,30 +2090,62 @@ private:
     progress.setTextVisible(false);
     progress.setAccessibleName("Opening vault");
     formLayout->addWidget(&progress);
-    formLayout->addSpacing(6);
+    formLayout->addSpacing(1);
     formLayout->addWidget(&password);
     formLayout->addWidget(&confirmation);
     formLayout->addWidget(&enter);
-    gate->addStretch();
     gate->addWidget(form, 0, Qt::AlignHCenter);
     gate->addStretch();
     root->addWidget(&gatePanel, 1);
-    auto layout = new QVBoxLayout(&vaultPanel);
+    auto layout = new QHBoxLayout(&vaultPanel);
+    layout->setSpacing(0);
     layout->setContentsMargins(0,0,0,0);
     auto page = new smallthingz::Panel(smallthingz::Surface::Content);
-    layout->addWidget(page);
+    navigation = new QListWidget;
+    navigation->setObjectName("vaultNavigation");
+    navigation->setAccessibleName("Item type");
+    smallthingz::compact(*navigation);
+    navigation->setFrameShape(QFrame::NoFrame);
+    navigation->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    navigation->setIconSize(QSize(17,17));
+    navigation->setFixedWidth(qMax(155,fontMetrics().horizontalAdvance("Authenticators")+64));
+    for(int n=0;n<kinds.count();++n) {
+      const auto icon=glyph(typeSymbol(n));
+      auto row=new QListWidgetItem(icon,kinds.itemText(n),navigation);
+      row->setSizeHint(QSize(1,unit+21));
+      kinds.setItemIcon(n,icon);
+    }
+    navigation->setCurrentRow(0);
+    connect(navigation,&QListWidget::currentRowChanged,&kinds,&QComboBox::setCurrentIndex);
+    connect(&kinds,&QComboBox::currentIndexChanged,navigation,[this](int i){navigation->setCurrentRow(i);});
+    auto sidebar=new smallthingz::Panel(smallthingz::Surface::Side);
+    sidebar->box()->setContentsMargins(8,12,8,12);
+    navigation->viewport()->setAutoFillBackground(false);
+    sidebar->box()->addWidget(navigation);
+    layout->addWidget(sidebar);
+    layout->addWidget(page,1);
+    rail=sidebar;
     auto listLayout = page->box();
     listLayout->setContentsMargins(16,12,16,12);
     listLayout->setSpacing(10);
     kinds.setAccessibleName("Filter by item type");
     centerSpace = new QSpacerItem(0,0);
     listLayout->addItem(centerSpace);
+    emptyMark=new QLabel;
+    emptyTitle=new QLabel;
+    emptyTitle->setFont(titleFont);
+    listLayout->addWidget(emptyMark,0,Qt::AlignCenter);
+    listLayout->addWidget(emptyTitle,0,Qt::AlignCenter);
     auto actions = creationRow = new QHBoxLayout;
     actions->addWidget(&search,1);
     addLogin.setText("New login");
+    addLogin.setMinimumSize(105,unit+16);
+    addLogin.setShortcut(QKeySequence::New);
+    addLogin.setToolTip("New login (Ctrl+N)");
     addLogin.setProperty("smallthingzPrimary",true);
     actions->addWidget(&addLogin);
     symbol(add,"document-new","New secure note");
+    add.setFixedSize(32,unit+16);
     actions->addWidget(&add);
     otherTypes=new smallthingz::IconButton("More item types","list-add",QStyle::SP_FileIcon);
     auto menu=new QMenu(otherTypes);
@@ -2046,14 +2161,21 @@ private:
     listLayout->addLayout(actions);
     entries = new QSplitter;
     entries->setChildrenCollapsible(false);
+    entries->setHandleWidth(8);
     auto detail = new smallthingz::Panel(smallthingz::Surface::Side);
     auto detailLayout = detail->box();
-    detailLayout->setContentsMargins(10,10,10,10);
+    detailLayout->setContentsMargins(14,14,14,14);
     detailLayout->setSpacing(8);
-    for (auto *label : {&detailTitle,&detailInfo,&revealed,&codeTime}) {
+    detailMark=new QLabel;
+    auto head=new QHBoxLayout;
+    head->addWidget(detailMark);
+    head->addWidget(&detailTitle,1);
+    head->addWidget(&edit);head->addWidget(&replaceSeed);head->addWidget(&move);
+    detailLayout->addLayout(head);
+    for (auto *label : {&detailTitle,&detailInfo,&revealed,&codeTime,&loginUser,&loginSite}) {
       label->setTextFormat(Qt::PlainText); label->setWordWrap(true);
       label->setTextInteractionFlags(Qt::NoTextInteraction);
-      detailLayout->addWidget(label);
+      label->setMinimumWidth(0);
     }
     detailTitle.setFont(titleFont);
     detailInfo.setObjectName("detailInformation");
@@ -2071,15 +2193,58 @@ private:
     symbol(showCode,"view-reveal","Show one-time code");
     symbol(copyCode,"edit-copy","Copy one-time code");
     symbol(replaceSeed,"document-edit","Replace authenticator");
-    auto tools = new QHBoxLayout;
-    for(auto *b : {&view,&reveal,&copy,&showCode,&copyCode,&edit,&replaceSeed})
-      tools->addWidget(b);
+    for(auto *b:{&edit,&move,&copy,&reveal,&copyCode,&showCode,&replaceSeed})
+      b->setFixedSize(30,30);
+    loginFields=new QWidget;
+    auto fields=new QVBoxLayout(loginFields);
+    fields->setContentsMargins(0,4,0,4);
+    fields->setSpacing(4);
+    auto field=[&](QString caption,QLabel &value) {
+      auto panel=new smallthingz::Panel(smallthingz::Surface::Content);
+      auto row=panel->box();
+      row->setDirection(QBoxLayout::LeftToRight);
+      row->setContentsMargins(9,8,6,8);
+      auto pair=new QVBoxLayout;
+      pair->setSpacing(2);
+      auto label=new QLabel(caption);
+      auto emphasis=font();emphasis.setBold(true);
+      value.setFont(emphasis);
+      value.setAccessibleName(caption);
+      pair->addWidget(label);
+      pair->addWidget(&value);
+      if (&value == &masked) passwordSlot = pair;
+      row->addLayout(pair,1);
+      fields->addWidget(panel);
+      return row;
+    };
+    copyUser=new smallthingz::IconButton("Copy username","edit-copy",QStyle::SP_FileIcon);
+    copyUser->setObjectName("copyUsername");
+    field("Username",loginUser)->addWidget(copyUser);
+    connect(copyUser,&QToolButton::clicked,this,[this]{
+      const int i=index();
+      if (i>=0 && i<rows.size() && selectedRef(rows[i].ref) && isActiveWindow() &&
+          rows[i].kind==1 && !rows[i].username.isEmpty())
+        ClipboardLease::instance().publish(rows[i].username);
+    });
+    auto secret=field("Password",masked);
+    secret->addWidget(&reveal);
+    secret->addWidget(&copy);
+    field("Website",loginSite);
+    detailLayout->addWidget(loginFields);
+    detailLayout->addWidget(&detailInfo);
+    codeSlot = detailLayout;
+    detailLayout->addWidget(&revealed);
+    revealed.setFont(titleFont);
+    detailLayout->addWidget(&codeTime);
+    auto tools=new QHBoxLayout;
+    for(auto *b:{&view,&showCode,&copyCode}) tools->addWidget(b);
     tools->addStretch();
-    tools->addWidget(&move);
     detailLayout->addLayout(tools);
     detailLayout->addStretch();
     detailPane = new QScrollArea;
     detailPane->setWidgetResizable(true);
+    detailPane->setMinimumWidth(230);
+    detailPane->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     detailPane->setFrameShape(QFrame::NoFrame);
     smallthingz::useSlimBars(*detailPane,"detail");
     detailPane->setWidget(detail);
@@ -2087,7 +2252,7 @@ private:
     tree.viewport()->setAutoFillBackground(false);
     entries->addWidget(&tree);
     entries->addWidget(detailPane);
-    entries->setSizes({450,300});
+    entries->setSizes({360,350});
     entries->setStretchFactor(0,1);
     entries->setStretchFactor(1,1);
     listLayout->addWidget(entries,1);

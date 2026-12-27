@@ -1,0 +1,47 @@
+:root {
+  color-scheme: light dark;
+  --paper: Canvas;
+  --ink: CanvasText;
+  --panel: color-mix(in srgb, CanvasText 5%, Canvas);
+  --line: color-mix(in srgb, CanvasText 14%, Canvas);
+  --muted: color-mix(in srgb, CanvasText 70%, Canvas);
+  font: 14px/1.4 system-ui, sans-serif;
+  accent-color: var(--ink);
+}
+* { box-sizing: border-box }
+body { margin: 0; width: 368px; color: var(--ink); background: var(--paper) }
+header, button, section, label, footer { display: flex; gap: 10px; align-items: center }
+header { background: var(--panel); padding: 8px 14px; font-size: 18px; font-weight: 650; letter-spacing: -.03em }
+button, input { font: inherit; color: inherit; border: none; background: transparent; padding: 0; margin: 0 }
+button { min-width: 36px; min-height: 36px; justify-content: center; cursor: pointer; font-weight: 550 }
+button:hover { background: var(--line) }
+button:focus-visible, input:focus-visible { outline: 2px solid Highlight; outline-offset: 1px }
+button:disabled { opacity: .5; cursor: wait }
+svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linejoin: round; stroke-linecap: round }
+#open { margin-left: auto; padding: 0 6px; font-size: 13px; gap: 6px }
+main { padding: 16px 16px 8px }
+h1 { margin: 0 0 12px; font-size: 21px; font-weight: 620; letter-spacing: -.035em }
+.secret { background: var(--panel); padding: 8px 4px 8px 12px; gap: 2px }
+#password { min-width: 0; flex: 1; font: 15px/2 ui-monospace, monospace; user-select: all }
+#password[type=password] { font-size: 13px }
+#password[type=password] + button #slash { display: none }
+#copy { color: var(--paper); background: var(--ink); width: 100%; margin-top: 8px; min-height: 40px }
+#copy:hover { opacity: .84 }
+.length { margin: 18px 0; gap: 16px }
+#size { flex: 1; cursor: pointer }
+output { font-weight: 650; font-variant-numeric: tabular-nums; text-align: right; min-width: 2em }
+fieldset { margin: 0; padding: 0; border: none }
+legend { padding: 0 0 8px; font-weight: 600 }
+fieldset label, .avoid { padding: 9px 12px; cursor: pointer; background: var(--panel) }
+fieldset label + label { border-top: 1px solid var(--line) }
+fieldset label:hover, .avoid:hover { background: var(--line) }
+input[type=checkbox] { width: 16px; height: 16px; cursor: pointer }
+code { margin-left: auto; color: var(--muted) }
+.avoid { margin-top: 8px }
+footer { font-size: 12px; color: var(--muted); padding: 4px 16px 12px }
+footer:empty { display: none }
+button.done svg path { d: path("M4 12l5 5L20 6") }
+@media (prefers-reduced-motion: no-preference) {
+  button[aria-busy=true] svg { animation: pulse .6s infinite alternate }
+  @keyframes pulse { to { opacity: .2 } }
+}

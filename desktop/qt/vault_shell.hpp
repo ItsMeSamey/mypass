@@ -197,8 +197,8 @@ public:
   explicit VaultShell() {
     setWindowTitle("MyPass");
     layout = new QVBoxLayout(this);
-    layout->setContentsMargins(16, 12, 16, 12);
-    layout->setSpacing(8);
+    layout->setContentsMargins(0,0,0,0);
+    layout->setSpacing(0);
     layout->addStretch();
     auto heading = welcome.font();
     heading.setPointSizeF(heading.pointSizeF()*1.8);

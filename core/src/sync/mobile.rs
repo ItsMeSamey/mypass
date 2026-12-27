@@ -23,6 +23,10 @@ struct Command {
     password: String,
     #[serde(default)]
     account: String,
+    #[serde(default)]
+    issuer: String,
+    #[serde(default)]
+    seed: String,
 }
 
 fn reference(key: &str) -> Result<ItemRef> {
@@ -55,6 +59,28 @@ fn read_command(input: &mut impl BufRead) -> Result<Command> {
     }
     serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)
 }
+fn authenticators(engine: &Engine, out: &mut impl Write) -> Result<()> {
+    let mut rows = Vec::new();
+    for view in [View::Live, View::Trash] {
+        for (s, item) in engine.history().preview_heads(view) {
+            if let Item::Totp {
+                title,
+                issuer,
+                account,
+                ..
+            } = item
+            {
+                let id = HEXLOWER.encode(&[s.item.id, s.item.revision].concat());
+                rows.push(
+                    json!({"id":id,"title":title,"issuer":issuer,"account":account,
+                    "deleted":s.deleted.is_some(),"conflict":s.conflict}),
+                );
+            }
+        }
+    }
+    send(out, &rows)
+}
+
 fn session() -> Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
@@ -116,6 +142,65 @@ fn session() -> Result<()> {
         loop {
             let mut cmd = read_command(&mut input)?;
             let change = match cmd.op.as_str() {
+                "code" => {
+                    storage::confirm(&path, &engine.snapshot())?;
+                    let (digits, window) =
+                        crate::totp::current(engine.history().totp_item(reference(&cmd.id)?)?)?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|_| Error::Clock)?
+                        .as_secs();
+                    window.valid_now()?;
+                    #[derive(Serialize)]
+                    struct Code<'a> {
+                        code: &'a str,
+                        remaining: u64,
+                    }
+                    send(
+                        &mut out,
+                        &[Code {
+                            code: std::str::from_utf8(&digits[17..]).map_err(|_| Error::Invalid)?,
+                            remaining: window.end.checked_sub(now).ok_or(Error::Clock)?,
+                        }],
+                    )?;
+                    continue;
+                }
+                "authenticators" | "enroll" | "trashCode" | "restoreCode" => {
+                    storage::confirm(&path, &engine.snapshot())?;
+                    if cmd.op == "enroll" {
+                        let item = Item::Totp {
+                            title: std::mem::take(&mut cmd.title),
+                            issuer: std::mem::take(&mut cmd.issuer),
+                            account: std::mem::take(&mut cmd.user),
+                            secret_base32: std::mem::take(&mut cmd.seed),
+                            algorithm: "SHA1".into(),
+                            digits: 6,
+                            period: 30,
+                        };
+                        if item.validate().is_err() {
+                            send(&mut out, &[json!({"error":"invalid"})])?;
+                            continue;
+                        }
+                        engine.change_totp(&path, token()?, Change::Insert(item), || Ok(()))?;
+                    } else if cmd.op != "authenticators" {
+                        let id = reference(&cmd.id)?;
+                        let restore = cmd.op == "restoreCode";
+                        let view = if restore { View::Trash } else { View::Live };
+                        if !engine.history().preview_heads(view).iter().any(|(s, i)| {
+                            s.item == id && !s.conflict && matches!(i, Item::Totp { .. })
+                        }) {
+                            return Err(Error::Invalid);
+                        }
+                        let mutation = if restore {
+                            Change::Restore(id)
+                        } else {
+                            Change::Delete(id)
+                        };
+                        engine.change(&path, token()?, mutation, || Ok(()))?;
+                    }
+                    authenticators(&engine, &mut out)?;
+                    continue;
+                }
                 "exchange" => {
                     let (account, session) = sync.as_ref().ok_or(Error::Invalid)?;
                     if cmd.account != *account {

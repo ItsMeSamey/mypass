@@ -182,11 +182,14 @@ public class FieldsTest {
             rows.invoke(a,List.of(),false,"",false);
             capture(a,"empty");
             var login=new LoginRow("01","Mail","https://mail.example.org","alex@example.org",false,false);
-            rows.invoke(a,List.of(login),false,"mail",false);
+            rows.invoke(a,List.of(login,
+                new LoginRow("02","Calendar","https://example.org","alex@example.org",false,false),
+                new LoginRow("03","Studio","https://example.net","work",false,false),
+                new LoginRow("04","Library","https://library.example.org","",false,false)),false,"",false);
             capture(a,"list");
             fields.clear();
             scan(a.getWindow().getDecorView());
-            var search=fields.get(0);
+            var search=fields.get(0); search.setText("mail");
             var update=MainActivity.class.getDeclaredField("updateList");
             update.setAccessible(true);
             @SuppressWarnings("unchecked")
@@ -199,6 +202,34 @@ public class FieldsTest {
             detail.setAccessible(true);
             detail.invoke(a,login,(kotlin.jvm.functions.Function0<kotlin.Unit>)(()->kotlin.Unit.INSTANCE));
             capture(a,"detail");
+            var edit=MainActivity.class.getDeclaredMethod("edit",LoginRow.class,kotlin.jvm.functions.Function0.class);
+            edit.setAccessible(true);
+            edit.invoke(a,null,back);
+            capture(a,"edit");
+            var codes=MainActivity.class.getDeclaredMethod("showCodes",List.class,boolean.class);
+            codes.setAccessible(true);
+            var entry=new Authenticator("1","Example","Example","alex@example.org",false,false);
+            codes.invoke(a,List.of(entry),false);
+            capture(a,"codes");
+            var code=MainActivity.class.getDeclaredMethod("codeDetail",Authenticator.class,kotlin.jvm.functions.Function0.class);
+            code.setAccessible(true);
+            code.invoke(a,entry,back);
+            eyes.clear();
+            scan(decor);
+            assertTrue(eyes.stream().anyMatch(b->"Show code".equals(b.getContentDescription())));
+            assertTrue(eyes.stream().anyMatch(b->"Copy code".equals(b.getContentDescription())));
+            code.invoke(a,new Authenticator("2","Example","Example","alex@example.org",true,false),back);
+            eyes.clear();
+            scan(decor);
+            assertFalse(eyes.stream().anyMatch(b->"Copy code".equals(b.getContentDescription())));
+            var enroll=MainActivity.class.getDeclaredMethod("enrollCode");
+            enroll.setAccessible(true);
+            enroll.invoke(a);
+            capture(a,"enroll");
+            fields.clear();
+            scan(decor);
+            assertEquals(3, fields.size());
+            assertNotNull(fields.get(2).getTransformationMethod());
         }
     }
 

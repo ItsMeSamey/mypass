@@ -1,8 +1,10 @@
-# Android integration status
+# Android autofill
 
-Neither provider is registered. The reference declarations in `providers.xml` are outside the app and disabled. No operation examines fields, reads credentials, saves an item, clears a session or signs a challenge. The Android framework callbacks in `Providers.kt` give no suggestions and reject writes, creation and clearing. Canceled requests produce no new work. This keeps the provider path closed even if a declaration is copied by mistake.
+Choose MyPass in Android's autofill settings from the unlocked vault. For native apps, save a login with a username and no website. MyPass offers a single-use prompt for a focused, explicitly tagged username and password pair. Unlock with an enrolled biometric or the master password, select a login, verify the app and confirm.
 
-## Conditions for enabling either provider
+The first fill binds the login to the package and pins the app's signing certificate on this device. MyPass rejects ambiguous forms, changed signers, web content, conflicted entries and deleted logins. Automatic saving, Credential Manager and passkeys are disabled.
+
+## Web and credential provider requirements
 
 - Keep the system binding permissions and require the owner to choose the service in Android settings. Never request accessibility, screen capture, notification access or a replacement keyboard.
 - Resolve the exact package from the framework request and verify its current signing certificates against the stored binding. Refuse missing, ambiguous, changed or untrusted identities. Keep native app and web bindings separate. A title, icon, claimed domain, field hint or package string alone proves nothing.

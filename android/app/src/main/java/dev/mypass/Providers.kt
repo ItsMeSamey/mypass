@@ -33,8 +33,6 @@ private fun RequestGate.respond(signal: CancellationSignal?, reject: () -> Unit)
     }
 }
 
-// Neither service is registered. Even a manifest mistake must yield no credentials.
-// Do not inspect request contents before the caller validation layer is available.
 @TargetApi(26)
 class MyPassAutofillService : AutofillService() {
     private val requests = RequestGate(now = android.os.SystemClock::elapsedRealtime)
@@ -48,7 +46,10 @@ class MyPassAutofillService : AutofillService() {
         cancellationSignal: CancellationSignal,
         callback: FillCallback
     ) {
-        requests.respond(cancellationSignal) { callback.onSuccess(null) }
+        requests.respond(cancellationSignal) {
+            val response = runCatching { offerFill(request,cancellationSignal) }.getOrNull()
+            if (!cancellationSignal.isCanceled) callback.onSuccess(response)
+        }
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {

@@ -9,6 +9,12 @@ Use synthetic logins only. The debug app uses its own private Personal vault. On
 - **Settings → Until screen lock** replaces the one-hour timeout on the next master password unlock. It requires a secure screen lock and an active, signed Centeral provider. MyPass can reopen after Android kills its process while your phone stays unlocked. Anyone holding your unlocked phone can open it in this mode.
 - MyPass encrypts the master password with a random secret held only in Centeral memory and seals that ciphertext with an Android Keystore key that requires an unlocked device. Screen off or Centeral restart invalidates restore. **Lock** deletes the saved session. Turn the switch off in **Settings** to return to the default timeout.
 
+## Authenticator
+
+Select **Authenticator → Add code**. Enter the service, account and Base32 setup key. Use a synthetic TOTP key with SHA-1, six digits and a 30-second period. The setup key stays in the local vault. Keep a separate recovery method.
+
+Tap an account to reveal or copy a current code. The eye hides the code on focus loss, after ten seconds or at expiry, whichever comes first. Restore deleted entries from the trash icon in Authenticator.
+
 ## Build on Linux
 
 Place SmallThingz/ui beside MyPass. Use JDK 21, Gradle 9.7.1, Python 3, SDK 37 and NDK r28c. Set ANDROID_NDK_HOME to the NDK directory.
@@ -26,7 +32,7 @@ MyPass enables sync with a verified paired Centeral account by default. It check
 
 Automatic sync runs on unlock and after saving, deleting or restoring a login. A signed Centeral change signal refreshes an open login list. While editing or viewing details, refresh waits until you return to the list. While locked, MyPass records only a pending flag. It runs no background service. Unlock also catches up after missed signals or interrupted publication.
 
-The app launches the bundled Rust helper for local storage and sync. Centeral receives encrypted login history. The JNI prototype and system credential providers are separate and disabled. See [provider policy](PROVIDERS.md).
+The app launches the bundled Rust helper for local storage and sync. Centeral receives encrypted login history. Native autofill is opt-in. Credential Manager and passkeys are disabled. See [provider policy](PROVIDERS.md).
 
 ## Recovery checks
 
@@ -35,4 +41,5 @@ Run from this directory on Linux with a private TMPDIR.
 ```sh
 cargo build --manifest-path ../core/Cargo.toml --locked --features centeral --release --bin mypass-sync
 python3 tests/sync_recovery.py
+python3 tests/test_authenticator.py
 ```

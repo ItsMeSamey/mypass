@@ -1,0 +1,28 @@
+#!/usr/bin/python3 -IS
+"""One fixed Chrome native-messaging request. No vault IPC."""
+import struct
+import subprocess
+import sys
+
+ORIGIN = "chrome-extension://oheopgkmpamjmcmembcoineijcmpblhc/"
+REQUEST = b'"open-desktop"'
+
+
+def frame(data):
+    return struct.pack("=I", len(data)) + data
+
+
+def main(argv, source, target):
+    if argv != [ORIGIN] or source.read(4) != frame(REQUEST)[:4] or source.read(len(REQUEST)) != REQUEST:
+        return 1
+    try:
+        subprocess.Popen(["/usr/bin/mypass"], cwd="/", start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        target.write(frame(b'true'))
+    except OSError:
+        target.write(frame(b'false'))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], sys.stdin.buffer, sys.stdout.buffer))

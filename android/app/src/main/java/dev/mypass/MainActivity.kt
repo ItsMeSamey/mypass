@@ -1,4 +1,5 @@
 package dev.mypass
+import smallthingz.ui.components.sharpControls
 
 import android.app.Activity
 import android.content.*
@@ -25,8 +26,15 @@ import smallthingz.ui.runtime.MonotonicFrameClock
 import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.NativeTypographyRole.*
 import smallthingz.ui.text.view.ParagraphView
-import smallthingz.ui.components.NativeToggleRow
-import smallthingz.ui.components.NativeMaterialSwitchView
+import smallthingz.ui.common.ToggleRow
+import smallthingz.ui.common.ToggleState
+import smallthingz.ui.components.NativeDecorativeIconView
+import smallthingz.ui.components.NativeDetailCardMarker
+import smallthingz.ui.components.NativeGroupLayout
+import smallthingz.ui.components.NativeToolbarActionTone
+import smallthingz.ui.components.NativeTopBarLayout.Slot
+import smallthingz.ui.reverb.ReverbTopBarLayout
+import smallthingz.ui.reverb.ReverbToolbarActionView
 import smallthingz.ui.text.style.TextOverflow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -59,7 +67,7 @@ class MainActivity : Activity() {
     @Volatile private var epoch = 0L
     private var busy = false
     private var unlocked = false
-    private val appearance = ReverbDesign.appearance
+    private val appearance = ReverbDesign.appearance.sharpControls()
     private val dark by lazy { NativeThemeMode.SYSTEM.isDark(resources.configuration) }
     private val design by lazy { ReverbDesign.theme(this, dark) }
     private val colors get() = design.palette
@@ -239,7 +247,7 @@ class MainActivity : Activity() {
         group.addView(button, dp(48), dp(48))
     }
 
-    private fun eye(group: LinearLayout, show: ((() -> Unit) -> Unit) -> Unit) {
+    private fun eye(group: LinearLayout, subject: String = "password", show: ((() -> Unit) -> Unit) -> Unit) {
         val glyph = NativeGlyphView(this, MaterialRoundedIcon.Visibility, colors.onSurface, ::MaterialRoundedIconDrawable)
         val button = NativeStandardIconButtonView(this, density.density, colors.onSurface, glyph,
             { window, node -> glyph.bindDescriptionAccessibility(window, { node(glyph) }, { !node(glyph).hidden }) },
@@ -247,7 +255,7 @@ class MainActivity : Activity() {
         button.filterTouchesWhenObscured = true
         button.visual.setOnFocusChangeListener { _, focused -> if (!focused && visibleEye === button) hide() }
         fun bind(shown: Boolean) {
-            val name = if (shown) "Hide password" else "Show password"
+            val name = if (shown) "Hide $subject" else "Show $subject"
             glyph.bindGlyph(if (shown) MaterialRoundedIcon.VisibilityOff else MaterialRoundedIcon.Visibility, colors.onSurface)
             button.visual.contentDescription = name
             button.bindAction(density.density, name, true, colors.onSurface) {
@@ -363,15 +371,36 @@ class MainActivity : Activity() {
         return button
     }
 
-    private fun fieldRow() = LinearLayout(this).apply {
+    private fun group() = appearance.groupSurfaces.settingsGroup.run {
+        create(this@MainActivity).also { bindImmediately(it, colors) }
+    }
+
+    private fun NativeGroupLayout.append(view: View, divided: Boolean = false) =
+        addRow(view, NativeGroupLayout.LayoutParams(-1, -2).apply { dividerTop = divided })
+
+    private fun mark(icon: MaterialRoundedIcon) = MaterialRoundedIconDrawable(icon, density.density, colors.muted)
+
+    private fun section(title: String) {
+        label(title, LABEL_LARGE).apply {
+            isAccessibilityHeading = true
+            setPaddingRelative(dp(12), dp(12), 0, dp(4))
+        }
+    }
+
+    private fun form() = group().also {
+        page.addView(it, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+    }
+
+    private fun fieldRow(panel: NativeGroupLayout? = null) = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
-        page.addView(this, LinearLayout.LayoutParams(-1, -2).apply {
+        if (panel != null) panel.append(this, panel.childCount > 0)
+        else page.addView(this, LinearLayout.LayoutParams(-1, -2).apply {
             bottomMargin = dp(NativeScreenSpacing.CONTROL_GAP_DP)
         })
     }
 
-    private fun field(name: String, value: String = "", sensitive: Boolean = false): EditText {
-        val row = fieldRow()
+    private fun field(name: String, value: String = "", sensitive: Boolean = false, panel: NativeGroupLayout? = null): EditText {
+        val row = fieldRow(panel)
         val editor = appearance.compactField.createField(this, colors).apply {
             isSaveEnabled = false
             filterTouchesWhenObscured = true
@@ -441,9 +470,18 @@ class MainActivity : Activity() {
 
     private fun gate(create: Boolean, message: String = "") {
         screen(center = true)
-        val password = field("Master password", sensitive = true)
+        page.addView(ImageView(this).apply {
+            setImageResource(R.mipmap.mypass)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, dp(64), dp(64))
+        page.addView(design.paragraph(this, "MyPass", HEADLINE_MEDIUM).apply {
+            isAccessibilityHeading = true
+        }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, dp(8), 0, dp(20)) })
+        if (create) label("Create a personal vault", TITLE_MEDIUM)
+        val panel = form()
+        val password = field("Master password", sensitive = true, panel = panel)
         password.requestFocus()
-        val confirm = if (create) field("Confirm master password", sensitive = true) else null
+        val confirm = if (create) field("Confirm master password", sensitive = true, panel = panel) else null
         if (create) {
             if (biometrics.enabled) biometrics.forget()
             if (screenSession.enabled || screenSession.pendingSetup) screenSession.clear(disable = true)
@@ -520,32 +558,33 @@ class MainActivity : Activity() {
     private fun settings(previous: () -> Unit) {
         if (!unlocked) return
         screen(previous = previous)
-        val heading = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        page.addView(heading, -1, -2)
-        icon(heading, "Back", MaterialRoundedIcon.ArrowBack, run = previous)
-        label("Settings", TITLE_LARGE, heading)
+        val heading = heading("Settings", previous)
         icon(heading, "Lock", null) { lockNow() }
-        val options = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            nativePanel(colors)
-        }
-        page.addView(options, -1, -2)
-        fun setting(title: String, checked: Boolean, available: Boolean, change: (Boolean) -> Unit) {
-            lateinit var row: NativeToggleRow
-            row = NativeToggleRow(this, design.paragraph(this, title, BODY_LARGE),
-                null, NativeMaterialSwitchView(this, colors)) { on ->
+        section("Security")
+        val options = form()
+        fun setting(title: String, checked: Boolean, available: Boolean, glyph: android.graphics.drawable.Drawable,
+                    panel: NativeGroupLayout = options, change: (Boolean) -> Unit) {
+            val state = ToggleState(title, checked, available)
+            lateinit var row: ToggleRow
+            row = ToggleRow(this, state, design.controls, { root }) { on ->
                 if (!busy && unlocked && available) {
-                    row.bindToggle(on, true, colors)
+                    row.bind(state.copy(checked = on), design.controls)
                     change(on)
                 }
             }
-            row.filterTouchesWhenObscured = true
+            row.setLeadingIcon(NativeDecorativeIconView(this, glyph, colors.muted))
+            row.view.filterTouchesWhenObscured = true
             controls.add(row)
-            options.addView(row, -1, -2)
-            row.bindToggle(checked, available, colors)
+            panel.append(row.view, panel.childCount > 0)
+        }
+        action("Set up autofill") {
+            runCatching {
+                startActivity(Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE,
+                    android.net.Uri.parse("package:$packageName")))
+            }.onFailure { notice = "Select MyPass in Android autofill settings." }
         }
         val capable = biometrics.enabled || biometrics.available
-        setting("Biometric unlock", capable && biometrics.automatic, capable) { on ->
+        setting("Biometric unlock", capable && biometrics.automatic, capable, requireNotNull(getDrawable(R.drawable.mypass_biometric))) { on ->
             biometrics.automatic = on
             notice = if (on) "Applies after the next password unlock." else ""
         }
@@ -558,7 +597,7 @@ class MainActivity : Activity() {
             timer.post {
                 if (token != epoch || current !== page || !unlocked) return@post
                 val keep = screenSession.enabled || screenSession.pendingSetup
-                setting("Until screen lock", keep, available || keep) { on ->
+                setting("Until screen lock", keep, available || keep, requireNotNull(getDrawable(R.drawable.mypass_lock))) { on ->
                     if (on) screenSession.arm() else {
                         screenSession.clear(disable = true)
                         stayUnlocked = false
@@ -569,7 +608,8 @@ class MainActivity : Activity() {
                 val linked = syncPrefs.getString("account", null)
                 val sync = !syncPrefs.getBoolean("off", false) &&
                     (if (verified == null) linked != null else linked == null || verified == linked)
-                setting("Sync with Centeral", sync, verified != null || sync) { on ->
+                section("Sync")
+                setting("Sync with Centeral", sync, verified != null || sync, mark(MaterialRoundedIcon.Devices), form()) { on ->
                     if (on) syncPrefs.edit().remove("off").putString("account", verified).apply()
                     else {
                         syncPrefs.edit().clear().putBoolean("off", true).apply()
@@ -610,21 +650,95 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun vaultBar(openSettings: () -> Unit) {
+        val bar = ReverbTopBarLayout(this, density.density, colors)
+        fun tool(slot: Slot, name: String, glyph: android.graphics.drawable.Drawable, run: () -> Unit) {
+            val button = ReverbToolbarActionView(this, density.density, colors, { root }, name, rolePresent = true)
+            button.setGlyph(glyph.mutate().apply { setTint(colors.muted) }, colors.muted)
+            button.accessibilityAction.tooltipText = name
+            button.accessibilityAction.filterTouchesWhenObscured = true
+            button.bindToolbarAction(density.density, colors, true, NativeToolbarActionTone.MUTED) {
+                if (!busy) { hide(); run() }
+            }
+            bar.addToolbarSlot(button, slot)
+        }
+        tool(Slot.START, "Settings", mark(MaterialRoundedIcon.Settings), openSettings)
+        bar.addToolbarSlot(ImageView(this).apply {
+            setImageResource(R.mipmap.mypass)
+            contentDescription = "MyPass"
+        }, Slot.CENTER)
+        tool(Slot.END, "Lock", requireNotNull(getDrawable(R.drawable.mypass_lock))) { lockNow() }
+        page.addView(bar, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(-dp(14), -dp(8), -dp(14), dp(8))
+        })
+    }
+
+    private fun heading(name: String, previous: () -> Unit) = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        page.addView(this, -1, -2)
+        icon(this, "Back", MaterialRoundedIcon.ArrowBack, run = previous)
+        label(name, TITLE_LARGE, this)
+    }
+
+    private inner class VaultRow(copy: Boolean = false) : LinearLayout(this@MainActivity) {
+        private val item = LinearLayout(context)
+        private val marker = FrameLayout(context)
+        private val title = design.paragraph(context, "", TITLE_MEDIUM)
+        private val subtitle = ParagraphView(context, appearance.typography[BODY_MEDIUM], density, fonts, colors.muted)
+        private var initial = ""
+        var login: LoginRow? = null
+
+        init {
+            gravity = Gravity.CENTER_VERTICAL
+            item.gravity = Gravity.CENTER_VERTICAL
+            item.minimumHeight = dp(56)
+            item.setPaddingRelative(dp(12), dp(8), dp(4), dp(8))
+            item.filterTouchesWhenObscured = true
+            item.addView(marker, dp(36), dp(36))
+            val stack = LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPaddingRelative(dp(12), 0, dp(4), 0)
+            }
+            for (text in listOf(title, subtitle)) {
+                text.setTextLayout(maxLines = 1, overflow = TextOverflow.Ellipsis)
+                stack.addView(text, -1, -2)
+            }
+            item.addView(stack, LayoutParams(0, -2, 1f))
+            addView(item, LayoutParams(0, -2, 1f))
+            if (copy) icon(this, "Copy password", MaterialRoundedIcon.ContentCopy) { login?.let(::copyLoginPassword) }
+        }
+
+        fun bind(name: String, summary: String, open: () -> Unit) {
+            title.setText(name)
+            subtitle.setText(summary)
+            subtitle.visibility = if (summary.isBlank()) GONE else VISIBLE
+            val letter = name.trim().take(1).uppercase()
+            if (initial != letter) {
+                initial = letter
+                marker.removeAllViews()
+                NativeDetailCardMarker(context, appearance.typography[TITLE_MEDIUM], density, fonts, markerText = letter).also {
+                    it.bind(colors)
+                    marker.addView(it.view, -1, -1)
+                }
+            }
+            item.contentDescription = listOf(name, summary).joinToString(", ")
+            item.setOnClickListener { if (!busy) open() }
+            if (childCount > 1) getChildAt(1).visibility = if (login == null) GONE else VISIBLE
+        }
+    }
+
     private fun showRows(rows: List<LoginRow>, trash: Boolean = false, query: String = "", retry: Boolean = true) {
         screen(list = true, previous = { if (trash) showRows(currentRows) else lockNow() })
-        val heading = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        page.addView(heading, -1, -2)
-        if (trash) icon(heading, "Logins", MaterialRoundedIcon.ArrowBack) { showRows(currentRows) }
-        label(if (trash) "Trash" else "Personal", TITLE_LARGE, heading)
         val linked = sessionAccount
-        val search = field("Search logins", query)
-        if (linked != null && !trash) icon(heading, "Sync now", MaterialRoundedIcon.Loop) { exchange(linked) }
-        icon(heading, "Settings", MaterialRoundedIcon.Settings) {
+        lateinit var search: EditText
+        if (trash) {
+            val bar = heading("Trash") { showRows(currentRows) }
+            icon(bar, "Lock", null) { lockNow() }
+        } else vaultBar {
             val text = search.text.toString()
-            settings { showRows(currentRows, trash, text) }
+            settings { showRows(currentRows, false, text) }
         }
-        if (!trash) icon(heading, "Trash", MaterialRoundedIcon.Delete) { showRows(currentRows, true) }
-        icon(heading, "Lock", null) { lockNow() }
+        search = field(if (trash) "Search trash" else "Search logins", query)
         val searchRow = search.parent as LinearLayout
         val center = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -636,7 +750,7 @@ class MainActivity : Activity() {
             val add = { edit(null) { showRows(currentRows) } }
             val button = LinearLayout(this)
             center.addView(button, dp(176), -2)
-            action("New login", true, button, add)
+            action("New login", true, button, add).setLeadingIcon(mark(MaterialRoundedIcon.Add))
             icon(searchRow, "New login", MaterialRoundedIcon.Add, run = add)
         }
         var available = rows.filter { it.deleted == trash }
@@ -647,14 +761,13 @@ class MainActivity : Activity() {
             override fun getItemId(position: Int) = position.toLong()
             override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
                 val row = getItem(position)
-                return (recycled as? ParagraphView ?: ParagraphView(this@MainActivity,
-                    appearance.typography[BODY_LARGE], density, fonts, colors.onSurface).apply {
-                    setPadding(dp(8), dp(6), dp(8), dp(6))
-                    minimumHeight = dp(48)
-                    setTextLayout(maxLines = 3, overflow = TextOverflow.Ellipsis)
-                }).apply {
-                    setText(listOf(row.title, row.user, row.origin, if (row.conflict) "Conflict" else "")
-                        .filter { it.isNotBlank() }.joinToString("\n"))
+                return (recycled as? VaultRow ?: VaultRow(true)).apply {
+                    login = row.takeUnless { it.deleted || it.conflict }
+                    val summary = if (row.conflict) "Conflict" else row.user.ifBlank { row.origin }
+                    bind(row.title, summary) {
+                        val current = search.text.toString()
+                        detail(row) { showRows(currentRows, trash, current) }
+                    }
                 }
             }
         }
@@ -665,12 +778,17 @@ class MainActivity : Activity() {
             divider = null
             selector = android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
             this.adapter = adapter
-            setOnItemClickListener { _, _, position, _ ->
-                val current = search.text.toString()
-                if (!busy) detail(visible[position]) { showRows(currentRows, trash, current) }
-            }
         }
-        page.addView(list, LinearLayout.LayoutParams(-1, -2))
+        val space = FrameLayout(this)
+        space.addView(list, -1, -2)
+        page.addView(space, LinearLayout.LayoutParams(-1, 0, 1f))
+        if (!trash) {
+            val tools = LinearLayout(this)
+            page.addView(tools, -1, -2)
+            action("Authenticator", group = tools) { openCodes() }
+            action("Trash", group = tools) { showRows(currentRows, true) }.setLeadingIcon(mark(MaterialRoundedIcon.Delete))
+            if (linked != null) icon(tools, "Sync now", MaterialRoundedIcon.Loop) { exchange(linked) }
+        }
         fun filter(q: String) {
             visible = available.filter { it.title.contains(q, true) || it.user.contains(q, true) || it.origin.contains(q, true) }
             adapter.notifyDataSetChanged()
@@ -681,7 +799,7 @@ class MainActivity : Activity() {
             val empty = available.isEmpty() && search.text.isEmpty()
             center.visibility = if (empty && !trash) View.VISIBLE else View.GONE
             searchRow.visibility = if (empty) View.GONE else View.VISIBLE
-            list.visibility = searchRow.visibility
+            space.visibility = if (empty && !trash) View.GONE else View.VISIBLE
             filter(search.text.toString())
         }
         updateList?.invoke(rows)
@@ -692,33 +810,31 @@ class MainActivity : Activity() {
 
     private fun detail(row: LoginRow, previous: () -> Unit) {
         screen(previous = previous)
-        val heading = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        page.addView(heading, -1, -2)
-        icon(heading, "Back", MaterialRoundedIcon.ArrowBack, run = previous)
-        label(row.title, TITLE_LARGE, heading)
+        val heading = heading(row.title, previous)
         if (!row.deleted && !row.conflict) {
             icon(heading, "Edit login", MaterialRoundedIcon.Edit) { edit(row) { detail(row, previous) } }
             icon(heading, "Move to Trash", MaterialRoundedIcon.Delete) {
                 runTask("Unlock to check Trash.", job = { session.trash(row) }) { afterChange(it) }
             }
         }
-        if (row.user.isNotEmpty() || row.origin.isNotEmpty()) {
-            val details = LinearLayout(this).apply {
-                nativePanel(colors)
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(8), dp(12), dp(8))
+        fun property(name: String, text: String) {
+            section(name)
+            val line = fieldRow(form())
+            label(text, BODY_LARGE, line).setPaddingRelative(dp(12), dp(8), 0, dp(8))
+            icon(line, "Copy $name", MaterialRoundedIcon.ContentCopy) {
+                val data = text.toCharArray()
+                try { copySecret(data) } finally { data.fill('\u0000') }
             }
-            page.addView(details, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
-            if (row.user.isNotEmpty()) details.addView(design.paragraph(this, row.user, BODY_LARGE), -1, -2)
-            if (row.origin.isNotEmpty()) details.addView(design.paragraph(this, row.origin, BODY_MEDIUM), -1, -2)
         }
+        if (row.user.isNotEmpty()) property("Username", row.user)
         when {
             row.conflict -> label("Conflicting versions. Editing is disabled.")
             row.deleted -> action("Restore", true) {
                 runTask("Unlock to check Restore.", job = { session.restore(row) }) { afterChange(it) }
             }
             else -> {
-                val line = fieldRow()
+                section("Password")
+                val line = fieldRow(form())
                 val value = appearance.compactField.createField(this, colors).apply {
                     hint = "••••••••"
                     isSaveEnabled = false
@@ -739,13 +855,107 @@ class MainActivity : Activity() {
                         } finally { chars.fill('\u0000') }
                     }
                 }
-                icon(line, "Copy password", MaterialRoundedIcon.ContentCopy) {
-                    runTask("Unlock to retry.", job = { session.reveal(row) }) { chars ->
-                        try {
-                            if (hasWindowFocus()) {
-                                copySecret(chars)
-                            }
-                        } finally { chars.fill('\u0000') }
+                icon(line, "Copy password", MaterialRoundedIcon.ContentCopy) { copyLoginPassword(row) }
+            }
+        }
+        if (row.origin.isNotEmpty()) property("Website", row.origin)
+    }
+
+    private fun copyLoginPassword(row: LoginRow) {
+        runTask("Unlock to retry.", job = { session.reveal(row) }) { chars ->
+            try {
+                if (hasWindowFocus()) copySecret(chars)
+            } finally { chars.fill('\u0000') }
+        }
+    }
+
+    private fun openCodes() {
+        runTask("Unlock to retry.", job = session::codes) { showCodes(it) }
+    }
+
+    private fun showCodes(items: List<Authenticator>, trash: Boolean = false) {
+        val previous = { if (trash) openCodes() else showRows(currentRows) }
+        screen(previous = previous)
+        val bar = heading(if (trash) "Code trash" else "Authenticator", previous)
+        if (!trash) {
+            icon(bar, "Code trash", MaterialRoundedIcon.Delete) { showCodes(items, true) }
+            icon(bar, "Add code", MaterialRoundedIcon.Add) { enrollCode() }
+        }
+        val rows = items.filter { it.deleted == trash }
+        if (rows.isEmpty()) {
+            if (!trash) action("Add code", true) { enrollCode() }
+            return
+        }
+        section("On this device")
+        val panel = form()
+        rows.forEachIndexed { index, item ->
+            val row = VaultRow()
+            row.bind(item.title, if (item.conflict) "Conflict" else item.account) {
+                codeDetail(item) { showCodes(items, trash) }
+            }
+            panel.append(row, index > 0)
+        }
+    }
+
+    private fun enrollCode() {
+        screen(previous = ::openCodes)
+        heading("Add code", ::openCodes)
+        section("On this device")
+        val panel = form()
+        val issuer = field("Service", panel = panel)
+        val user = field("Account", panel = panel)
+        val key = field("Setup key", sensitive = true, panel = panel)
+        issuer.requestFocus()
+        label("Base32 · SHA-1 · 6 digits · 30 seconds")
+        action("Add code", true) {
+            val name = issuer.text.toString().trim()
+            val account = user.text.toString().trim()
+            if (name.isEmpty() || account.isEmpty() || key.text.isBlank()) {
+                notice = "Enter the service, account and setup key."
+                return@action
+            }
+            if (name.toByteArray().size > 512 || account.toByteArray().size > 512 || key.length() > 512) {
+                notice = "Shorten the service, account or setup key."
+                return@action
+            }
+            val seed = key.takeChars()
+            runTask("Unlock to retry.", seed, { session.enroll(name, account, seed) }) { rows ->
+                if (rows == null) notice = "Check the service, account and Base32 key."
+                else showCodes(rows)
+            }
+        }
+    }
+
+    private fun codeDetail(item: Authenticator, previous: () -> Unit) {
+        screen(previous = previous)
+        val bar = heading(item.title, previous)
+        label(item.account, BODY_LARGE)
+        when {
+            item.conflict -> label("Conflicting versions. Editing is disabled.")
+            item.deleted -> action("Restore", true) {
+                runTask("Unlock to check Restore.", job = { session.moveCode(item) }) { showCodes(it) }
+            }
+            else -> {
+                icon(bar, "Move to Trash", MaterialRoundedIcon.Delete) {
+                    runTask("Unlock to check Trash.", job = { session.moveCode(item) }) { showCodes(it) }
+                }
+                section("Verification code")
+                val line = fieldRow(form())
+                val value = label("••• •••", TITLE_LARGE, line).apply {
+                    setPaddingRelative(dp(12), 0, 0, 0)
+                }
+                eye(line, "code") { shown ->
+                    runTask("Check your clock and unlock again.", job = { session.code(item) }) { (code, remaining) ->
+                        if (hasWindowFocus()) {
+                            value.setText(code.chunked(3).joinToString(" "))
+                            shown { value.setText("••• •••") }
+                            timer.postDelayed(hideLater, remaining * 1000L - System.currentTimeMillis() % 1000)
+                        }
+                    }
+                }
+                icon(line, "Copy code", MaterialRoundedIcon.ContentCopy) {
+                    runTask("Check your clock and unlock again.", job = { session.code(item).first.toCharArray() }) { chars ->
+                        try { if (hasWindowFocus()) copySecret(chars) } finally { chars.fill('\u0000') }
                     }
                 }
             }
@@ -754,11 +964,16 @@ class MainActivity : Activity() {
 
     private fun edit(row: LoginRow?, previous: () -> Unit) {
         screen(previous = previous)
-        label(if (row == null) "New login" else "Edit login", TITLE_LARGE)
-        val title = field("Title", row?.title.orEmpty())
-        val origin = field("Website", row?.origin.orEmpty())
-        val user = field("Username", row?.user.orEmpty())
-        val password = field(if (row == null) "Password" else "New password (optional)", sensitive = true)
+        heading(if (row == null) "New login" else "Edit login", previous)
+        section("Login")
+        val panel = form()
+        val title = field("Title", row?.title.orEmpty(), panel = panel)
+        val origin = field("Website", row?.origin.orEmpty(), panel = panel)
+        section("Credentials")
+        val credentials = form()
+        val user = field("Username", row?.user.orEmpty(), panel = credentials)
+        val password = field(if (row == null) "Password" else "New password (optional)", sensitive = true, panel = credentials)
+        title.requestFocus()
         action("Save", true) {
             when {
                 title.text.isBlank() -> notice = "Enter a title"
@@ -775,7 +990,6 @@ class MainActivity : Activity() {
                 }
             }
         }
-        action("Cancel", run = previous)
     }
     private fun copySecret(data: CharArray) {
         val clipboard = getSystemService(ClipboardManager::class.java)!!
