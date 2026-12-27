@@ -340,6 +340,36 @@ inline bool uiTest(Window &w) {
   CHECK(!find(first)->isHidden() && !find(second)->isHidden());
   for (const auto &id : initial) CHECK(find(id)->isHidden());
   types->setCurrentIndex(0);
+  {
+    const auto origin=QStringLiteral("https://example.invalid");
+    CHECK(websiteMatches(origin+"/login?next=/",origin));
+    for (auto bad : {"http://example.invalid","https://other.example.invalid",
+                     "https://example.invalid:8443","https://example.invalid.other",
+                     "https://a@example.invalid","https://example.invalid@example.org","example.invalid"})
+      CHECK(!websiteMatches(bad,origin));
+    auto fill=button("browserFill");
+    auto cancel=button("cancelBrowser");
+    CHECK(fill && cancel && !fill->isVisible());
+    int responses=0;
+    bool approved=false;
+    auto receive=[&](const LoginData *entry){
+      ++responses;
+      approved=entry && entry->username=="synthetic-two" && entry->password=="test-only-password-two";
+    };
+    QApplication::setActiveWindow(&w);
+    CHECK(w.offerBrowser("https://other.invalid",receive));
+    tree->setCurrentItem(find(first));
+    CHECK(!fill->isEnabled() && !responses);
+    cancel->click();
+    CHECK(responses==1 && !approved && !fill->isVisible());
+    CHECK(w.offerBrowser(origin,receive));
+    CHECK(!w.offerBrowser(origin,receive));
+    tree->setCurrentItem(find(second));
+    CHECK(fill->isEnabled() && responses==1);
+    fill->click();
+    CHECK(wait() && responses==2 && approved && !fill->isVisible());
+    CHECK(QApplication::clipboard()->text()!="test-only-password-two");
+  }
   // Exercise the actual linked detail read and explicit export through Qt's
   // private offscreen clipboard. The offscreen platform need not report native
   // ownership; the ownership predicate below tests BOTH branches explicitly.

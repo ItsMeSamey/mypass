@@ -45,3 +45,7 @@ button.done svg path { d: path("M4 12l5 5L20 6") }
   button[aria-busy=true] svg { animation: pulse .6s infinite alternate }
   @keyframes pulse { to { opacity: .2 } }
 }
+#fill { background: var(--panel); width: 100%; padding: 6px 12px; margin-bottom: 12px }
+#fill:hover { background: var(--line) }
+#fill[hidden] { display: none }
+#site { flex: 1; font-weight: 450; text-align: left; overflow-wrap: anywhere }

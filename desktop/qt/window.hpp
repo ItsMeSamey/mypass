@@ -1,5 +1,6 @@
 #pragma once
 #include "vault_dir.hpp"
+#include "browser_request.hpp"
 #include "session_key.hpp"
 #include <QtWidgets>
 #include <QDate>
@@ -533,9 +534,20 @@ class Window final : public QWidget {
   }
   QList<Row> rows;
   quint32 previewTotal = 0;
-  enum class ReadIntent { Edit, View, Reveal, Copy };
-  ReadIntent intent = ReadIntent::Edit;
+  enum class ReadIntent { Edit, View, Reveal, Copy, Browser };
   QWidget vaultPanel;
+  QWidget *browserBar = nullptr;
+  QLabel browserSite;
+  QPushButton fillLogin{"Fill login"};
+  QString requestedSite;
+  std::function<void(const LoginData *)> browserReply;
+  bool fillable() const {
+    const int i = index();
+    return browserReply && i>=0 && i<rows.size() && selectedRef(rows[i].ref) &&
+           rows[i].kind==1 && !rows[i].trashed && !rows[i].username.isEmpty() &&
+           websiteMatches(rows[i].origin, requestedSite);
+  }
+  ReadIntent intent = ReadIntent::Edit;
   smallthingz::Panel gatePanel{smallthingz::Surface::Content};
   smallthingz::Panel *heading=nullptr;
   smallthingz::IconButton *otherTypes=nullptr;
@@ -577,7 +589,14 @@ class Window final : public QWidget {
   QByteArray revealLease;
   SecretLineEdit password{QString()}, confirmation{QString()};
   QLineEdit search;
-  QLabel status;
+  struct Notice : QLabel {
+    Notice() { hide(); }
+    void setText(const QString &message) {
+      QLabel::setText(message);
+      setVisible(!message.isEmpty());
+    }
+    void clear() { setText({}); }
+  } status;
 
   QPushButton enter{"&Create vault"}, lock{"&Lock"}, add{"&New note…"},
       addLogin{"New &login…"}, addCard{"New &card…"},
@@ -713,9 +732,11 @@ class Window final : public QWidget {
     const bool trash = tabs.currentIndex() == 1;
     const int i = index();
     const bool selected = i >= 0 && i < rows.size() && !rows.at(i).conflict;
+    browserBar->setVisible(active && bool(browserReply));
+    fillLogin.setEnabled(ready && fillable());
     gatePanel.setVisible(gate);
-    vaultPanel.parentWidget()->setVisible(active);
-    heading->parentWidget()->setVisible(active || recoveryOnly);
+    vaultPanel.setVisible(active);
+    heading->setVisible(active || recoveryOnly);
     tabs.setVisible(active);
     kinds.setVisible(active);
     const bool empty = rows.isEmpty();
@@ -841,6 +862,7 @@ class Window final : public QWidget {
   void retire(bool afterFailure = false, bool missing = false) {
     if (stop.exchange(true))
       return;
+    finishBrowser(nullptr);
     ++generation;
     active = false;
     recoveryOnly = false;
@@ -1472,6 +1494,7 @@ class Window final : public QWidget {
     case MYPASS_READ_LOCAL: {
       const Ref expected{a.readItem, a.readRevision};
       if (!selectedRef(expected)) {
+        if (intent==ReadIntent::Browser) finishBrowser(nullptr);
         wipe(a.payload.bytes);
         controls();
         status.setText("Entry changed. Open it again.");
@@ -1512,7 +1535,12 @@ class Window final : public QWidget {
         }
       }
       wipe(a.payload.bytes);
-      if (intent != ReadIntent::Edit) {
+      if (intent==ReadIntent::Browser) {
+        const bool ok = isLogin && fillable() && isActiveWindow() &&
+                        websiteMatches(login.origin,requestedSite) &&
+                        login.username==rows.at(index()).username;
+        finishBrowser(ok ? &login : nullptr);
+      } else if (intent != ReadIntent::Edit) {
         if (isLogin && intent == ReadIntent::Copy) copyPassword(login.password);
         else if (isLogin && intent == ReadIntent::Reveal && isActiveWindow()) {
           const auto tag = QUuid::createUuid().toRfc4122();
@@ -1918,6 +1946,37 @@ public:
       } else discoverVault();
     });
   }
+  bool canOfferBrowser() const {
+    return active && !busy && !stop && !failed && !recovering() && !editor &&
+           !browserReply && !QApplication::activeModalWidget();
+  }
+  void finishBrowser(const LoginData *login) {
+    if (!browserReply) return;
+    browserBar->hide();
+    requestedSite.clear();
+    auto reply=std::exchange(browserReply,{});
+    reply(login);
+  }
+  bool offerBrowser(const QString &origin, std::function<void(const LoginData *)> reply) {
+    if (!canOfferBrowser() || !browserOrigin(origin) || tabs.currentIndex()!=0) return false;
+    requestedSite=origin;
+    browserReply=std::move(reply);
+    browserSite.setText(origin);
+    hideReveal();
+    kinds.setCurrentIndex(0);
+    search.clear();
+    tree.setCurrentItem(nullptr);
+    for (int n=0; n<tree.topLevelItemCount(); ++n) {
+      auto item=tree.topLevelItem(n);
+      auto &r=rows.at(item->data(0,Qt::UserRole).toInt());
+      if (r.kind==1 && !r.trashed && !r.conflict && websiteMatches(r.origin,origin)) {
+        tree.setCurrentItem(item);
+        break;
+      }
+    }
+    controls();
+    return true;
+  }
   void addVaultActions(QWidget *actions) { gateForm->addWidget(actions); }
   void setVaultName(const QString &name) { vaultName.setText(name); controls(); }
   bool isCreating() const { return !requiresUnlock && !created && !unsafe && !recovering(); }
@@ -2008,21 +2067,8 @@ private:
     settings->setPopupMode(QToolButton::InstantPopup);
     bar->addWidget(settings);
     bar->addWidget(&lock);
-    // Stretch the gutters, not the controls. Margins would raise the window minimum.
-    auto column = [&](QWidget *content, int stretch) {
-      auto line = new QHBoxLayout;
-      line->setSpacing(0);
-      content->setMaximumWidth(qMax(1280,fontMetrics().averageCharWidth()*156));
-      line->addStretch();
-      line->addWidget(content,1);
-      line->addStretch();
-      // Hidden layouts keep their stretch factor. Hide the owning widget as a unit.
-      auto outer = new QWidget;
-      outer->setLayout(line);
-      line->setContentsMargins(0,0,0,0);
-      root->addWidget(outer,stretch);
-    };
-    column(heading,0);
+    heading->setObjectName("vaultHeader");
+    root->addWidget(heading);
     tabs.addTab(glyph("view-grid"),"All items");
     tabs.addTab(glyph("edit-delete"),"Trash");
     tabs.setShape(QTabBar::RoundedNorth);
@@ -2148,6 +2194,26 @@ private:
     auto listLayout = page->box();
     listLayout->setContentsMargins(16,12,16,12);
     listLayout->setSpacing(10);
+    auto offer = new smallthingz::Panel(smallthingz::Surface::Side,nullptr,QBoxLayout::LeftToRight);
+    browserBar=offer;
+    browserSite.setTextFormat(Qt::PlainText);
+    browserSite.setWordWrap(true);
+    browserSite.setTextInteractionFlags(Qt::NoTextInteraction);
+    offer->box()->addWidget(&browserSite,1);
+    fillLogin.setObjectName("browserFill");
+    fillLogin.setProperty("smallthingzPrimary",true);
+    fillLogin.setMinimumHeight(unit+16);
+    fillLogin.setAutoDefault(false);
+    offer->box()->addWidget(&fillLogin);
+    auto cancel = new QPushButton("Cancel");
+    cancel->setObjectName("cancelBrowser");
+    offer->box()->addWidget(cancel);
+    listLayout->addWidget(offer);
+    connect(cancel,&QPushButton::clicked,this,[this]{ finishBrowser(nullptr); });
+    connect(&fillLogin,&QPushButton::clicked,this,[this]{
+      if (isActiveWindow() && !QApplication::activeModalWidget() && fillable())
+        readSelected(ReadIntent::Browser);
+    });
     kinds.setAccessibleName("Filter by item type");
     centerSpace = new QSpacerItem(0,0);
     listLayout->addItem(centerSpace);
@@ -2276,12 +2342,13 @@ private:
     entries->addWidget(detailPane);
     entries->setSizes({360,350});
     entries->setStretchFactor(0,1);
-    entries->setStretchFactor(1,1);
+    entries->setStretchFactor(1,2);
     listLayout->addWidget(entries,1);
     bottomSpace = new QSpacerItem(0,0);
     listLayout->addItem(bottomSpace);
     // Keep the toolbar, navigation and details on the same column grid.
-    column(&vaultPanel,1);
+    vaultPanel.setObjectName("vaultBody");
+    root->addWidget(&vaultPanel,1);
     root->addWidget(&resolve);
     status.setText(
         unsafe ? "Unsafe or incomplete vault storage. Access disabled."
@@ -2317,6 +2384,7 @@ private:
     connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) { if (state != Qt::ApplicationActive) hideReveal(); });
     connect(&lock, &QPushButton::clicked, this, [this] { seal(); });
     connect(&tabs, &QTabBar::currentChanged, this, [this] {
+      finishBrowser(nullptr);
       if (active && !busy && !recovering())
         reload();
     });

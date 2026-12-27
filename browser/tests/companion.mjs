@@ -18,14 +18,88 @@ test('generator enforces every selected class and the exact alphabet', () => {
   assert.throws(()=>generate(24,[]),RangeError)
 })
 
-test('only native messaging and one allowed development ID', () => {
+test('one approved origin, no permanent tab access', () => {
   const manifest = JSON.parse(readFileSync('companion/manifest.json'))
   const host = JSON.parse(readFileSync('native/dev.itsmesamey.mypass.json'))
   const id = createHash('sha256').update(Buffer.from(manifest.key,'base64')).digest('hex')
     .slice(0,32).replace(/./g,c=>String.fromCharCode(97+parseInt(c,16)))
-  assert.deepEqual(manifest.permissions,['nativeMessaging'])
+  assert.deepEqual(manifest.permissions,['nativeMessaging','activeTab','scripting'])
   for(const prop of ['host_permissions','content_scripts','optional_permissions','externally_connectable'])
     assert.equal(manifest[prop],undefined)
   assert.deepEqual(host.allowed_origins,['chrome-extension://'+id+'/'])
   assert.equal(host.path,'/usr/lib/mypass/open-desktop')
+})
+
+import {fill,site} from '../companion/fill.mjs'
+const origin = 'https://login.example.test'
+const target = {origin,tabId:6,windowId:1}
+function fixture(change = () => {}) {
+  const tab = {url:origin+'/signin',active:true,windowId:1,status:'complete'}
+  let receive
+  const messages = [], calls = []
+  const api = {
+    tabs:{get:async id => {assert.equal(id,target.tabId);return tab}},
+    windows:{get:async () => ({type:'normal',focused:true})},
+    scripting:{executeScript:async params => {
+      calls.push(params)
+      return [{frameId:0,documentId:'same',result:true}]
+    }},
+    runtime:{connectNative:host => {
+      assert.equal(host,'dev.itsmesamey.mypass')
+      return {
+        onMessage:{addListener:cb => {receive=cb}},
+        onDisconnect:{addListener:()=>{}},
+        postMessage:query => {
+          messages.push(query)
+          const reply={...query,username:'synthetic-user',password:'synthetic-value'}
+          change({tab,reply,api})
+          receive(reply)
+        },
+        disconnect:()=>{}
+      }
+    }}
+  }
+  return {api,messages,calls}
+}
+
+test('only canonical HTTPS site, never other schemes, userinfo or ports', () => {
+  assert.equal(site(origin+'/login'),origin)
+  for (const url of ['http://example.test','https://example.test:444','https://foo@example.test',
+    'https://example.test.','https://localhost','https://127.0.0.1','data:,','file:///index.html'])
+    assert.equal(site(url),null)
+})
+test('one desktop request per action, no page path, document-pinned delivery',async()=>{
+  const f=fixture()
+  assert.equal(await fill(f.api,target),true)
+  assert.equal(f.messages.length,1)
+  assert.deepEqual(Object.keys(f.messages[0]).sort(),['origin','request','v'])
+  assert.equal(f.messages[0].origin,origin)
+  assert.equal(f.calls.length,2)
+  assert.deepEqual(f.calls[0].target,{tabId:6,frameIds:[0]})
+  assert.equal(f.calls[0].args[1],null)
+  assert.equal(f.calls[1].world,'ISOLATED')
+  assert.deepEqual(f.calls[1].target,{tabId:6,documentIds:['same']})
+})
+test('denial, extra fields, different ID/site, stale tab or page never reach delivery',async()=>{
+  for(const change of [
+    ({reply})=>{delete reply.password},
+    ({reply})=>{reply.denied=true},
+    ({reply})=>{reply.request='wrong'},
+    ({reply})=>{reply.origin='https://other.test'},
+    ({tab})=>{tab.url=origin+'/other'},
+    ({tab})=>{tab.url='https://other.test'},
+    ({tab})=>{tab.active=false},
+    ({tab})=>{tab.pendingUrl=origin+'/next'},
+    ({tab})=>{tab.incognito=true}
+  ]) {
+    const f=fixture(change)
+    assert.equal(await fill(f.api,target).catch(()=>false),false)
+    assert.equal(f.calls.length,1)
+  }
+})
+test('no desktop request without an eligible main-frame form',async()=>{
+  const f=fixture()
+  f.api.scripting.executeScript=async()=>[{frameId:0,documentId:'same',result:false}]
+  assert.equal(await fill(f.api,target),false)
+  assert.equal(f.messages.length,0)
 })

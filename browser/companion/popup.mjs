@@ -1,4 +1,5 @@
 import {generate} from './generate.mjs'
+import {site} from './fill.mjs'
 
 const el = id => document.getElementById(id)
 const notice = document.querySelector('footer')
@@ -70,3 +71,30 @@ el('open').onclick = async event => {
 window.addEventListener('blur', () => reveal(false))
 window.addEventListener('pagehide', () => { password.value = '' })
 reset()
+
+
+async function prepareFill() {
+  const [tab] = await chrome.tabs.query({currentWindow:true,active:true})
+  const origin = site(tab?.url)
+  if (!origin || tab.incognito || tab.status !== 'complete') return
+  const button = el('fill')
+  el('site').textContent = origin.slice(8)
+  button.hidden = false
+  button.onclick = async event => {
+    if (!event.isTrusted || !document.hasFocus() || !navigator.userActivation.isActive ||
+        !chrome.extension.getViews({type:'popup'}).includes(window)) return
+    button.disabled = true
+    button.ariaBusy = 'true'
+    notice.textContent = 'Confirm the site and login in MyPass.'
+    try {
+      const ok = await chrome.runtime.sendMessage({action:'fill',origin,tabId:tab.id,windowId:tab.windowId})
+      notice.textContent = ok === true ? 'Login filled.' : 'No fill. Check the sign-in form and desktop approval.'
+    } catch {
+      notice.textContent = 'Could not reach MyPass.'
+    } finally {
+      button.ariaBusy = 'false'
+      button.disabled = false
+    }
+  }
+}
+prepareFill().catch(() => {})

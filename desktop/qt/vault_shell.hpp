@@ -278,6 +278,7 @@ public:
     controls();
     invoke({"list"});
   }
+  Window *browserWindow() const { return ready && current && current->canOfferBrowser() ? current : nullptr; }
   void deactivate() { if (current) current->deactivate(); }
 #ifdef MYPASS_TEST_HARNESS
   void fixtureCatalog(Catalog next) { apply(std::move(next), false); }

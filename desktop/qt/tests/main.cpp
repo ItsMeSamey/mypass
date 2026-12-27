@@ -80,6 +80,10 @@ inline bool onboardingTest(const QString &root) {
       ONBOARD_CHECK(login->width() <= login->fontMetrics().horizontalAdvance(login->text()) + 128);
       ONBOARD_CHECK(qAbs(login->mapTo(w,login->rect().center()).x()-w->rect().center().x()) < 65);
       ONBOARD_CHECK(shell.width() <= width + 10);
+      for (auto name : {"vaultHeader", "vaultBody"}) {
+        auto area = w->findChild<QWidget *>(name);
+        ONBOARD_CHECK(area && area->isVisible() && area->width() == w->width());
+      }
     }
     shell.resize(initial);
     QCoreApplication::processEvents();

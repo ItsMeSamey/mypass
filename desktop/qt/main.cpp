@@ -1,4 +1,5 @@
 #include "vault_shell.hpp"
+#include "browser_server.hpp"
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #if !defined(MYPASS_PEER_APPROVED) && !defined(MYPASS_SYNC_FIXTURE)
@@ -25,6 +26,7 @@ int main(int argc, char **argv) {
 
   smallthingz::DesktopUi ui(app);
   mp::VaultShell shell;
+  mp::BrowserServer browser(shell);
   auto clear = [&] { shell.deactivate(); };
 #if QT_CONFIG(sessionmanager)
   QObject::connect(
