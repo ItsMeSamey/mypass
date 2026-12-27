@@ -160,10 +160,20 @@ impl Engine {
 
     pub fn change(&mut self, path: &Path, request: Id, change: Change,
                   fence: impl FnOnce() -> Result<()>) -> Result<Receipt> {
+        self.change_inner(path,request,change,false,fence)
+    }
+
+    pub fn change_totp(&mut self, path: &Path, request: Id, change: Change,
+                       fence: impl FnOnce() -> Result<()>) -> Result<Receipt> {
+        self.change_inner(path,request,change,true,fence)
+    }
+
+    fn change_inner(&mut self, path: &Path, request: Id, change: Change, totp: bool,
+                    fence: impl FnOnce() -> Result<()>) -> Result<Receipt> {
         if request == self.document.created_by || Some(request) == self.document.migrated_by { return Err(Error::Conflict); }
         let mut next = self.document.clone();
         let duplicate = next.history.receipt(request).is_some();
-        let receipt = next.history.apply(request, change)?;
+        let receipt = if totp { next.history.apply_totp(request,change)? } else { next.history.apply(request,change)? };
         if duplicate {
             fence()?;
             storage::confirm(path, self.committed.as_slice())?;

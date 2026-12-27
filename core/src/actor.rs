@@ -20,6 +20,7 @@ struct Reply {
     promote: Option<Id>,
     copied: bool,
     deadline: u64,
+    code_window: Option<crate::totp::Window>,
 }
 enum Phase {
     Idle, Queued(Request), Working, Publishing, Ready(Reply),
@@ -66,6 +67,7 @@ impl State {
         self.check(lease.session,lease.admission)?;
         if self.generation != lease.generation { return Err(Error::Locked); }
         if r.deadline != 0 && now >= r.deadline { return Err(Error::TooLate); }
+        if let Some(window) = r.code_window { window.valid_now()?; }
         Ok(r)
     }
 }
@@ -199,6 +201,9 @@ impl Client {
         copy(&r.bytes);
         let Phase::Ready(r) = &mut s.phase else { return Err(Error::Locked); };
         r.copied = true;
+        // A code is single-disclosure. Do not retain it in the ready buffer
+        // while a copied lease waits to be freed.
+        if r.code_window.is_some() { r.bytes = Zeroizing::new(Vec::new()); }
         if let Some(new) = r.promote.take() {
             s.session = new;
             s.request = [0;16];
@@ -246,7 +251,7 @@ struct Worker<'a> {
 
 impl Worker<'_> {
     fn execute(&mut self, r: Request, fence: impl FnOnce() -> Result<()>)
-        -> Result<(Secret, Option<Id>)> {
+        -> Result<(Secret, Option<Id>, Option<crate::totp::Window>)> {
         let payload = match r.op {
             Op::Create(pass) => {
                 if self.bound.is_some() { return Err(Error::Conflict); }
@@ -254,7 +259,7 @@ impl Worker<'_> {
                 let engine = Engine::create(self.path, &pass, r.durable, fence)?;
                 self.bound = Some(engine.id());
                 self.engine = Some(engine);
-                return Ok((Zeroizing::new(Vec::new()),Some(session)));
+                return Ok((Zeroizing::new(Vec::new()),Some(session),None));
             }
             Op::Migrate(pass, destination) => {
                 if self.bound.is_some() { return Err(Error::Conflict); }
@@ -266,15 +271,21 @@ impl Worker<'_> {
                 let engine = Engine::unlock(self.path, &pass, self.bound)?;
                 self.bound = Some(engine.id());
                 self.engine = Some(engine);
-                return Ok((Zeroizing::new(Vec::new()),Some(session)));
+                return Ok((Zeroizing::new(Vec::new()),Some(session),None));
             }
             other => {
                 let engine = self.engine.as_mut().ok_or(Error::Locked)?;
                 match other {
                     Op::List(view) => wire::summaries(engine.history().summaries(view)),
                     Op::Preview(view, offset) => wire::previews(engine.history().preview_heads(view), offset)?,
+                    Op::PreviewTotp(view, offset) => wire::previews_with_totp(engine.history().preview_heads(view), offset,true)?,
                     Op::Read(item) => wire::local_copy(engine.history().reveal(item)?)?,
+                    Op::TotpCode(item) => {
+                        let (code, window) = crate::totp::current(engine.history().totp_item(item)?)?;
+                        return Ok((code,None,Some(window)));
+                    }
                     Op::Edit(change) => wire::receipt(Some(engine.change(self.path,r.durable,change,fence)?)),
+                    Op::EditTotp(change) => wire::receipt(Some(engine.change_totp(self.path,r.durable,change,fence)?)),
                     Op::Receipt(id) => wire::receipt(engine.receipt(self.path,id)?),
                     Op::Backup(dest) => {
                         engine.backup(self.path,&dest,fence)?;
@@ -284,7 +295,7 @@ impl Worker<'_> {
                 }
             }
         };
-        Ok((payload,None))
+        Ok((payload,None,None))
     }
 }
 
@@ -308,8 +319,8 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let id = r.id;
         let deadline = r.deadline;
         let skip = s.canceled || r.expected != s.session || deadline <= wire::now();
-        let needs_snapshot = matches!(&r.op,Op::Unlock(_) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::Receipt(_));
-        let disclosure = matches!(&r.op, Op::Unlock(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::Receipt(_));
+        let needs_snapshot = matches!(&r.op,Op::Unlock(_) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_));
+        let disclosure = matches!(&r.op, Op::Unlock(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_));
         drop(s);
         let result = if skip { Err(Error::Canceled) } else {
             w.execute(r, || shared.fence(generation,deadline))
@@ -330,14 +341,14 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
             w.engine = None;
         }
         let canceled = !storage_failure && !published && (s.canceled || wire::now() >= deadline);
-        let (code, payload, promote) = match result {
+        let (code, payload, promote, code_window) = match result {
             _ if canceled => {
                 if !s.active { w.engine = None; }
-                (Error::Canceled as i32, Zeroizing::new(Vec::new()), None)
+                (Error::Canceled as i32, Zeroizing::new(Vec::new()), None, None)
             }
-            Ok((data, new)) => (if published { 2i32 } else { 0 },data,new),
+            Ok((data, new, window)) => (if published { 2i32 } else { 0 },data,new,window),
             Err(err) => {
-                (err as i32,Zeroizing::new(Vec::new()),None)
+                (err as i32,Zeroizing::new(Vec::new()),None,None)
             }
         };
         let mut bytes = Zeroizing::new(Vec::with_capacity(36 + payload.len()));
@@ -349,7 +360,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
             snapshot: if needs_snapshot && code >= 0 {
                 Some(w.engine.as_ref().ok_or(Error::Locked)?.snapshot())
             } else { None },
-            bytes, lease:None, promote, copied:false,
+            bytes, lease:None, promote, copied:false, code_window,
             deadline: if promote.is_some() || (disclosure && code == 0) { deadline } else { 0 },
         });
     }
@@ -366,7 +377,7 @@ mod tests {
             request:lease.admission, used:HashSet::from([lease.admission]),
             phase:Phase::Ready(Reply {
                 bytes:Zeroizing::new(vec![0;36]), lease:Some(lease), snapshot:None,
-                promote:Some([4;16]), copied:false, deadline:10,
+                promote:Some([4;16]), copied:false, deadline:10, code_window:None,
             }),
         };
         assert!(s.checked_reply_at(lease,9).is_ok());

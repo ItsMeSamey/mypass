@@ -9,6 +9,15 @@
 #include <QRandomGenerator>
 #include <QClipboard>
 #include <QMimeData>
+#include <QDateTime>
+#include <QElapsedTimer>
+#include <QInputMethodEvent>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QMouseEvent>
+#include <QValidator>
+#include <limits>
 namespace mp {
 inline QByteArray note(const QString &title, const QString &body) {
   return QJsonDocument(
@@ -83,6 +92,160 @@ protected:
       return;
     }
     QLineEdit::keyPressEvent(event);
+  }
+};
+// Authenticator seeds are input-only. No reveal, undo/redo, context menu,
+// drag, or clipboard output is offered. QLineEdit clears its undo history on
+// setText; the short-lived modal owns the field and destroys it on exit.
+class SeedValidator final : public QValidator {
+public:
+  explicit SeedValidator(QObject *parent):QValidator(parent){}
+  static bool symbols(QStringView value) {
+    for(QChar c:value) {
+      const auto n=c.unicode();
+      if(!((n>='A'&&n<='Z')||(n>='2'&&n<='7')))return false;
+    }
+    return true;
+  }
+  State validate(QString &input,int &) const override {
+    return input.size()<=205 && symbols(input) ? Acceptable : Invalid;
+  }
+};
+class SeedLineEdit final : public QLineEdit {
+  bool rejected=false;
+  void deny(){rejected=true;emit inputRejected();}
+  bool fits(QStringView value) const {
+    return value.size()<=205 && SeedValidator::symbols(value) &&
+        text().size()-selectionLength()+value.size()<=205;
+  }
+  void pasteExact(QClipboard::Mode mode) {
+    auto value=QApplication::clipboard()->text(mode);
+    if(!fits(value))deny();else insert(value);
+    wipeText(value);
+  }
+public:
+  SeedLineEdit() {
+    setEchoMode(QLineEdit::Password);
+    setDragEnabled(false);setAcceptDrops(true);
+    setContextMenuPolicy(Qt::NoContextMenu);
+    setInputMethodHints(Qt::ImhHiddenText | Qt::ImhNoPredictiveText | Qt::ImhSensitiveData);
+    // One invalid sentinel beyond the canonical maximum ensures even a
+    // Qt-internal truncation cannot turn an oversized input into a valid key.
+    // The validator rejects that sentinel; the latch prevents submitting any
+    // previously retained prefix until the user explicitly clears the field.
+    setMaxLength(206);
+    setValidator(new SeedValidator(this));
+    connect(this,&QLineEdit::inputRejected,this,[this]{rejected=true;});
+    connect(this,&QLineEdit::textChanged,this,[this](const QString &v){
+      // Latch only clears via Clear key, even if Qt rolls a failed
+      // insertion back to an empty field after emitting inputRejected.
+      if(v.size()>205||!SeedValidator::symbols(v))rejected=true;
+    });
+  }
+  bool rejectedInput() const {return rejected;}
+  void clearInput(){auto previous=text();setText({});wipeText(previous);rejected=false;}
+protected:
+  void keyPressEvent(QKeyEvent *e) override {
+    if (e->matches(QKeySequence::Copy) || e->matches(QKeySequence::Cut) ||
+        e->matches(QKeySequence::Undo) || e->matches(QKeySequence::Redo)) {
+      e->accept(); return;
+    }
+    if(e->matches(QKeySequence::Paste)){pasteExact(QClipboard::Clipboard);e->accept();return;}
+    QLineEdit::keyPressEvent(e);
+  }
+  void mousePressEvent(QMouseEvent *e) override {
+    if(e->button()==Qt::MiddleButton){e->accept();return;}
+    QLineEdit::mousePressEvent(e);
+  }
+  void mouseReleaseEvent(QMouseEvent *e) override {
+    if(e->button()==Qt::MiddleButton){
+      if(QApplication::clipboard()->supportsSelection())pasteExact(QClipboard::Selection);
+      e->accept();return;
+    }
+    QLineEdit::mouseReleaseEvent(e);
+  }
+  void inputMethodEvent(QInputMethodEvent *e) override {
+    const auto commit=e->commitString(),preedit=e->preeditString();
+    if(commit.size()>205 || preedit.size()>205 || !SeedValidator::symbols(commit)){
+      deny();e->accept();return;
+    }
+    QLineEdit::inputMethodEvent(e);
+  }
+  void dragEnterEvent(QDragEnterEvent *e) override {
+    if(e->mimeData()->hasText())e->acceptProposedAction();else e->ignore();
+  }
+  void dragMoveEvent(QDragMoveEvent *e) override {
+    if(e->mimeData()->hasText())e->acceptProposedAction();else e->ignore();
+  }
+  void dropEvent(QDropEvent *e) override {
+    if(!e->mimeData()->hasText()){e->ignore();return;}
+    auto value=e->mimeData()->text();
+    // A drop can insert at its own cursor rather than replace the current
+    // selection. Use the conservative length bound before forwarding.
+    if(value.size()>205||!SeedValidator::symbols(value)||text().size()+value.size()>205){
+      deny();e->ignore();wipeText(value);return;
+    }
+    wipeText(value);QLineEdit::dropEvent(e);
+  }
+};
+inline bool canonicalSeed(QByteArrayView b) {
+  if (b.size() < 16 || b.size() > 205) return false;
+  int last = 0;
+  for (const char c : b) {
+    if (c >= 'A' && c <= 'Z') last = c - 'A';
+    else if (c >= '2' && c <= '7') last = c - '2' + 26;
+    else return false;
+  }
+  const auto unused = int((b.size() * 5) % 8);
+  return unused < 5 && (last & ((1 << unused)-1)) == 0;
+}
+inline bool encodeTotp(Buffer &out, const QString &title, const QString &issuer,
+                       const QString &account, QByteArrayView seed, int algorithm,
+                       int digits, int period, const Ref *expected=nullptr) {
+  wipe(out.bytes);
+  if (title.trimmed().isEmpty() || account.trimmed().isEmpty() ||
+      !canonicalSeed(seed) || algorithm < 1 || algorithm > 3 ||
+      (digits != 6 && digits != 8) || period < 1 || period > 300) return false;
+  Buffer t,i,a;
+  t.bytes = title.toUtf8(); i.bytes = issuer.toUtf8(); a.bytes = account.toUtf8();
+  if (t.bytes.size() > 512 || i.bytes.size() > 512 || a.bytes.size() > 512) return false;
+  // Reserve exact length before ever copying the seed; no append-induced
+  // reallocation can leave behind a previous heap copy of seed bytes.
+  const int prefix=expected?32:0;
+  out.bytes.resize(prefix + 6 + 8 + t.bytes.size() + i.bytes.size() + a.bytes.size() + seed.size());
+  char *p = out.bytes.data();
+  if (expected) {
+    std::memcpy(p,expected->id.data(),16); std::memcpy(p+16,expected->revision.data(),16); p+=32;
+  }
+  p[0]=char(algorithm); p[1]=char(digits);
+  qToLittleEndian<quint32>(quint32(period),p+2); p+=6;
+  for (const auto field : {QByteArrayView(t.bytes),QByteArrayView(i.bytes),QByteArrayView(a.bytes),seed}) {
+    qToLittleEndian<quint16>(quint16(field.size()),p); p+=2;
+    if (!field.isEmpty()) { std::memcpy(p,field.data(),size_t(field.size())); p+=field.size(); }
+  }
+  return true;
+}
+struct TotpCode {
+  quint64 start=0,end=0;
+  QString digits;
+  ~TotpCode() { wipeText(digits); }
+  int remaining(qint64 now) const {
+    if (now < 0 || end <= start || end-start > 300 ||
+        end > quint64(std::numeric_limits<qint64>::max()/1000)) return 0;
+    const auto n = quint64(now);
+    if (n < start*1000 || n >= end*1000) return 0;
+    return int(end*1000-n);
+  }
+  bool decode(const QByteArray &b) {
+    if (b.size()!=23 && b.size()!=25) return false;
+    start=qFromLittleEndian<quint64>(b.constData());
+    end=qFromLittleEndian<quint64>(b.constData()+8);
+    const int n=quint8(b[16]);
+    if ((n!=6 && n!=8) || b.size()!=17+n || end<=start ||
+        end-start>300 || start%(end-start)!=0) return false;
+    for (int j=0;j<n;++j) if (b[17+j]<'0'||b[17+j]>'9') return false;
+    digits=QString::fromLatin1(b.constData()+17,n);
+    return true;
   }
 };
 enum class SupplementalKind { Card, Identity };
@@ -178,6 +341,17 @@ protected:
     return false;
   }
 };
+class SeedDialogGuard final : public QObject {
+  std::function<void(QEvent::Type)> action;
+public:
+  explicit SeedDialogGuard(std::function<void(QEvent::Type)> f):action(std::move(f)){}
+protected:
+  bool eventFilter(QObject *,QEvent *e) override {
+    if(e->type()==QEvent::WindowDeactivate||e->type()==QEvent::Hide||e->type()==QEvent::Close)
+      action(e->type());
+    return false;
+  }
+};
 inline bool receiptMatches(const PendingWrite &w, const Answer &a) {
   const auto &b = a.payload.bytes;
   if (w.id == Id{} || a.queried != w.id || a.status != MYPASS_OK)
@@ -199,6 +373,10 @@ inline bool ownsCopyLease(bool owns, const QByteArray &expected,
 class ClipboardLease final : public QObject {
   QTimer timer;
   QByteArray marker;
+#ifdef MYPASS_TEST_HARNESS
+  bool fixtureOffscreenOwner=false;
+  QPointer<QMimeData> fixturePublished;
+#endif
   ClipboardLease() : QObject(qApp) {
     timer.setSingleShot(true);
     connect(&timer,&QTimer::timeout,this,[this]{ expire(); });
@@ -209,10 +387,21 @@ class ClipboardLease final : public QObject {
     if (marker.isEmpty()) return;
     auto *c = QApplication::clipboard();
     const auto *m = c->mimeData(QClipboard::Clipboard);
-    if (m && ownsCopyLease(c->ownsClipboard(), marker,
+    bool owns=c->ownsClipboard();
+#ifdef MYPASS_TEST_HARNESS
+    // Offscreen Qt may not implement native clipboard ownership. Only the
+    // linked fixture can supply it, and only for the exact MIME object it
+    // published. Real clear/expiry logic still runs; replacement is excluded.
+    owns=owns||(fixtureOffscreenOwner&&QApplication::platformName()=="offscreen"&&
+                fixturePublished&&fixturePublished.data()==m);
+#endif
+    if (m && ownsCopyLease(owns, marker,
                           m->data("application/x-mypass-copy-lease")))
       c->clear(QClipboard::Clipboard);
     marker.clear();
+#ifdef MYPASS_TEST_HARNESS
+    fixturePublished.clear();
+#endif
   }
 public:
   static ClipboardLease &instance() {
@@ -221,14 +410,22 @@ public:
   }
 #ifdef MYPASS_TEST_HARNESS
   void fixtureExpire() { expire(); }
+  void fixtureUseOffscreenOwnership(bool active) { fixtureOffscreenOwner=active; }
+  bool fixturePending() const {return !marker.isEmpty();}
 #endif
-  void publish(const QString &password) {
+  void publish(const QString &password, int duration = 30000) {
+    if (duration <= 0) return;
+    QElapsedTimer publishing; publishing.start();
     marker = QUuid::createUuid().toRfc4122();
     auto *mime = new QMimeData;
     mime->setText(password);
     mime->setData("application/x-mypass-copy-lease",marker);
+#ifdef MYPASS_TEST_HARNESS
+    if(fixtureOffscreenOwner&&QApplication::platformName()=="offscreen")fixturePublished=mime;
+#endif
     QApplication::clipboard()->setMimeData(mime,QClipboard::Clipboard);
-    timer.start(30000);
+    const auto left=qint64(qMin(30000,duration))-publishing.elapsed();
+    if(left<=0)expire();else timer.start(int(left));
   }
 };
 class Window final : public QWidget {
@@ -240,7 +437,10 @@ class Window final : public QWidget {
   const bool createOnly = false;
   Id expectedOrigin{}; // worker only
   bool unsafe = false, recoveryOnly = false, requiresUnlock = false;
-  QTimer idle;
+  QTimer idle, codeTimer;
+  QElapsedTimer codeElapsed;
+  quint64 codeStart=0, codeEnd=0, revealEpoch=0, codeIntentEpoch=0;
+  int codeLifetime=0;
   std::atomic_bool stop{false};
   quint64 generation = 0;
   bool active = false, busy = false, created = false, opened = false,
@@ -267,15 +467,16 @@ class Window final : public QWidget {
   enum class ReadIntent { Edit, View, Reveal, Copy };
   ReadIntent intent = ReadIntent::Edit;
   QWidget vaultPanel, gatePanel;
-  QLabel gateTitle, detailTitle, detailInfo, revealed;
+  QLabel gateTitle, detailTitle, detailInfo, revealed, codeTime;
   QComboBox kinds;
   QPushButton view{"View details"}, reveal{"Reveal password"}, copy{"Copy password"};
+  QPushButton showCode{"Show one-time code"}, copyCode{"Copy one-time code"}, replaceSeed{"Replace authenticator…"};
   QByteArray revealLease;
   QLineEdit password, confirmation, search;
   QLabel status;
   QPushButton enter{"&Create vault"}, lock{"&Lock"}, add{"&New note…"},
       addLogin{"New &login…"}, addCard{"New &card…"},
-      addIdentity{"New &identity…"}, edit{"&Open entry…"}, move{"Move to &Trash"}, resolve{"Check receipt"};
+      addIdentity{"New &identity…"}, addTotp{"New &authenticator…"}, edit{"&Open entry…"}, move{"Move to &Trash"}, resolve{"Check receipt"};
   QTabBar tabs;
   QTreeWidget tree;
   QPointer<QDialog> editor;
@@ -297,12 +498,26 @@ class Window final : public QWidget {
     case 2: return "Secure note";
     case 3: return "Card";
     case 4: return "Identity";
+    case 5: return "Authenticator";
     default: return "Unsupported item";
     }
   }
   void hideReveal() {
+    ++revealEpoch;
     revealed.clear();
     revealLease.clear();
+    codeTimer.stop(); codeStart=codeEnd=0; codeLifetime=0;
+    codeTime.clear(); codeTime.hide();
+  }
+  void updateCodeTime() {
+    if (!codeEnd || !isActiveWindow() || !active || busy || stop) { hideReveal(); return; }
+    TotpCode code; code.start=codeStart; code.end=codeEnd;
+    const int left=qMin(code.remaining(QDateTime::currentMSecsSinceEpoch()),
+                        qMax(0,codeLifetime-int(codeElapsed.elapsed())));
+    if (left<=0) { hideReveal(); status.setText("Code expired. Show a new code."); return; }
+    codeTime.setText(QString("Expires in %1 s").arg((left+999)/1000));
+    codeTime.show();
+    codeTimer.start(qMin(250,left));
   }
   void showDetail() {
     hideReveal();
@@ -317,6 +532,7 @@ class Window final : public QWidget {
     QString info = kindName(r.kind);
     if (r.kind == 1)
       info += "\n\nUsername: " + r.username + "\nWebsite: " + r.origin + "\nPassword: ••••••••";
+    if (r.kind == 5) info += "\n\nAccount: " + r.username + "\nIssuer: " + r.origin + "\nSeed cannot be revealed.";
     if (r.conflict) info += "\nConflicting revisions — editing disabled";
     detailInfo.setText(info);
   }
@@ -336,7 +552,20 @@ class Window final : public QWidget {
         !rows.at(i).kind || ((next == ReadIntent::Copy || next == ReadIntent::Reveal) && rows.at(i).kind != 1)) return;
     hideReveal();
     intent = next;
+    if (rows.at(i).kind == 5) {
+      if (next == ReadIntent::View) { codeIntentEpoch=revealEpoch; request(MYPASS_TOTP_CODE,reference(rows.at(i).ref)); }
+      return;
+    }
     request(MYPASS_READ_LOCAL, reference(rows.at(i).ref));
+  }
+  void requestCode(bool clipboard) {
+    const int i=index();
+    if (i<0 || i>=rows.size() || rows.at(i).kind!=5 ||
+        !selectedRef(rows.at(i).ref) || !isActiveWindow()) return;
+    hideReveal();
+    intent=clipboard ? ReadIntent::Copy : ReadIntent::View;
+    codeIntentEpoch=revealEpoch;
+    request(MYPASS_TOTP_CODE,reference(rows.at(i).ref));
   }
   void copyPassword(const QString &password) {
     if (!isActiveWindow() || password.isEmpty()) return;
@@ -370,11 +599,17 @@ class Window final : public QWidget {
     addLogin.setEnabled(ready && !trash);
     addCard.setEnabled(ready && !trash);
     addIdentity.setEnabled(ready && !trash);
+    addTotp.setEnabled(ready && !trash);
     const auto kind = selected ? rows.at(i).kind : 0;
-    edit.setEnabled(ready && !trash && selected && kind);
-    view.setEnabled(ready && !trash && selected && kind);
+    edit.setEnabled(ready && !trash && selected && kind && kind!=5);
+    view.setEnabled(ready && !trash && selected && kind && kind!=5);
     reveal.setEnabled(ready && !trash && selected && kind == 1);
     copy.setEnabled(reveal.isEnabled());
+    const bool authenticator=selected && kind==5 && !trash;
+    for(auto *b:{&showCode,&copyCode,&replaceSeed}) {
+      b->setVisible(authenticator); b->setEnabled(ready&&authenticator);
+    }
+    for(auto *b:{&view,&edit,&reveal,&copy}) b->setVisible(!authenticator);
     kinds.setEnabled(ready);
     move.setText(trash ? "&Restore" : "&Move to Trash");
     move.setEnabled(ready && selected);
@@ -429,7 +664,7 @@ class Window final : public QWidget {
   }
   void reload() {
     clearRows();
-    request(tabs.currentIndex() == 1 ? MYPASS_PREVIEW_TRASH : MYPASS_PREVIEW_LIVE,
+    request(tabs.currentIndex() == 1 ? MYPASS_PREVIEW_TOTP_TRASH : MYPASS_PREVIEW_TOTP_LIVE,
             previewOffset(0));
   }
   void seal() {
@@ -856,7 +1091,111 @@ class Window final : public QWidget {
       data.prepend(reference(expected));
     request(fresh ? MYPASS_INSERT : MYPASS_REPLACE, std::move(data));
   }
+  void editAuthenticator(bool fresh, Ref expected={}) {
+    if (!active || busy || recovering() || failed || stop || tabs.currentIndex()!=0 ||
+        (!fresh && !selectedRef(expected))) return;
+    const auto epoch=generation;
+    auto current=[&]{return active && !busy && !recovering() && !failed && !stop &&
+        generation==epoch && tabs.currentIndex()==0 && (fresh || selectedRef(expected));};
+    QDialog dialog(this); editor=&dialog;
+    dialog.setObjectName("authenticatorEditor");
+    dialog.setWindowTitle(fresh ? "New authenticator" : "Replace authenticator");
+    QFormLayout layout(&dialog);
+    QLineEdit title,issuer,account;
+    title.setObjectName("totpTitle"); issuer.setObjectName("totpIssuer"); account.setObjectName("totpAccount");
+    for(auto *field:{&title,&issuer,&account}) {
+      field->setMaxLength(512); field->setDragEnabled(false);
+      field->setInputMethodHints(Qt::ImhSensitiveData|Qt::ImhNoPredictiveText);
+    }
+    if(!fresh) {
+      const auto &r=rows.at(index());
+      title.setText(r.title); issuer.setText(r.origin); account.setText(r.username);
+    }
+    SeedLineEdit seed;
+    seed.setObjectName("totpSeed");
+    seed.setAccessibleName("Authenticator secret key");
+    seed.setPlaceholderText("Uppercase Base32, without padding");
+    QComboBox algorithm,digits;
+    algorithm.setObjectName("totpAlgorithm"); digits.setObjectName("totpDigits");
+    algorithm.addItem("Choose algorithm",0); algorithm.addItem("SHA-1",1);
+    algorithm.addItem("SHA-256",2); algorithm.addItem("SHA-512",3);
+    digits.addItem("Choose digits",0); digits.addItem("6",6); digits.addItem("8",8);
+    QSpinBox period; period.setObjectName("totpPeriod"); period.setRange(0,300);
+    period.setSpecialValueText("Choose period"); period.setSuffix(" s");
+    if(fresh){algorithm.setCurrentIndex(1);digits.setCurrentIndex(1);period.setValue(30);}
+    QLabel help(fresh ? "Enter the setup key supplied by the account. It is stored encrypted and cannot be revealed later."
+                      : "Enter the complete new setup key and its settings. The old key cannot be revealed. Saving replaces this revision and retains encrypted history.");
+    help.setTextFormat(Qt::PlainText);help.setWordWrap(true);
+    layout.addRow(&help);
+    layout.addRow("&Title",&title);layout.addRow("&Issuer (optional)",&issuer);
+    layout.addRow("&Account",&account);
+    auto *keyRow=new QHBoxLayout;QPushButton clearKey("Clear key");
+    clearKey.setObjectName("clearTotpSeed");clearKey.setAutoDefault(false);
+    keyRow->addWidget(&seed,1);keyRow->addWidget(&clearKey);
+    layout.addRow("&Setup key",keyRow);
+    layout.addRow("&Algorithm",&algorithm);layout.addRow("&Digits",&digits);
+    layout.addRow("&Period",&period);
+    QLabel warning;warning.setTextFormat(Qt::PlainText);warning.setWordWrap(true);layout.addRow(&warning);
+    QDialogButtonBox buttons(QDialogButtonBox::Save|QDialogButtonBox::Cancel);
+    buttons.button(QDialogButtonBox::Save)->setText(fresh?"Save authenticator":"Replace authenticator");
+    layout.addRow(&buttons);
+    Buffer accepted;bool accepting=false;
+    auto clearSeed=[&]{seed.clearInput();};
+    auto syncSave=[&]{
+      const bool blocked=seed.rejectedInput();
+      buttons.button(QDialogButtonBox::Save)->setEnabled(!blocked);
+      if(blocked)warning.setText("Input rejected. Clear the key and enter at most 205 uppercase Base32 characters.");
+      else warning.clear();
+    };
+    connect(&seed,&QLineEdit::inputRejected,&dialog,syncSave);
+    connect(&seed,&QLineEdit::textChanged,&dialog,[&]{syncSave();});
+    connect(&clearKey,&QPushButton::clicked,&dialog,[&]{clearSeed();syncSave();seed.setFocus();});
+    SeedDialogGuard guard([&](QEvent::Type type){
+      if(type!=QEvent::WindowDeactivate){clearSeed();return;}
+      QTimer::singleShot(0,&dialog,[&]{
+        auto *popup=QApplication::activePopupWidget();
+        if(!accepting&&dialog.isVisible()&&!dialog.isActiveWindow()&&
+           !(popup&&dialog.isAncestorOf(popup))){
+          clearSeed();dialog.reject();
+        }
+      });
+    });
+    dialog.installEventFilter(&guard);
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{
+      if(!current()){dialog.reject();return;}
+      if(seed.rejectedInput()){syncSave();return;}
+      auto text=seed.text(); Buffer key;key.bytes=text.toUtf8();
+      if(!encodeTotp(accepted,title.text(),issuer.text(),account.text(),key.bytes,
+                     algorithm.currentData().toInt(),digits.currentData().toInt(),period.value(),
+                     fresh?nullptr:&expected)) {
+        wipeText(text);
+        warning.setText("Enter a title, account, canonical Base32 setup key and valid settings.");
+        return;
+      }
+      seed.setText({});wipeText(text);wipe(key.bytes);
+      accepting=true;dialog.accept();
+    });
+    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    connect(qApp,&QGuiApplication::applicationStateChanged,&dialog,[&](Qt::ApplicationState state){
+      if(state!=Qt::ApplicationActive){clearSeed();dialog.reject();}
+    });
+    QShortcut lockEditor(QKeySequence("Ctrl+L"),&dialog);
+    connect(&lockEditor,&QShortcut::activated,this,[this]{seal();});
+    QTimer::singleShot(30000,&dialog,&QDialog::reject);
+    dialog.resize(480,340);
+    const bool ok=dialog.exec()==QDialog::Accepted;
+    dialog.removeEventFilter(&guard);
+    clearSeed();editor=nullptr;
+    if(!ok || !current() || accepted.bytes.isEmpty()) return;
+    request(fresh?MYPASS_INSERT_TOTP:MYPASS_REPLACE_TOTP,std::move(accepted.bytes));
+  }
   void receive(int op, Answer &a) {
+    // Expiry detected by a rejected code disclosure after releasing its
+    // lease does not revoke the authenticated actor. Request a fresh code.
+    if (op==MYPASS_TOTP_CODE && a.status==MYPASS_TOO_LATE) {
+      wipe(a.payload.bytes);busy=false;hideReveal();controls();
+      status.setText("Code expired. Show or copy a new code.");return;
+    }
     // Never transiently re-enable the previous session on an error.
     if (a.status != MYPASS_OK && a.status != MYPASS_COMMITTED) {
       if (op == MYPASS_CREATE && directory &&
@@ -873,7 +1212,8 @@ class Window final : public QWidget {
     const bool expiringSuccess = op == MYPASS_CREATE || op == MYPASS_UNLOCK ||
                                  op == MYPASS_LIVE || op == MYPASS_TRASH ||
                                  op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
-                                 op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE;
+                                 op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE || op == MYPASS_TOTP_CODE ||
+                                 op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH;
     if (expiringSuccess && mypass_local_v2_now_ms() >= a.deadline) {
       wipe(a.payload.bytes);
       if (op == MYPASS_CREATE)
@@ -904,7 +1244,10 @@ class Window final : public QWidget {
       return;
     case MYPASS_PREVIEW_LIVE:
     case MYPASS_PREVIEW_TRASH:
-      if (!parsePreview(b, op == MYPASS_PREVIEW_TRASH, quint32(rows.size()), previewTotal, rows)) {
+    case MYPASS_PREVIEW_TOTP_LIVE:
+    case MYPASS_PREVIEW_TOTP_TRASH:
+      if (!parsePreview(b, op == MYPASS_PREVIEW_TRASH || op == MYPASS_PREVIEW_TOTP_TRASH, quint32(rows.size()), previewTotal, rows,
+                        op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH)) {
         retire(true);
         return;
       }
@@ -914,6 +1257,27 @@ class Window final : public QWidget {
       }
       showRows();
       return;
+    case MYPASS_TOTP_CODE: {
+      const Ref expected{a.readItem,a.readRevision};
+      TotpCode code;
+      const bool decoded=code.decode(b);
+      wipe(a.payload.bytes);
+      controls();
+      if(!decoded){retire(true);return;}
+      if(codeIntentEpoch!=revealEpoch||!selectedRef(expected)||!isActiveWindow()||rows.at(index()).kind!=5){
+        hideReveal();return;
+      }
+      const int left=code.remaining(QDateTime::currentMSecsSinceEpoch());
+      if(!left){status.setText("Code expired. Show or copy a new code.");return;}
+      if(intent==ReadIntent::Copy){
+        ClipboardLease::instance().publish(code.digits,left);
+        status.setText("One-time code copied. MyPass clears its own clipboard copy at expiry or after 30 seconds.");
+      }else if(intent==ReadIntent::View){
+        codeStart=code.start;codeEnd=code.end;codeLifetime=left;codeElapsed.start();
+        revealed.setText(code.digits);updateCodeTime();
+      }
+      return;
+    }
     case MYPASS_READ_LOCAL: {
       const Ref expected{a.readItem, a.readRevision};
       if (!selectedRef(expected)) {
@@ -1162,6 +1526,12 @@ class Window final : public QWidget {
     return result;
   }
 
+protected:
+  bool event(QEvent *e) override {
+    if(e->type()==QEvent::WindowDeactivate || e->type()==QEvent::Hide)
+      hideReveal();
+    return QWidget::event(e);
+  }
 public:
   std::function<void(bool)> switchState;
   std::function<void(Id)> authenticatedVault;
@@ -1206,7 +1576,7 @@ private:
     tabs.addTab("&All items");
     tabs.addTab("&Trash");
     tabs.setShape(QTabBar::RoundedNorth);
-    kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities"});
+    kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities", "Authenticators"});
     kinds.setObjectName("types");
     tree.setHeaderLabels({"Item", "Type", "Username"});
     tree.setRootIsDecorated(false);
@@ -1236,6 +1606,7 @@ private:
     addLogin.setObjectName("newLogin");
     addCard.setObjectName("newCard");
     addIdentity.setObjectName("newIdentity");
+    addTotp.setObjectName("newAuthenticator");
     move.setObjectName("move");
     edit.setObjectName("edit");
     resolve.setObjectName("resolve");
@@ -1263,11 +1634,11 @@ private:
     navLayout->addWidget(&tabs); navLayout->addWidget(&kinds);
     navLayout->addSpacing(12); navLayout->addWidget(&addLogin);
     navLayout->addWidget(&add); navLayout->addWidget(&addCard);
-    navLayout->addWidget(&addIdentity); navLayout->addStretch();
+    navLayout->addWidget(&addIdentity); navLayout->addWidget(&addTotp); navLayout->addStretch();
     auto list = new QWidget; auto listLayout = new QVBoxLayout(list);
     listLayout->addWidget(&search); listLayout->addWidget(&tree, 1);
     auto detail = new QWidget; auto detailLayout = new QVBoxLayout(detail);
-    for (auto *label : {&detailTitle,&detailInfo,&revealed}) {
+    for (auto *label : {&detailTitle,&detailInfo,&revealed,&codeTime}) {
       label->setTextFormat(Qt::PlainText); label->setWordWrap(true);
       label->setTextInteractionFlags(Qt::NoTextInteraction);
       detailLayout->addWidget(label);
@@ -1277,8 +1648,14 @@ private:
     revealed.setObjectName("detailRevealedPassword");
     view.setObjectName("details"); reveal.setObjectName("revealPassword");
     copy.setObjectName("copyPassword");
+    showCode.setObjectName("showTotpCode");copyCode.setObjectName("copyTotpCode");
+    replaceSeed.setObjectName("replaceTotpSeed");codeTime.setObjectName("totpCodeExpiry");
+    codeTime.hide();
+    codeTimer.setSingleShot(true);
+    connect(&codeTimer,&QTimer::timeout,this,[this]{updateCodeTime();});
     detailLayout->addWidget(&view); detailLayout->addWidget(&edit);
     detailLayout->addWidget(&reveal); detailLayout->addWidget(&copy);
+    detailLayout->addWidget(&showCode);detailLayout->addWidget(&copyCode);detailLayout->addWidget(&replaceSeed);
     detailLayout->addWidget(&move); detailLayout->addStretch();
     auto scroll = new QScrollArea; scroll->setWidgetResizable(true);
     scroll->setWidget(detail);
@@ -1341,6 +1718,13 @@ private:
     connect(&addIdentity, &QPushButton::clicked, this, [this] {
       SupplementalData identity(SupplementalKind::Identity);
       editSupplemental(true, identity);
+    });
+    connect(&addTotp,&QPushButton::clicked,this,[this]{editAuthenticator(true);});
+    connect(&showCode,&QPushButton::clicked,this,[this]{requestCode(false);});
+    connect(&copyCode,&QPushButton::clicked,this,[this]{requestCode(true);});
+    connect(&replaceSeed,&QPushButton::clicked,this,[this]{
+      const int i=index();if(i>=0&&i<rows.size()&&rows.at(i).kind==5)
+        editAuthenticator(false,rows.at(i).ref);
     });
     connect(&edit, &QPushButton::clicked, this, [this] { readSelected(ReadIntent::Edit); });
     connect(&view, &QPushButton::clicked, this, [this] { readSelected(ReadIntent::View); });

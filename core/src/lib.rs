@@ -6,6 +6,7 @@ mod history;
 mod engine;
 mod wire;
 mod actor;
+mod totp;
 pub mod mypass_local_v2;
 
 use model::Item;

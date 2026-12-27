@@ -93,6 +93,7 @@ int32_t mypass_local_v2_submit(const uint8_t *c, const uint8_t *b, size_t n) {
       promotion = token();
     break;
   case MYPASS_PREVIEW_LIVE:
+  case MYPASS_PREVIEW_TOTP_LIVE:
     REQUIRE(n == 63 && qFromLittleEndian<quint32>(b + 59) == 0);
     ++f.lists;
     data = previewOffset(1) + previewOffset(0) + asBytes(f.item) + asBytes(f.revision) + QByteArray(9, 0);

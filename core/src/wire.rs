@@ -15,6 +15,7 @@ pub fn now() -> u64 {
 pub enum Op {
     Create(Secret), Unlock(Secret), List(View), Read(ItemRef), Preview(View, usize),
     Edit(Change), Receipt(Id), Backup(PathBuf), Migrate(Secret, PathBuf),
+    TotpCode(ItemRef), EditTotp(Change), PreviewTotp(View, usize),
 }
 pub struct Request {
     pub id: Id, pub durable: Id, pub expected: Id, pub deadline: u64, pub op: Op,
@@ -47,6 +48,37 @@ fn item(b: &[u8]) -> Result<Item> {
     Ok(value)
 }
 
+// Dedicated binary seed submission: algorithm (1=SHA1/2=SHA256/3=SHA512),
+// digits, period u32 LE, then four u16-LE-length UTF-8 fields
+// (title, issuer, account, canonical unpadded Base32 seed).
+// All framing and non-secret fields are checked before allocating the seed.
+fn totp_item(mut bytes: &[u8]) -> Result<Item> {
+    if bytes.len() < 6 { return Err(Error::Invalid); }
+    let algorithm = match bytes[0] { 1=>"SHA1", 2=>"SHA256", 3=>"SHA512", _=>return Err(Error::Invalid) };
+    let digits = bytes[1];
+    let period = u32::from_le_bytes(bytes[2..6].try_into().map_err(|_| Error::Invalid)?);
+    if !matches!(digits, 6|8) || !(1..=300).contains(&period) { return Err(Error::Invalid); }
+    bytes = &bytes[6..];
+    fn field<'a>(bytes: &mut &'a [u8], limit: usize) -> Result<&'a str> {
+        if bytes.len() < 2 { return Err(Error::Invalid); }
+        let len = u16::from_le_bytes([bytes[0],bytes[1]]) as usize;
+        if len > limit || bytes.len() < 2 + len { return Err(Error::Invalid); }
+        let v = std::str::from_utf8(&bytes[2..2+len]).map_err(|_| Error::Invalid)?;
+        *bytes = &bytes[2+len..];
+        Ok(v)
+    }
+    let title = field(&mut bytes,512)?;
+    let issuer = field(&mut bytes,512)?;
+    let account = field(&mut bytes,512)?;
+    let seed = field(&mut bytes,205)?;
+    if !bytes.is_empty() || title.trim().is_empty() || account.trim().is_empty() ||
+        !crate::model::base32(seed) { return Err(Error::Invalid); }
+    let item = Item::Totp {title:title.into(),issuer:issuer.into(),account:account.into(),
+        secret_base32:seed.into(),algorithm:algorithm.into(),digits,period};
+    item.validate()?;
+    Ok(item)
+}
+
 impl Request {
     pub fn parse(b: &[u8]) -> Result<Self> {
         if !(59..=MAX_REQUEST).contains(&b.len()) || b[..2] != [2,0] {
@@ -59,7 +91,7 @@ impl Request {
         let request = id(&b[2..18])?;
         let expected = id(&b[18..34])?;
         let durable: Id = b[43..59].try_into().map_err(|_| Error::Invalid)?;
-        let persistent = matches!(b[42], 1 | 6..=9 | 12);
+        let persistent = matches!(b[42], 1 | 6..=9 | 12 | 16 | 17);
         if persistent != (durable != [0;16]) || durable == request {
             return Err(Error::Invalid);
         }
@@ -89,6 +121,14 @@ impl Request {
                 if offset > crate::history::LIMIT { return Err(Error::Invalid); }
                 Op::Preview(if b[42] == 13 { View::Live } else { View::Trash }, offset)
             }
+            15 => Op::TotpCode(reference(p)?),
+            16 => Op::EditTotp(Change::Insert(totp_item(p)?)),
+            17 if p.len() > 32 => Op::EditTotp(Change::Replace(reference(&p[..32])?,totp_item(&p[32..])?)),
+            18 | 19 if p.len() == 4 => {
+                let offset = u32::from_le_bytes(p.try_into().map_err(|_| Error::Invalid)?) as usize;
+                if offset > crate::history::LIMIT { return Err(Error::Invalid); }
+                Op::PreviewTotp(if b[42] == 18 { View::Live } else { View::Trash }, offset)
+            }
             _ => return Err(Error::Invalid),
         };
         Ok(Self { id: request, durable, expected, deadline, op })
@@ -111,6 +151,10 @@ pub const PREVIEW_PAGE: usize = 128;
 const PREVIEW_ROW_MAX: usize = 41 + 1 + 6 + 512 + 1024 + 2048;
 const _: () = assert!(8 + PREVIEW_PAGE * PREVIEW_ROW_MAX + 36 <= MAX_REPLY);
 pub fn previews(values: Vec<(Summary, &Item)>, offset: usize) -> Result<Secret> {
+    previews_with_totp(values,offset,false)
+}
+// New opt-in operation: older preview clients still see kind 0 for TOTP.
+pub fn previews_with_totp(values: Vec<(Summary, &Item)>, offset: usize, totp: bool) -> Result<Secret> {
     if offset > values.len() || values.len() > crate::history::LIMIT { return Err(Error::Invalid); }
     let mut b = Zeroizing::new(Vec::with_capacity(8 + (values.len() - offset).min(PREVIEW_PAGE) * PREVIEW_ROW_MAX));
     b.extend_from_slice(&(values.len() as u32).to_le_bytes());
@@ -125,6 +169,7 @@ pub fn previews(values: Vec<(Summary, &Item)>, offset: usize) -> Result<Secret> 
             Item::SecureNote { title, .. } => (2, title, "", ""),
             Item::Card { title, .. } => (3, title, "", ""),
             Item::Identity { title, .. } => (4, title, "", ""),
+            Item::Totp { title, account, issuer, .. } if totp => (5,title,account,issuer),
             _ => (0, "", "", ""),
         };
         b.push(kind);
@@ -188,6 +233,12 @@ mod tests {
         assert_eq!(&second[..8], &[132,0,0,0,128,0,0,0]);
         assert!(!second.windows(9).any(|w| w == b"SYNTHETIC"));
         assert!(!second.windows(16).any(|w| w == b"0000000000000000"));
+        let typed = previews_with_totp(values.clone(),131,true).unwrap();
+        assert_eq!(typed[49],5);
+        assert!(typed.windows(20).any(|w|w==b"SYNTHETIC_TOTP_TITLE"));
+        assert!(typed.windows(7).any(|w|w==b"Account"));
+        assert!(typed.windows(6).any(|w|w==b"Issuer"));
+        assert!(!typed.windows(16).any(|w|w==b"JBSWY3DPEHPK3PXP"));
         assert!(previews(values.clone(),133).is_err());
         assert_eq!(previews(values,132).unwrap().len(),8);
         let mut frame = vec![1;63];
@@ -201,6 +252,37 @@ mod tests {
         frame[59..].copy_from_slice(&12289u32.to_le_bytes());
         assert!(Request::parse(&frame).is_err());
     }
+    #[test]
+    fn typed_totp_frames_and_generic_secret_gate() {
+        let mut data = vec![1,6,30,0,0,0];
+        for field in ["Fixture","Issuer","User","AAAAAAAAAAAAAAAA"] {
+            data.extend_from_slice(&(field.len() as u16).to_le_bytes());
+            data.extend_from_slice(field.as_bytes());
+        }
+        assert!(matches!(totp_item(&data).unwrap(),Item::Totp {digits:6,period:30,..}));
+        for end in 0..data.len() { assert!(totp_item(&data[..end]).is_err()); }
+        let mut extra = data.clone();
+        extra.push(0);
+        assert!(totp_item(&extra).is_err());
+        let mut lower = data.clone();
+        *lower.last_mut().unwrap() = b'a';
+        assert!(totp_item(&lower).is_err());
+        let mut frame = vec![1;59];
+        frame[..2].copy_from_slice(&[2,0]);
+        frame[34..42].copy_from_slice(&(now()+10000).to_le_bytes());
+        frame[42] = 16;
+        frame[43..59].fill(2);
+        frame.extend_from_slice(&data);
+        assert!(matches!(Request::parse(&frame).unwrap().op,Op::EditTotp(Change::Insert(_))));
+        frame[43..59].fill(0);
+        assert!(Request::parse(&frame).is_err());
+        frame.truncate(59);
+        frame[42] = 15;
+        frame.extend_from_slice(&[3;32]);
+        assert!(matches!(Request::parse(&frame).unwrap().op,Op::TotpCode(_)));
+        assert!(matches!(local_copy(&totp_item(&data).unwrap()),Err(Error::Unavailable)));
+    }
+
     #[test]
     fn framing() {
         let mut b = vec![1;59];

@@ -8,13 +8,15 @@
 #define MYPASS_LOCAL_MAX_REQUEST 524288u
 #define MYPASS_LOCAL_PASSKEY 0
 #define MYPASS_LOCAL_SSH 0
-#define MYPASS_LOCAL_TOTP 0
+#define MYPASS_LOCAL_TOTP 1
 #define MYPASS_LOCAL_SYNC 0
 enum mypass_local_op {
     MYPASS_CREATE = 1, MYPASS_UNLOCK, MYPASS_LIVE, MYPASS_TRASH,
     MYPASS_READ_LOCAL, MYPASS_INSERT, MYPASS_REPLACE, MYPASS_DELETE,
     MYPASS_RESTORE, MYPASS_RECONCILE, MYPASS_BACKUP, MYPASS_MIGRATE_COPY,
-    MYPASS_PREVIEW_LIVE, MYPASS_PREVIEW_TRASH
+    MYPASS_PREVIEW_LIVE, MYPASS_PREVIEW_TRASH,
+    MYPASS_TOTP_CODE, MYPASS_INSERT_TOTP, MYPASS_REPLACE_TOTP,
+    MYPASS_PREVIEW_TOTP_LIVE, MYPASS_PREVIEW_TOTP_TRASH
 };
 enum mypass_local_status {
     MYPASS_OK = 0, MYPASS_PENDING = 1, MYPASS_COMMITTED = 2,
@@ -37,7 +39,17 @@ extern "C" {
  * Request header (59 bytes, no padding): LE u16 major 2, admission ID16,
  * expected session16, LE u64 deadline ms, opcode u8, durable operation ID16,
  * then payload. The operation ID must be nonzero and distinct from admission
- * for opcodes 1, 6, 7, 8, 9 and 12; all zero for every other opcode.
+ * for opcodes 1, 6, 7, 8, 9, 12, 16 and 17; all zero for every other opcode.
+ * TOTP code (15): exact item and revision IDs32; payload reply only LE u64
+ * step start and end Unix seconds, digit count u8, ASCII digits. The core
+ * checks wall-clock step validity on copy. Check expiry again before display.
+ * Typed seed submit (16/17): 17 begins with exact item/revision IDs32, then
+ * algorithm u8 (1 SHA1,2 SHA256,3 SHA512), digit count u8, period LE u32,
+ * four LE u16 length-prefixed UTF-8 fields (title, issuer, account, canonical
+ * uppercase unpadded Base32 seed). A duplicate durable ID is never compared
+ * to any existing seed: reconcile by nonsecret receipt instead.
+ * Preview 18/19 opts into kind5 metadata (title, account, issuer); legacy
+ * preview 13/14 remains compatible and does not expose that metadata.
  * Each session allows 4096 single-use admission IDs. Poll and cancel with
  * the same expected session token and admission ID used for submit.
  * Poll without a matching request returns MYPASS_MISSING. A successful poll

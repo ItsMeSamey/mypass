@@ -21,7 +21,7 @@ macro_rules! item_schema {
 item_schema! {
     Login { title: String, origin: String, username: String, password: String },
     SecureNote { title: String, body: String },
-    /// Unpadded uppercase RFC 4648 Base32. Storage only, no code generation.
+    /// Unpadded uppercase RFC 4648 Base32. Only dedicated code operations disclose digits.
     Totp {
         title: String, issuer: String, account: String, secret_base32: String,
         algorithm: String, digits: u8, period: u32,
@@ -52,7 +52,7 @@ fn label(value: &str) -> bool {
     value.len() <= 512 && !value.trim().is_empty()
 }
 
-fn base32(value: &str) -> bool {
+pub(crate) fn base32(value: &str) -> bool {
     // 10..=128 decoded bytes. Reject nonzero unused bits in the final symbol.
     if !(16..=205).contains(&value.len()) {
         return false;

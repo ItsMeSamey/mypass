@@ -120,5 +120,11 @@ int main(int argc, char **argv) {
   std::fprintf(stderr, "MYPASS linked identity: %s\n", identity ? "PASS" : "FAIL");
   const bool onboarding = mp::onboardingTest(temp.path());
   std::fprintf(stderr, "MYPASS linked onboarding: %s\n", onboarding ? "PASS" : "FAIL");
-  return core && ui && identity && onboarding ? 0 : 1;
+  const bool seedOverflow = mp::seedOverflowTest();
+  std::fprintf(stderr, "MYPASS seed overflow: %s\n", seedOverflow ? "PASS" : "FAIL");
+  const bool codeClipboard = mp::totpClipboardTimerTest();
+  std::fprintf(stderr, "MYPASS code clipboard: %s\n", codeClipboard ? "PASS" : "FAIL");
+  const bool totp = mp::totpProductTest(temp.path());
+  std::fprintf(stderr, "MYPASS linked authenticator: %s\n", totp ? "PASS" : "FAIL");
+  return core && ui && identity && onboarding && seedOverflow && codeClipboard && totp ? 0 : 1;
 }

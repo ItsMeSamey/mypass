@@ -741,5 +741,185 @@ inline bool productPathTest(const QString &root) {
              "coordinator, actual rejected submit and intact history";
   return true;
 }
+// Synthetic valid 128-byte Base32 maximum followed by one extra symbol.
+// Exercise actual Qt event admission, not just the final format helper.
+inline bool seedOverflowTest() {
+  CHECK(QApplication::platformName()=="offscreen");
+  SeedLineEdit seed;seed.show();seed.setFocus();QCoreApplication::processEvents();
+  const QString prefix(205,'A'),tooLong=prefix+"A";
+  CHECK(canonicalSeed(prefix.toLatin1()));
+  auto *clipboard=QApplication::clipboard();
+  clipboard->setText(tooLong,QClipboard::Clipboard);
+  QKeyEvent paste(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier);
+  QApplication::sendEvent(&seed,&paste);
+  CHECK(seed.text().isEmpty()&&seed.rejectedInput());
+  seed.clearInput();CHECK(!seed.rejectedInput());
+  // Inherited paste slot is also protected by the sentinel and validator.
+  seed.paste();CHECK(seed.text()!=prefix||seed.rejectedInput());
+  CHECK(seed.rejectedInput());seed.clearInput();
+  seed.setText(prefix);seed.setCursorPosition(prefix.size());
+  QKeyEvent type(QEvent::KeyPress,Qt::Key_A,Qt::NoModifier,"A");
+  QApplication::sendEvent(&seed,&type);
+  CHECK(seed.text()==prefix&&seed.rejectedInput());seed.clearInput();
+  QInputMethodEvent ime;ime.setCommitString(tooLong);
+  QApplication::sendEvent(&seed,&ime);
+  CHECK(seed.text().isEmpty()&&seed.rejectedInput());seed.clearInput();
+  QMimeData mime;mime.setText(tooLong);
+  QDragEnterEvent drag(QPoint(2,2),Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);
+  QApplication::sendEvent(&seed,&drag);
+  QDropEvent drop(QPointF(2,2),Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);
+  QApplication::sendEvent(&seed,&drop);
+  CHECK(seed.text().isEmpty()&&seed.rejectedInput());seed.clearInput();
+  // Programmatic setText may ignore validators; the sentinel/latch still
+  // cannot yield a canonical valid prefix after truncation.
+  seed.setText(tooLong);CHECK(seed.rejectedInput()&&seed.text()!=prefix);
+  seed.clearInput();CHECK(seed.text().isEmpty()&&!seed.rejectedInput());
+  clipboard->clear(QClipboard::Clipboard);
+  return true;
+}
+inline bool totpClipboardTimerTest() {
+  CHECK(QApplication::platformName()=="offscreen");
+  auto &lease=ClipboardLease::instance();
+  lease.fixtureUseOffscreenOwnership(true);
+  auto *clipboard=QApplication::clipboard();
+  auto wait=[&]{
+    QElapsedTimer elapsed;elapsed.start();
+    while(lease.fixturePending()&&elapsed.elapsed()<2000){
+      QCoreApplication::processEvents();QThread::msleep(2);
+    }
+    return !lease.fixturePending();
+  };
+  lease.publish("123456",40);
+  CHECK(clipboard->text(QClipboard::Clipboard)=="123456"&&lease.fixturePending());
+  CHECK(wait());
+  CHECK(clipboard->text(QClipboard::Clipboard).isEmpty());
+  lease.publish("654321",40);
+  CHECK(lease.fixturePending());
+  clipboard->setText("synthetic external replacement",QClipboard::Clipboard);
+  CHECK(wait());
+  CHECK(clipboard->text(QClipboard::Clipboard)=="synthetic external replacement");
+  lease.fixtureUseOffscreenOwnership(false);
+  clipboard->clear(QClipboard::Clipboard);
+  return true;
+}
+// Actual native Qt workflow and Rust actor, using only a fresh test slot.
+inline bool totpProductTest(const QString &root) {
+  const auto xdg=QFile::encodeName(root+"/totp-xdg");
+  CHECK(QDir().mkdir(QString::fromLocal8Bit(xdg)) && chmod(xdg.constData(),0700)==0);
+  CHECK(qputenv("XDG_DATA_HOME",xdg));
+  auto loc=std::make_unique<VaultDir>("personal");const auto path=loc->path();
+  const QByteArray pass="synthetic-totp-only-passphrase";
+  Ref live{};
+  {
+    Window w(std::move(loc));w.show();QApplication::setActiveWindow(&w);
+    auto button=[&](const char *name){return w.findChild<QPushButton *>(name);};
+    auto tree=w.findChild<QTreeWidget *>();auto pw=w.findChild<QLineEdit *>("password");
+    auto conf=w.findChild<QLineEdit *>("confirmation");
+    auto wait=[&]{QElapsedTimer t;t.start();while(!w.settled()&&t.elapsed()<65000){
+      QCoreApplication::processEvents();QThread::msleep(2);}QCoreApplication::processEvents();return w.settled();};
+    CHECK(wait()&&tree&&pw&&conf&&button("enter"));
+    pw->setText(QString::fromLatin1(pass));conf->setText(QString::fromLatin1(pass));button("enter")->click();
+    CHECK(wait()&&button("newAuthenticator")->isEnabled());
+    bool masked=false;
+    auto fill=[&](bool replacing){
+      QTimer::singleShot(0,&w,[&,replacing]{
+        auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if(!dialog||dialog->objectName()!="authenticatorEditor")return;
+        auto title=dialog->findChild<QLineEdit *>("totpTitle");
+        auto account=dialog->findChild<QLineEdit *>("totpAccount");
+        auto issuer=dialog->findChild<QLineEdit *>("totpIssuer");
+        auto secret=dialog->findChild<QLineEdit *>("totpSeed");
+        auto alg=dialog->findChild<QComboBox *>("totpAlgorithm");
+        auto digits=dialog->findChild<QComboBox *>("totpDigits");
+        auto period=dialog->findChild<QSpinBox *>("totpPeriod");
+        auto actions=dialog->findChild<QDialogButtonBox *>();
+        if(!title||!account||!issuer||!secret||!alg||!digits||!period||!actions){
+          dialog->reject();return;
+        }
+        masked=secret->echoMode()==QLineEdit::Password && secret->text().isEmpty() &&
+               secret->contextMenuPolicy()==Qt::NoContextMenu && !secret->dragEnabled();
+        if(replacing)masked=masked&&alg->currentData().toInt()==0&&digits->currentData().toInt()==0&&period->value()==0;
+        title->setText("Test authenticator");account->setText("synthetic-account");issuer->setText("Synthetic issuer");
+        if(!replacing){
+          auto *clear=dialog->findChild<QPushButton *>("clearTotpSeed");
+          QApplication::clipboard()->setText(QString(206,'A'));
+          QKeyEvent paste(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier);
+          QApplication::sendEvent(secret,&paste);
+          masked=masked&&clear&&secret->text().isEmpty()&&!actions->button(QDialogButtonBox::Save)->isEnabled();
+          if(clear)clear->click();
+          masked=masked&&actions->button(QDialogButtonBox::Save)->isEnabled();
+          QApplication::clipboard()->clear(QClipboard::Clipboard);
+        }
+        secret->setText(replacing?"BBBBBBBBBBBBBBBB":"AAAAAAAAAAAAAAAA");
+        alg->setCurrentIndex(1);digits->setCurrentIndex(1);period->setValue(300);
+        actions->button(QDialogButtonBox::Save)->click();
+      });
+    };
+    fill(false);button("newAuthenticator")->click();
+    CHECK(masked&&wait()&&tree->topLevelItemCount()==1);
+    tree->setCurrentItem(tree->topLevelItem(0));live=w.fixtureSelected();
+    CHECK(live.id!=Id{}&&tree->topLevelItem(0)->text(0)=="Test authenticator"&&
+          tree->topLevelItem(0)->text(1)=="Authenticator"&&tree->topLevelItem(0)->text(2)=="synthetic-account");
+    auto shown=w.findChild<QLabel *>("detailRevealedPassword");
+    auto expiry=w.findChild<QLabel *>("totpCodeExpiry");
+    CHECK(shown&&expiry&&button("showTotpCode")->isVisible()&&button("copyTotpCode")->isVisible());
+    QApplication::setActiveWindow(&w);
+    CHECK(w.isActiveWindow());
+    button("showTotpCode")->click();
+    CHECK(wait());
+    // Rollover at disclosure is retriable; the step is 300 s and only
+    // this synthetic fixture may be read.
+    if(shown->text().isEmpty()){button("showTotpCode")->click();CHECK(wait());}
+    CHECK(shown->text().size()==6&&expiry->isVisible()&&
+          shown->textInteractionFlags()==Qt::NoTextInteraction);
+    for(QChar c:shown->text())CHECK(c.unicode()>='0'&&c.unicode()<='9');
+    QEvent inactive(QEvent::WindowDeactivate);QApplication::sendEvent(&w,&inactive);
+    CHECK(shown->text().isEmpty()&&expiry->text().isEmpty());
+    QApplication::setActiveWindow(&w);
+    ClipboardLease::instance().fixtureUseOffscreenOwnership(true);
+    button("copyTotpCode")->click();CHECK(wait());
+    auto *clipboard=QApplication::clipboard();
+    const auto *mime=clipboard->mimeData(QClipboard::Clipboard);
+    CHECK(mime&&mime->hasFormat("application/x-mypass-copy-lease")&&mime->text().size()==6);
+    for(QChar c:mime->text())CHECK(c.unicode()>='0'&&c.unicode()<='9');
+    ClipboardLease::instance().fixtureExpire();
+    CHECK(clipboard->text(QClipboard::Clipboard).isEmpty());
+    ClipboardLease::instance().fixtureUseOffscreenOwnership(false);
+    // Losing same-app window activation with a partial masked seed rejects
+    // the draft; a fresh modal must start empty and preserve the revision.
+    bool draft=false;
+    QTimer::singleShot(0,&w,[&]{
+      auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if(!dialog)return;
+      auto *secret=dialog->findChild<QLineEdit *>("totpSeed");
+      if(!secret){dialog->reject();return;}
+      secret->setText("CCCCCCCCCCCCCCCC");
+      QApplication::setActiveWindow(&w);
+      draft=QApplication::applicationState()==Qt::ApplicationActive&&!dialog->isActiveWindow();
+      if(!draft){dialog->reject();return;}
+      QEvent lost(QEvent::WindowDeactivate);QApplication::sendEvent(dialog,&lost);
+    });
+    button("replaceTotpSeed")->click();
+    CHECK(draft&&wait()&&w.fixtureSelected().revision==live.revision);
+    QApplication::setActiveWindow(&w);
+    masked=false;fill(true);button("replaceTotpSeed")->click();CHECK(masked&&wait());
+    tree->setCurrentItem(tree->topLevelItem(0));const auto replacement=w.fixtureSelected();
+    CHECK(replacement.id==live.id&&replacement.revision!=live.revision);live=replacement;
+    button("lock")->click();CHECK(wait()&&shown->text().isEmpty()&&!button("newAuthenticator")->isEnabled());
+  }
+  VaultDir reopened("personal");Id origin{};PendingWrite pending{};
+  CHECK(reopened.prepare(false,origin,pending)&&origin!=Id{}&&pending.id==Id{});
+  Session s;CHECK(s.open(path)==MYPASS_OK&&s.call(MYPASS_UNLOCK,pass).status==MYPASS_OK);
+  auto legacy=s.call(MYPASS_PREVIEW_LIVE,previewOffset(0));
+  QList<Row> rows;quint32 total=0;
+  CHECK(legacy.status==MYPASS_OK&&parsePreview(legacy.payload.bytes,false,0,total,rows)&&rows.size()==1&&rows[0].kind==0);
+  rows.clear();total=0;
+  auto typed=s.call(MYPASS_PREVIEW_TOTP_LIVE,previewOffset(0));
+  CHECK(typed.status==MYPASS_OK&&parsePreview(typed.payload.bytes,false,0,total,rows,true)&&rows.size()==1&&rows[0].kind==5&&rows[0].ref.revision==live.revision);
+  CHECK(!typed.payload.bytes.contains("BBBBBBBBBBBBBBBB")&&!typed.payload.bytes.contains("AAAAAAAAAAAAAAAA"));
+  CHECK(s.call(MYPASS_READ_LOCAL,reference(live)).status==MYPASS_UNAVAILABLE);
+  CHECK(s.lock()==MYPASS_OK&&s.close()==MYPASS_OK);
+  return true;
+}
 #undef CHECK
 } // namespace mp

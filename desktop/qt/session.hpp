@@ -98,7 +98,7 @@ inline QByteArray previewOffset(quint32 offset) {
   return result;
 }
 inline bool parsePreview(const QByteArray &b, bool trash, quint32 offset,
-                         quint32 &total, QList<Row> &rows) {
+                         quint32 &total, QList<Row> &rows, bool totp=false) {
   if (b.size() < 8 || b.size() > MYPASS_LOCAL_MAX_REQUEST) return false;
   const auto n = qFromLittleEndian<quint32>(b.constData());
   if (n > 12288 || offset > n || qFromLittleEndian<quint32>(b.constData()+4) != offset ||
@@ -113,7 +113,7 @@ inline bool parsePreview(const QByteArray &b, bool trash, quint32 offset,
     row.kind = quint8(b[pos+41]); pos += 42;
     const Row *previous = !next.isEmpty() ? &next.last() :
                           !rows.isEmpty() ? &rows.last() : nullptr;
-    if (row.kind > 4 || (previous &&
+    if (row.kind > (totp ? 5 : 4) || (previous &&
         (previous->ref.id > row.ref.id ||
          (previous->ref.id == row.ref.id && previous->ref.revision >= row.ref.revision)))) return false;
     const int limits[]{512,1024,2048};
@@ -129,7 +129,8 @@ inline bool parsePreview(const QByteArray &b, bool trash, quint32 offset,
     }
     if ((row.kind == 0 && !row.title.isEmpty()) ||
         (row.kind != 0 && row.title.trimmed().isEmpty()) ||
-        (row.kind != 1 && (!row.username.isEmpty() || !row.origin.isEmpty()))) return false;
+        (row.kind != 1 && row.kind != 5 && (!row.username.isEmpty() || !row.origin.isEmpty())) ||
+        (row.kind == 5 && (row.username.trimmed().isEmpty() || row.username.toUtf8().size() > 512 || row.origin.toUtf8().size() > 512))) return false;
     next.append(std::move(row));
   }
   if (pos != b.size()) return false;
@@ -222,6 +223,8 @@ public:
     case MYPASS_CREATE:
     case MYPASS_INSERT:
     case MYPASS_REPLACE:
+    case MYPASS_INSERT_TOTP:
+    case MYPASS_REPLACE_TOTP:
     case MYPASS_DELETE:
     case MYPASS_RESTORE:
       persistent = true;
@@ -231,6 +234,9 @@ public:
     case MYPASS_TRASH:
     case MYPASS_PREVIEW_LIVE:
     case MYPASS_PREVIEW_TRASH:
+    case MYPASS_PREVIEW_TOTP_LIVE:
+    case MYPASS_PREVIEW_TOTP_TRASH:
+    case MYPASS_TOTP_CODE:
     case MYPASS_READ_LOCAL:
     case MYPASS_RECONCILE:
       break;
@@ -254,7 +260,7 @@ public:
     if (!payload.isEmpty())
       std::memcpy(b + 59, payload.constData(), size_t(payload.size()));
     if (persistent && beforeWrite) {
-      const auto target = (op == MYPASS_REPLACE || op == MYPASS_DELETE ||
+      const auto target = (op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP || op == MYPASS_DELETE ||
                            op == MYPASS_RESTORE) &&
                                   payload.size() >= 32
                               ? readId(payload.constData())
@@ -317,11 +323,11 @@ public:
     a.durable = p.durable;
     if (op == MYPASS_RECONCILE && payload.size() == 16)
       a.queried = readId(payload.constData());
-    if (op == MYPASS_READ_LOCAL && payload.size() == 32) {
+    if ((op == MYPASS_READ_LOCAL || op == MYPASS_TOTP_CODE) && payload.size() == 32) {
       a.readItem = readId(payload.constData());
       a.readRevision = readId(payload.constData() + 16);
     }
-    if ((op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_REPLACE) &&
+    if ((op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP) &&
         payload.size() >= 32)
       a.target = readId(payload.constData());
     a.deadline = p.deadline;
@@ -348,8 +354,11 @@ public:
       poisoned = true;
       return a;
     }
-    if (copied != MYPASS_OK || stale())
+    if (copied != MYPASS_OK || stale()) {
+      if (op == MYPASS_TOTP_CODE && copied == MYPASS_TOO_LATE && !stale())
+        a.status = MYPASS_TOO_LATE;
       return a;
+    }
     const char *b = reply.bytes.constData();
     if (readId(b) != p.admission)
       return a;
@@ -371,7 +380,8 @@ public:
     const bool promote = op == MYPASS_CREATE || op == MYPASS_UNLOCK;
     const bool disclosure = op == MYPASS_LIVE || op == MYPASS_TRASH ||
                             op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
-                            op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE;
+                            op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH ||
+                            op == MYPASS_TOTP_CODE || op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE;
     // Rust Reply.deadline is nonzero only for promotion or successful
     // disclosure. Keep exact nonpromotion COMMITTED receipts after a clock
     // boundary; do not use a late promotion or display a late disclosure.
@@ -384,7 +394,8 @@ public:
         return a;
       session = next;
     }
-    if (op == MYPASS_INSERT || op == MYPASS_REPLACE || op == MYPASS_DELETE ||
+    if (op == MYPASS_INSERT || op == MYPASS_REPLACE || op == MYPASS_INSERT_TOTP ||
+        op == MYPASS_REPLACE_TOTP || op == MYPASS_DELETE ||
         op == MYPASS_RESTORE) {
       if (l.length != 85 || readId(b + 36) != p.durable ||
           readId(b + 52) == Id{} || readId(b + 68) == Id{} ||

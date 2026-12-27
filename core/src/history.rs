@@ -4,7 +4,8 @@
 //! edit. No conflict resolution, pruning, clock ordering or transport in v1.
 //! The caller commits the complete candidate history in one encrypted write.
 //! TOTP snapshots from authenticated storage are validated and retained.
-//! Only deletion and restoration may copy them locally, without disclosure.
+//! Generic local disclosure and mutation still reject TOTP; dedicated code
+//! operations may access only an exact, live, unconflicted revision.
 use crate::crypto::{random, MAX_BODY};
 use crate::model::Record;
 use crate::{Error, Id, Item, Result};
@@ -300,6 +301,23 @@ impl History {
         Ok(&rev.record.item)
     }
 
+    // No arbitrary historical seed, tombstone, or unresolved sibling disclosure.
+    pub(crate) fn totp_item(&self, item: ItemRef) -> Result<&Item> {
+        let rev = self.find(item)?;
+        if rev.record.deleted.is_some() || self.revisions.iter().any(|r| r.parent == Some(item.revision)) {
+            return Err(Error::Missing);
+        }
+        if !matches!(&rev.record.item, Item::Totp { .. }) {
+            return Err(Error::Unavailable);
+        }
+        let parents: HashSet<_> = self.revisions.iter().filter_map(|r| r.parent).collect();
+        if self.revisions.iter().any(|r| r.record.id == item.id && r.revision != item.revision &&
+            !parents.contains(&r.revision)) {
+            return Err(Error::Conflict);
+        }
+        Ok(&rev.record.item)
+    }
+
     pub(crate) fn preview_heads(&self, view: View) -> Vec<(Summary, &Item)> {
         let parents: HashSet<_> = self.revisions.iter().filter_map(|r| r.parent).collect();
         let mut counts = HashMap::new();
@@ -325,11 +343,25 @@ impl History {
 
     /// Reusing a request is idempotent only for the same action, base and data.
     pub(crate) fn apply(&mut self, request: Id, change: Change) -> Result<Receipt> {
+        self.apply_inner(request,change,false)
+    }
+
+    // Explicit, separately framed seed submission; generic read/edit remains denied.
+    pub(crate) fn apply_totp(&mut self, request: Id, change: Change) -> Result<Receipt> {
+        match &change {
+            Change::Insert(item @ Item::Totp {..}) | Change::Replace(_,item @ Item::Totp {..}) =>
+                item.validate()?,
+            _ => return Err(Error::Unavailable),
+        }
+        self.apply_inner(request,change,true)
+    }
+
+    fn apply_inner(&mut self, request: Id, change: Change, totp: bool) -> Result<Receipt> {
         if request == ZERO {
             return Err(Error::Invalid);
         }
         if let Change::Insert(item) | Change::Replace(_, item) = &change {
-            require_local_access(item)?;
+            if !totp { require_local_access(item)?; }
         }
         let base = match &change {
             Change::Insert(_) => None,
@@ -337,14 +369,20 @@ impl History {
         };
         let replay = self.revisions.iter().find(|r| r.request == request);
         if let Some(r) = replay {
-            if !r.matches(&change) {
-                return Err(Error::Conflict);
-            }
+            // Seed-bearing mutations never compare submitted secrets against
+            // existing stored ones. The authenticated caller reconciles an
+            // uncertain write by lookup of its durable receipt, not re-submit.
+            if totp || !r.matches(&change) { return Err(Error::Conflict); }
         }
         let prior = if let Some(b) = base {
             let r = self.find(b)?;
             if matches!(&change, Change::Replace(_, _)) {
-                require_local_access(&r.record.item)?;
+                if totp {
+                    if !matches!(&r.record.item, Item::Totp {..}) { return Err(Error::Unavailable); }
+                    if replay.is_none() { self.totp_item(b)?; }
+                } else {
+                    require_local_access(&r.record.item)?;
+                }
             }
             if r.record.deleted.is_some() != matches!(&change, Change::Restore(_)) {
                 return Err(if replay.is_some() { Error::Conflict } else { Error::Missing });
@@ -585,6 +623,8 @@ mod tests {
         assert_eq!(live.id, [1; 16]);
         assert_eq!((trash.item.id, trash.deleted), ([2; 16], Some(123)));
         assert!(matches!(engine.history().reveal(live), Err(Error::Unavailable)));
+        assert!(crate::totp::current(engine.history().totp_item(live).unwrap()).is_ok());
+        assert!(matches!(engine.history().totp_item(trash.item),Err(Error::Missing)));
         let tomb = engine.change(&dest, [5; 16], Change::Delete(live), || Ok(())).unwrap();
         for (n, base) in [(6, tomb.item), (7, trash.item)] {
             engine.change(&dest, [n; 16], Change::Restore(base), || Ok(())).unwrap();
@@ -598,6 +638,38 @@ mod tests {
         assert_eq!(h.summaries(View::Live).len(), 2);
         for s in h.summaries(View::Live) {
             assert!(matches!(h.reveal(s.item), Err(Error::Unavailable)));
+        }
+    }
+
+    #[test]
+    fn typed_totp_seed_edits_replay_and_live_revision_only() {
+        let mut h = History::new();
+        let first = h.apply_totp([1;16],Change::Insert(seed())).unwrap();
+        assert_eq!(h.apply_totp([1;16],Change::Insert(seed())),Err(Error::Conflict));
+        assert_eq!(h.receipt([1;16]),Some(first));
+        assert!(matches!(h.reveal(first.item),Err(Error::Unavailable)));
+        assert!(h.totp_item(first.item).is_ok());
+        let mut changed = seed();
+        if let Item::Totp {secret_base32,..}=&mut changed { *secret_base32="BBBBBBBBBBBBBBBB".into(); }
+        let replacement = h.apply_totp([2;16],Change::Replace(first.item,changed.clone())).unwrap();
+        assert_eq!(h.apply_totp([2;16],Change::Replace(first.item,changed.clone())),Err(Error::Conflict));
+        assert_eq!(h.receipt([2;16]),Some(replacement));
+        assert_eq!(h.apply_totp([2;16],Change::Replace(first.item,seed())),Err(Error::Conflict));
+        assert!(matches!(h.totp_item(first.item),Err(Error::Missing)));
+        assert_eq!(h.apply_totp([3;16],Change::Replace(first.item,seed())),Err(Error::Missing));
+        assert!(h.totp_item(replacement.item).unwrap() == &changed);
+        let tomb = h.apply([4;16],Change::Delete(replacement.item)).unwrap();
+        assert!(matches!(h.totp_item(tomb.item),Err(Error::Missing)));
+        let restored = h.apply([5;16],Change::Restore(tomb.item)).unwrap();
+        assert!(h.totp_item(restored.item).unwrap() == &changed);
+        assert!(matches!(h.reveal(restored.item),Err(Error::Unavailable)));
+        assert_eq!(h.apply_totp([6;16],Change::Insert(note("ordinary"))),Err(Error::Unavailable));
+        let mut sibling = h.clone();
+        h.apply_totp([7;16],Change::Replace(restored.item,seed())).unwrap();
+        sibling.apply_totp([8;16],Change::Replace(restored.item,changed)).unwrap();
+        h.merge(&sibling).unwrap();
+        for row in h.summaries(View::Live) {
+            assert!(matches!(h.totp_item(row.item),Err(Error::Conflict)));
         }
     }
 

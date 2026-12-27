@@ -6,7 +6,7 @@ type Id = [u8;16];
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn submit(client: Id, session: Id, id: u8, op: u8, body: &[u8]) -> i32 {
-    let durable = if matches!(op,1|6..=9|12) { id ^ 128 } else { 0 };
+    let durable = if matches!(op,1|6..=9|12|16|17) { id ^ 128 } else { 0 };
     submit_with_receipt(client,session,id,op,body,durable)
 }
 
@@ -269,4 +269,67 @@ fn held_lock_never_blocks_actor_shutdown_or_publishes() {
     assert_eq!(outcome.unwrap(),0);
     assert!(!path.exists());
     assert_eq!(std::fs::read_dir(d.path()).unwrap().count(),0);
+}
+
+#[test]
+fn totp_code_lease_is_revoked_by_lock_and_never_returns_seed() {
+    let _guard = SERIAL.lock().unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let vault = d.path().join("fixture");
+    let p = vault.as_os_str().as_encoded_bytes();
+    let mut client = [0;16];
+    let mut locked = [0;16];
+    let pass = b"synthetic TOTP actor fixture";
+    unsafe {
+        assert_eq!(mypass_local_v2_open(p.as_ptr(),p.len(),client.as_mut_ptr(),locked.as_mut_ptr()),0);
+    }
+    assert_eq!(submit(client,locked,1,15,&[3;32]),-9);
+    assert_eq!(submit(client,locked,1,1,pass),0);
+    let auth = receive(client,locked,1,2);
+    let active: Id = auth[20..36].try_into().unwrap();
+    let mut data = Zeroizing::new(vec![1,6,44,1,0,0]); // period 300
+    for field in ["Fixture","Issuer","User","AAAAAAAAAAAAAAAA"] {
+        data.extend_from_slice(&(field.len() as u16).to_le_bytes());
+        data.extend_from_slice(field.as_bytes());
+    }
+    assert_eq!(submit(client,active,2,16,&data),0);
+    let created = receive(client,active,2,2);
+    let reference = &created[52..84];
+    assert_eq!(submit(client,active,3,5,reference),0);
+    assert_eq!(receive(client,active,3,-3).len(),36);
+    assert_eq!(submit(client,active,4,15,reference),0);
+    let (lease,n) = poll(client,active,4);
+    assert_eq!(n,36+17+6);
+    let mut next = [0;16];
+    unsafe {
+        assert_eq!(mypass_local_v2_lock_exact(client.as_ptr(),active.as_ptr(),next.as_mut_ptr()),0);
+        let mut out = Zeroizing::new(vec![0;n]);
+        assert_eq!(mypass_local_v2_reply_copy(lease.as_ptr(),out.as_mut_ptr(),n),-9);
+        assert!(out.iter().all(|&v|v==0));
+        assert_eq!(mypass_local_v2_reply_free(lease.as_ptr()),0);
+    }
+    assert_eq!(submit(client,active,5,15,reference),-9);
+    assert_eq!(submit(client,next,5,2,pass),0);
+    let auth = receive(client,next,5,0);
+    let active: Id = auth[20..36].try_into().unwrap();
+    // Bound clock rollover race: expired code leases are rejected, retry
+    // with a fresh admission rather than disclosing the old step.
+    let mut read = false;
+    for id in 6..=8 {
+        assert_eq!(submit(client,active,id,15,reference),0);
+        let (lease,n) = poll(client,active,id);
+        let mut out = Zeroizing::new(vec![0;n]);
+        let status = unsafe { mypass_local_v2_reply_copy(lease.as_ptr(),out.as_mut_ptr(),n) };
+        assert_eq!(unsafe { mypass_local_v2_reply_free(lease.as_ptr()) },0);
+        if status == -16 { assert!(out.iter().all(|&v| v==0)); continue; }
+        assert_eq!(status,0);
+        assert_eq!(out.len(),59);
+        assert_eq!(out[52],6);
+        assert!(out[53..].iter().all(u8::is_ascii_digit));
+        assert!(!out.windows(16).any(|w|w==b"AAAAAAAAAAAAAAAA"));
+        read = true;
+        break;
+    }
+    assert!(read);
+    assert_eq!(unsafe { mypass_local_v2_close_join(client.as_ptr()) },0);
 }

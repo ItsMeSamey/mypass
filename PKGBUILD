@@ -1,7 +1,7 @@
 # Maintainer: ItsMeSamey
 pkgname=itsmesamey.mypass
 pkgver=0.3.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Local personal password manager with encrypted Rust vault and Qt desktop'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
@@ -24,6 +24,8 @@ build(){
     cd "$startdir" || return 1
     export CARGO_TARGET_DIR="$srcdir/target" CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
     export MAKEFLAGS=-j1
+    # Resolve the exact locked public graph once, before any compilation.
+    cargo metadata --manifest-path core/Cargo.toml --locked --offline --filter-platform x86_64-unknown-linux-gnu --format-version=1 >"$srcdir/mypass-metadata.json" || return 1
     cargo rustc --manifest-path core/Cargo.toml --release --lib --crate-type cdylib --locked --offline || return 1
     cargo build --manifest-path core/Cargo.toml --release --bin mypassd --locked --offline || return 1
     local lib="$CARGO_TARGET_DIR/release/libmypass_core.so" digest
@@ -38,7 +40,6 @@ build(){
       -DBUILD_TESTING=ON -DMYPASS_PEER_APPROVED=ON -DMYPASS_QT_SYNTHETIC_ONLY=OFF || return 1
     cmake --build "$srcdir/qt" --parallel 1 || return 1
     # Collect licenses from the actual locked normal/build dependency graph.
-    cargo metadata --manifest-path core/Cargo.toml --locked --offline --filter-platform x86_64-unknown-linux-gnu --format-version=1 >"$srcdir/mypass-metadata.json" || return 1
     python3 -I -B packaging/rust-notices.py "$srcdir/mypass-metadata.json" "${CARGO_HOME:-$HOME/.cargo}" "$(rustc --print sysroot)" "$srcdir/mypass-notices" || return 1
 }
 
@@ -59,7 +60,10 @@ check(){
     export HOME="$fixture/home" TMPDIR="$fixture/tmp" XDG_RUNTIME_DIR="$fixture/runtime" XDG_DATA_HOME="$fixture/data" XDG_CONFIG_HOME="$fixture/config" XDG_CACHE_HOME="$fixture/cache" XDG_STATE_HOME="$fixture/state"
     export QT_QPA_PLATFORM=offscreen DBUS_SESSION_BUS_ADDRESS="unix:path=$fixture/no-session-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$fixture/no-system-bus"
     unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE XAUTHORITY WAYLAND_DEBUG
-    cargo test --manifest-path "$startdir/core/Cargo.toml" --release --bin mypassd --locked --offline || return 1
+    # The TOTP release touches the local actor, persistent history, wire framing
+    # and locator. Exercise the actual lib + integration + daemon tests in one
+    # release-profile invocation, reusing the same dependency target.
+    cargo test --manifest-path "$startdir/core/Cargo.toml" --release --lib --test local --bin mypassd --locked --offline -- --test-threads=1 || return 1
     XDG_RUNTIME_DIR="$registry_fixture/runtime" XDG_DATA_HOME="$registry_fixture/data" \
       python3 -I -B "$startdir/packaging/test-registry.py" "$CARGO_TARGET_DIR/release/mypassd" "$registry_fixture" || return 1
     ctest --test-dir "$srcdir/qt" --output-on-failure --no-tests=error --parallel 1

@@ -142,10 +142,10 @@ class VaultDir {
     out = {int(bytes[0]), readId(bytes + 1), readId(bytes + 17)};
     if (out.id == Id{})
       return false;
-    if (out.op == MYPASS_CREATE || out.op == MYPASS_INSERT)
+    if (out.op == MYPASS_CREATE || out.op == MYPASS_INSERT || out.op == MYPASS_INSERT_TOTP)
       return out.target == Id{};
     return (out.op == MYPASS_DELETE || out.op == MYPASS_RESTORE ||
-            out.op == MYPASS_REPLACE) &&
+            out.op == MYPASS_REPLACE || out.op == MYPASS_REPLACE_TOTP) &&
            out.target != Id{};
   }
 

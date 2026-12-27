@@ -286,8 +286,8 @@ mod linux {
         let pending = read_record(&dir, "pending")?;
         if let Some((_, record)) = &pending {
             let operation_valid = match record[0] {
-                6 => record[17..].iter().all(|b| *b == 0),
-                7..=9 => record[17..].iter().any(|b| *b != 0),
+                6 | 16 => record[17..].iter().all(|b| *b == 0),
+                7..=9 | 17 => record[17..].iter().any(|b| *b != 0),
                 _ => false,
             };
             if !operation_valid || record[1..17].iter().all(|b| *b == 0) {
