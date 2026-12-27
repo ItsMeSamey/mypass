@@ -4,10 +4,11 @@
 #include <QDate>
 #include <memory>
 #include <functional>
-#if __has_include(<smallthingz/sharp_style.hpp>)
-#include <smallthingz/sharp_style.hpp>
-#define MP_SHARED_STYLE
-#endif
+#include <optional>
+#include <smallthingz/desktop_ui.hpp>
+#include <QRandomGenerator>
+#include <QClipboard>
+#include <QMimeData>
 namespace mp {
 inline QByteArray note(const QString &title, const QString &body) {
   return QJsonDocument(
@@ -188,12 +189,46 @@ inline bool receiptMatches(const PendingWrite &w, const Answer &a) {
          readId(b.constData() + 32) != Id{} &&
          (w.target == Id{} || readId(b.constData() + 16) == w.target);
 }
+// Only an explicit user Copy creates this transient clipboard lease. It
+// belongs to QApplication, not to a vault window, so locking/switching does
+// not accidentally cancel expiry. Never touch PRIMARY or external content.
+class ClipboardLease final : public QObject {
+  QTimer timer;
+  QByteArray marker;
+  ClipboardLease() : QObject(qApp) {
+    timer.setSingleShot(true);
+    connect(&timer,&QTimer::timeout,this,[this]{ expire(); });
+    connect(qApp,&QCoreApplication::aboutToQuit,this,[this]{ expire(); });
+  }
+  void expire() {
+    if (marker.isEmpty()) return;
+    auto *c = QApplication::clipboard();
+    const auto *m = c->mimeData(QClipboard::Clipboard);
+    if (c->ownsClipboard() && m && m->data("application/x-mypass-copy-lease")==marker)
+      c->clear(QClipboard::Clipboard);
+    marker.clear();
+  }
+public:
+  static ClipboardLease &instance() {
+    static auto *owner = new ClipboardLease;
+    return *owner;
+  }
+  void publish(const QString &password) {
+    marker = QUuid::createUuid().toRfc4122();
+    auto *mime = new QMimeData;
+    mime->setText(password);
+    mime->setData("application/x-mypass-copy-lease",marker);
+    QApplication::clipboard()->setMimeData(mime,QClipboard::Clipboard);
+    timer.start(30000);
+  }
+};
 class Window final : public QWidget {
   QThread thread;
   QObject *worker = new QObject;
   Session core;
   std::unique_ptr<VaultDir> directory;
   const QByteArray path;
+  const bool createOnly = false;
   Id expectedOrigin{}; // worker only
   bool unsafe = false, recoveryOnly = false, requiresUnlock = false;
   QTimer idle;
@@ -219,6 +254,14 @@ class Window final : public QWidget {
       requiresUnlock = true;
   }
   QList<Row> rows;
+  quint32 previewTotal = 0;
+  enum class ReadIntent { Edit, View, Reveal, Copy };
+  ReadIntent intent = ReadIntent::Edit;
+  QWidget vaultPanel, gatePanel;
+  QLabel gateTitle, detailTitle, detailInfo, revealed;
+  QComboBox kinds;
+  QPushButton view{"View details"}, reveal{"Reveal password"}, copy{"Copy password"};
+  QByteArray revealLease;
   QLineEdit password, confirmation, search;
   QLabel status;
   QPushButton enter{"&Create vault"}, lock{"&Lock"}, add{"&New note…"},
@@ -239,6 +282,58 @@ class Window final : public QWidget {
            !rows.at(i).conflict && rows.at(i).ref.id == expected.id &&
            rows.at(i).ref.revision == expected.revision;
   }
+  static QString kindName(quint8 kind) {
+    switch (kind) {
+    case 1: return "Login";
+    case 2: return "Secure note";
+    case 3: return "Card";
+    case 4: return "Identity";
+    default: return "Unsupported item";
+    }
+  }
+  void hideReveal() {
+    revealed.clear();
+    revealLease.clear();
+  }
+  void showDetail() {
+    hideReveal();
+    const int i = index();
+    if (!active || i < 0 || i >= rows.size()) {
+      detailTitle.setText("Select an item");
+      detailInfo.clear();
+      return;
+    }
+    const auto &r = rows.at(i);
+    detailTitle.setText(r.title.isEmpty() ? kindName(r.kind) : r.title);
+    QString info = kindName(r.kind);
+    if (r.kind == 1)
+      info += "\n\nUsername: " + r.username + "\nWebsite: " + r.origin + "\nPassword: ••••••••";
+    if (r.conflict) info += "\nConflicting revisions — editing disabled";
+    detailInfo.setText(info);
+  }
+  void clearRows() {
+    tree.clear();
+    for (auto &r : rows)
+      for (auto *v : {&r.title, &r.username, &r.origin}) wipeText(*v);
+    rows.clear();
+    detailTitle.clear();
+    detailInfo.clear();
+    hideReveal();
+    previewTotal = 0;
+  }
+  void readSelected(ReadIntent next) {
+    const int i = index();
+    if (i < 0 || i >= rows.size() || !selectedRef(rows.at(i).ref) ||
+        !rows.at(i).kind || ((next == ReadIntent::Copy || next == ReadIntent::Reveal) && rows.at(i).kind != 1)) return;
+    hideReveal();
+    intent = next;
+    request(MYPASS_READ_LOCAL, reference(rows.at(i).ref));
+  }
+  void copyPassword(const QString &password) {
+    if (!isActiveWindow() || password.isEmpty()) return;
+    ClipboardLease::instance().publish(password);
+    status.setText("Password copied. MyPass clears its own clipboard copy after 30 seconds if still owned.");
+  }
   void controls() {
     const bool authenticated = active && !busy && !failed;
     const bool ready = authenticated && !recovering();
@@ -246,6 +341,9 @@ class Window final : public QWidget {
     const bool trash = tabs.currentIndex() == 1;
     const int i = index();
     const bool selected = i >= 0 && i < rows.size() && !rows.at(i).conflict;
+    gatePanel.setVisible(gate);
+    vaultPanel.setVisible(active);
+    gateTitle.setText((created || requiresUnlock) ? "Unlock vault" : "Create your vault");
     password.setVisible(gate);
     confirmation.setVisible(gate && directory && !created && !requiresUnlock);
     confirmation.setEnabled(gate && !busy && !failed);
@@ -254,6 +352,7 @@ class Window final : public QWidget {
     password.setEnabled(gate && !busy && !failed);
     enter.setText((created || requiresUnlock) ? "&Unlock vault"
                                               : "&Create vault");
+    lock.setVisible(active || recoveryOnly);
     lock.setEnabled((active || recoveryOnly) && !stop.load());
     tabs.setEnabled(ready);
     tree.setEnabled(ready);
@@ -262,7 +361,12 @@ class Window final : public QWidget {
     addLogin.setEnabled(ready && !trash);
     addCard.setEnabled(ready && !trash);
     addIdentity.setEnabled(ready && !trash);
-    edit.setEnabled(ready && !trash && selected);
+    const auto kind = selected ? rows.at(i).kind : 0;
+    edit.setEnabled(ready && !trash && selected && kind);
+    view.setEnabled(ready && !trash && selected && kind);
+    reveal.setEnabled(ready && !trash && selected && kind == 1);
+    copy.setEnabled(reveal.isEnabled());
+    kinds.setEnabled(ready);
     move.setText(trash ? "&Restore" : "&Move to Trash");
     move.setEnabled(ready && selected);
     resolve.setVisible(recoveryOnly && recovering());
@@ -274,7 +378,13 @@ class Window final : public QWidget {
     int visible = 0;
     for (int i = 0; i < tree.topLevelItemCount(); ++i) {
       auto *it = tree.topLevelItem(i);
-      it->setHidden(!it->text(0).contains(search.text(), Qt::CaseInsensitive));
+      const auto &r = rows.at(it->data(0, Qt::UserRole).toInt());
+      const auto query = search.text();
+      const bool match = r.title.contains(query, Qt::CaseInsensitive) ||
+                         r.username.contains(query, Qt::CaseInsensitive) ||
+                         r.origin.contains(query, Qt::CaseInsensitive) ||
+                         (r.kind == 0 && kindName(0).contains(query, Qt::CaseInsensitive));
+      it->setHidden(!match || (kinds.currentIndex() > 0 && r.kind != kinds.currentIndex()));
       if (!it->isHidden())
         ++visible;
     }
@@ -283,12 +393,13 @@ class Window final : public QWidget {
         status.setText(tabs.currentIndex() ? "Trash is empty."
                                            : "This vault is empty.");
       else if (!visible)
-        status.setText("No matching entry IDs.");
+        status.setText("No matching items.");
       else
         status.setText(
-            QString("%1 entries · Titles stay hidden until you open an entry.")
+            QString("%1 items")
                 .arg(visible));
     }
+    showDetail();
     controls();
   }
   void showRows() {
@@ -297,10 +408,10 @@ class Window final : public QWidget {
       const auto &r = rows.at(i);
       auto hex = reference(r.ref).left(16).toHex();
       auto *item = new QTreeWidgetItem(
-          &tree, {QString::fromLatin1(hex), r.conflict  ? "Conflict"
-                                            : r.trashed ? "Trash"
-                                                        : "Live"});
+          &tree, {r.title.isEmpty() ? kindName(r.kind) : r.title,
+                  r.conflict ? "Conflict" : kindName(r.kind), r.username});
       item->setData(0, Qt::UserRole, i);
+      item->setData(0, Qt::UserRole + 1, QString::fromLatin1(hex));
     }
     tree.header()->setSectionResizeMode(0, QHeaderView::Stretch);
     tree.header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
@@ -308,10 +419,9 @@ class Window final : public QWidget {
     filter();
   }
   void reload() {
-    tree.clear();
-    rows.clear();
-    search.clear();
-    request(tabs.currentIndex() == 1 ? MYPASS_TRASH : MYPASS_LIVE);
+    clearRows();
+    request(tabs.currentIndex() == 1 ? MYPASS_PREVIEW_TRASH : MYPASS_PREVIEW_LIVE,
+            previewOffset(0));
   }
   void seal() {
     if (active || recoveryOnly || busy)
@@ -329,8 +439,7 @@ class Window final : public QWidget {
     controls();
     if (editor)
       editor->reject();
-    tree.clear();
-    rows.clear();
+    clearRows();
     search.clear();
     password.setText({});
     confirmation.setText({});
@@ -365,6 +474,7 @@ class Window final : public QWidget {
                 else
                   status.setText("Locked");
                 controls();
+                if (!failed && !unsafe) password.setFocus();
               },
               Qt::QueuedConnection);
         },
@@ -467,6 +577,20 @@ class Window final : public QWidget {
     passwordRow->addWidget(&secret, 1);
     passwordRow->addWidget(&reveal);
     layout.addRow("&Password", passwordRow);
+    QSpinBox length; length.setRange(16,64); length.setValue(24);
+    QPushButton generate("Generate password");
+    generate.setObjectName("generatePassword");
+    auto *generatorRow = new QHBoxLayout;
+    generatorRow->addWidget(&length); generatorRow->addWidget(&generate);
+    layout.addRow("Length", generatorRow);
+    connect(&generate, &QPushButton::clicked, &dialog, [&] {
+      static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+      QString generated; generated.reserve(length.value());
+      for (int i=0; i<length.value(); ++i)
+        generated.append(QLatin1Char(alphabet[QRandomGenerator::system()->generate() & 63]));
+      secret.setText(generated);
+      wipeText(generated);
+    });
     // Never switch the editable field to Normal: on some native platforms
     // selecting revealed text would claim the primary clipboard. The temporary
     // plain label cannot select, drag, open links, or copy the password.
@@ -727,8 +851,11 @@ class Window final : public QWidget {
     // Never transiently re-enable the previous session on an error.
     if (a.status != MYPASS_OK && a.status != MYPASS_COMMITTED) {
       if (op == MYPASS_CREATE && directory &&
-          directory->inspect() != Presence::Absent)
+          directory->inspect() != Presence::Absent) {
         requiresUnlock = true;
+        if (createOnly && (a.durable == Id{} || a.definitelyNotCommitted))
+          unsafe = true;
+      }
       remember(op, a);
       wipe(a.payload.bytes);
       retire(true, a.status == MYPASS_MISSING);
@@ -736,6 +863,7 @@ class Window final : public QWidget {
     }
     const bool expiringSuccess = op == MYPASS_CREATE || op == MYPASS_UNLOCK ||
                                  op == MYPASS_LIVE || op == MYPASS_TRASH ||
+                                 op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
                                  op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE;
     if (expiringSuccess && mypass_local_v2_now_ms() >= a.deadline) {
       wipe(a.payload.bytes);
@@ -762,12 +890,17 @@ class Window final : public QWidget {
         return;
       }
       active = created = true;
+      if (authenticatedVault && a.verifiedOrigin != Id{}) authenticatedVault(a.verifiedOrigin);
       reload();
       return;
-    case MYPASS_LIVE:
-    case MYPASS_TRASH:
-      if (!parseList(b, op == MYPASS_TRASH, rows)) {
+    case MYPASS_PREVIEW_LIVE:
+    case MYPASS_PREVIEW_TRASH:
+      if (!parsePreview(b, op == MYPASS_PREVIEW_TRASH, quint32(rows.size()), previewTotal, rows)) {
         retire(true);
+        return;
+      }
+      if (rows.size() < previewTotal) {
+        request(op, previewOffset(quint32(rows.size())));
         return;
       }
       showRows();
@@ -815,7 +948,21 @@ class Window final : public QWidget {
         }
       }
       wipe(a.payload.bytes);
-      if (isLogin)
+      if (intent != ReadIntent::Edit) {
+        if (isLogin && intent == ReadIntent::Copy) copyPassword(login.password);
+        else if (isLogin && intent == ReadIntent::Reveal && isActiveWindow()) {
+          const auto tag = QUuid::createUuid().toRfc4122();
+          revealLease = tag;
+          revealed.setText(login.password);
+          QTimer::singleShot(5000, this, [this, tag] { if (revealLease == tag) hideReveal(); });
+        } else if (intent == ReadIntent::View) {
+          if (isLogin) detailInfo.setText("Login\n\nUsername: " + login.username + "\nWebsite: " + login.origin + "\nPassword: ••••••••");
+          else if (isNote) detailInfo.setText("Secure note\n\n" + body);
+          else if (isCard) detailInfo.setText("Card\n\nHolder: " + card.holder + "\nNumber: •••• " + card.number.right(4) +
+              "\nExpires: " + QString::number(card.month) + "/" + QString::number(card.year) + "\nSecurity code: •••");
+          else if (isIdentity) detailInfo.setText("Identity\n\nName: " + identity.name + "\nEmail: " + identity.email + "\nPhone: " + identity.phone + "\nAddress: " + identity.address);
+        }
+      } else if (isLogin)
         editLogin(false, login, expected);
       else if (isNote)
         editNote(false, title, body, expected);
@@ -841,6 +988,7 @@ class Window final : public QWidget {
       uncertain = {};
       target = {};
       uncertainOp = 0;
+      if (authenticatedVault && a.verifiedOrigin != Id{}) authenticatedVault(a.verifiedOrigin);
       break;
     default:
       break;
@@ -913,6 +1061,7 @@ class Window final : public QWidget {
 
     if (directory) {
       if (op == MYPASS_CREATE || op == MYPASS_UNLOCK) {
+        if (op == MYPASS_UNLOCK && createOnly && expectedOrigin == Id{}) return fail;
         Id origin{};
         PendingWrite disk{};
         if (!directory->prepare(op == MYPASS_CREATE, origin, disk)) {
@@ -999,20 +1148,24 @@ class Window final : public QWidget {
     if (directory && op == MYPASS_RECONCILE && pending.op != MYPASS_CREATE &&
         receiptMatches(pending, result) && !directory->confirmed(pending))
       return fail;
+    if (directory && (op == MYPASS_CREATE || op == MYPASS_UNLOCK || op == MYPASS_RECONCILE))
+      result.verifiedOrigin = expectedOrigin;
     return result;
   }
 
 public:
   std::function<void(bool)> switchState;
+  std::function<void(Id)> authenticatedVault;
 #ifdef MYPASS_TEST_HARNESS
   explicit Window(QByteArray fixturePath) : path(std::move(fixturePath)) {
     setup();
   }
 #endif
-  explicit Window(std::unique_ptr<VaultDir> dir)
-      : directory(std::move(dir)), path(directory->path()) {
+  explicit Window(std::unique_ptr<VaultDir> dir, std::optional<bool> allowCreate = std::nullopt, Id origin = {})
+      : directory(std::move(dir)), path(directory->path()), createOnly(allowCreate.value_or(false)), expectedOrigin(origin) {
     const auto state = directory->inspect();
-    unsafe = state == Presence::Unsafe;
+    unsafe = state == Presence::Unsafe || (allowCreate.has_value() &&
+             (*allowCreate ? state != Presence::Absent : state != Presence::Existing || origin == Id{}));
     requiresUnlock = state == Presence::Existing;
     setup();
   }
@@ -1038,19 +1191,22 @@ private:
     auto root = new QVBoxLayout(this);
 
     auto bar = new QHBoxLayout;
-    tabs.addTab("&Entries");
-    tabs.addTab("&Trash");
-    bar->addWidget(&tabs);
     bar->addStretch();
     bar->addWidget(&lock);
     root->addLayout(bar);
-    tree.setHeaderLabels({"Entry ID", "State"});
+    tabs.addTab("&All items");
+    tabs.addTab("&Trash");
+    tabs.setShape(QTabBar::RoundedNorth);
+    kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities"});
+    kinds.setObjectName("types");
+    tree.setHeaderLabels({"Item", "Type", "Username"});
     tree.setRootIsDecorated(false);
     tree.setUniformRowHeights(true);
     tree.setAccessibleName("Vault entries");
+    search.setObjectName("searchVault");
     search.setClearButtonEnabled(true);
-    search.setPlaceholderText("Search entry IDs");
-    search.setAccessibleName("Search entry IDs");
+    search.setPlaceholderText("Search vault");
+    search.setAccessibleName("Search vault");
     password.setEchoMode(QLineEdit::Password);
     password.setPlaceholderText("Master password");
     password.setAccessibleName("Master password");
@@ -1074,27 +1230,53 @@ private:
     move.setObjectName("move");
     edit.setObjectName("edit");
     resolve.setObjectName("resolve");
-#ifdef MP_SHARED_STYLE
     smallthingz::useFlatTabs(&tabs);
     smallthingz::useSlimBars(tree, "vault");
-#endif
-    auto gate = new QHBoxLayout;
-    gate->addWidget(&password);
-    gate->addWidget(&confirmation);
-    gate->addWidget(&enter);
-    root->addLayout(gate);
-    root->addWidget(&search);
-    root->addWidget(&tree, 1);
-    auto row = new QHBoxLayout;
-    row->addWidget(&add);
-    row->addWidget(&addLogin);
-    row->addWidget(&addCard);
-    row->addWidget(&addIdentity);
-    row->addWidget(&edit);
-    row->addWidget(&move);
-    row->addStretch();
-    row->addWidget(&resolve);
-    root->addLayout(row);
+    auto gate = new QVBoxLayout(&gatePanel);
+    auto form = new QWidget;
+    form->setMaximumWidth(420);
+    auto formLayout = new QVBoxLayout(form);
+    gateTitle.setAlignment(Qt::AlignCenter);
+    auto titleFont = gateTitle.font(); titleFont.setPointSizeF(titleFont.pointSizeF()*1.35);
+    titleFont.setBold(true); gateTitle.setFont(titleFont);
+    formLayout->addWidget(&gateTitle);
+    formLayout->addSpacing(12);
+    formLayout->addWidget(&password);
+    formLayout->addWidget(&confirmation);
+    formLayout->addWidget(&enter);
+    gate->addStretch();
+    gate->addWidget(form, 0, Qt::AlignHCenter);
+    gate->addStretch();
+    root->addWidget(&gatePanel, 1);
+    auto layout = new QHBoxLayout(&vaultPanel);
+    auto splitter = new QSplitter;
+    auto nav = new QWidget; auto navLayout = new QVBoxLayout(nav);
+    navLayout->addWidget(&tabs); navLayout->addWidget(&kinds);
+    navLayout->addSpacing(12); navLayout->addWidget(&addLogin);
+    navLayout->addWidget(&add); navLayout->addWidget(&addCard);
+    navLayout->addWidget(&addIdentity); navLayout->addStretch();
+    auto list = new QWidget; auto listLayout = new QVBoxLayout(list);
+    listLayout->addWidget(&search); listLayout->addWidget(&tree, 1);
+    auto detail = new QWidget; auto detailLayout = new QVBoxLayout(detail);
+    for (auto *label : {&detailTitle,&detailInfo,&revealed}) {
+      label->setTextFormat(Qt::PlainText); label->setWordWrap(true);
+      label->setTextInteractionFlags(Qt::NoTextInteraction);
+      detailLayout->addWidget(label);
+    }
+    detailTitle.setFont(titleFont);
+    view.setObjectName("details"); reveal.setObjectName("revealPassword");
+    copy.setObjectName("copyPassword");
+    detailLayout->addWidget(&view); detailLayout->addWidget(&edit);
+    detailLayout->addWidget(&reveal); detailLayout->addWidget(&copy);
+    detailLayout->addWidget(&move); detailLayout->addStretch();
+    auto scroll = new QScrollArea; scroll->setWidgetResizable(true);
+    scroll->setWidget(detail);
+    splitter->addWidget(nav); splitter->addWidget(list); splitter->addWidget(scroll);
+    splitter->setSizes({160,330,330});
+    splitter->setStretchFactor(1, 1); splitter->setStretchFactor(2, 1);
+    layout->addWidget(splitter);
+    root->addWidget(&vaultPanel, 1);
+    root->addWidget(&resolve);
     status.setText(
         unsafe ? "Unsafe or incomplete vault storage. Access disabled."
         : requiresUnlock ? "Vault locked"
@@ -1102,7 +1284,7 @@ private:
     status.setWordWrap(true);
     status.setTextFormat(Qt::PlainText);
     root->addWidget(&status);
-    root->addWidget(new QLabel("Central sync unavailable"));
+
     connect(&enter, &QPushButton::clicked, this, [this] {
       const bool unlock = created || requiresUnlock;
       const bool match =
@@ -1119,13 +1301,15 @@ private:
       request(unlock ? MYPASS_UNLOCK : MYPASS_CREATE, std::move(b));
     });
     connect(&password, &QLineEdit::returnPressed, &enter, &QPushButton::click);
+    connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) { if (state != Qt::ApplicationActive) hideReveal(); });
     connect(&lock, &QPushButton::clicked, this, [this] { seal(); });
     connect(&tabs, &QTabBar::currentChanged, this, [this] {
       if (active && !busy && !recovering())
         reload();
     });
     connect(&tree, &QTreeWidget::currentItemChanged, this,
-            [this] { controls(); });
+            [this] { showDetail(); controls(); });
+    connect(&kinds, &QComboBox::currentIndexChanged, this, [this] { filter(); });
     connect(&search, &QLineEdit::textChanged, this, [this] { filter(); });
     connect(&add, &QPushButton::clicked, this, [this] { editNote(true); });
     connect(&addLogin, &QPushButton::clicked, this, [this] {
@@ -1140,10 +1324,11 @@ private:
       SupplementalData identity(SupplementalKind::Identity);
       editSupplemental(true, identity);
     });
-    connect(&edit, &QPushButton::clicked, this, [this] {
-      if (index() >= 0)
-        request(MYPASS_READ_LOCAL, reference(rows.at(index()).ref));
-    });
+    connect(&edit, &QPushButton::clicked, this, [this] { readSelected(ReadIntent::Edit); });
+    connect(&view, &QPushButton::clicked, this, [this] { readSelected(ReadIntent::View); });
+    connect(&reveal, &QPushButton::clicked, this, [this] { readSelected(ReadIntent::Reveal); });
+    connect(&copy, &QPushButton::clicked, this, [this] { readSelected(ReadIntent::Copy); });
+    connect(&tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *, int) { readSelected(ReadIntent::View); });
     connect(&move, &QPushButton::clicked, this, [this] {
       if (index() >= 0)
         request(tabs.currentIndex() ? MYPASS_RESTORE : MYPASS_DELETE,
@@ -1164,6 +1349,7 @@ private:
         search.setFocus();
     });
     controls();
+    password.setFocus();
   }
 
 public:

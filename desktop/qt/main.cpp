@@ -1,4 +1,4 @@
-#include "window.hpp"
+#include "vault_shell.hpp"
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #ifndef MYPASS_PEER_APPROVED
@@ -18,54 +18,9 @@ int main(int argc, char **argv) {
   app.setDesktopFileName("org.smallthingz.MyPass");
   app.setWindowIcon(QIcon::fromTheme("org.smallthingz.MyPass"));
 
-#ifdef MP_SHARED_STYLE
-  app.setStyle(new smallthingz::SharpMenuStyle);
-#endif
-  QWidget shell;
-  shell.setWindowTitle("MyPass");
-  auto *layout = new QVBoxLayout(&shell);
-  auto *selector = new QComboBox;
-  selector->setAccessibleName("Vault");
-  selector->addItems({"Personal", "Work"});
-  selector->setPlaceholderText("Select a vault");
-  selector->setCurrentIndex(-1);
-  layout->addWidget(selector);
-  auto *stack = new QStackedWidget;
-  stack->addWidget(
-      new QLabel("Select Personal or Work to unlock or create a local vault."));
-  layout->addWidget(stack);
-  std::array<mp::Window *, 2> views{};
-  int selected = -1;
-  QObject::connect(
-      selector, &QComboBox::currentIndexChanged, &shell, [&](int next) {
-        if (next < 0 || next >= 2 || next == selected)
-          return;
-        if (selected >= 0) {
-          auto old = views[selected];
-          old->deactivate();
-          if (!old->canSwitch()) {
-            QSignalBlocker block(selector);
-            selector->setCurrentIndex(selected);
-            return;
-          }
-        }
-        if (!views[next]) {
-          views[next] = new mp::Window(
-              std::make_unique<mp::VaultDir>(next ? "work" : "personal"));
-          views[next]->switchState = [&, next](bool unlocked) {
-            if (selected == next)
-              selector->setEnabled(unlocked);
-          };
-          stack->addWidget(views[next]);
-        }
-        selected = next;
-        stack->setCurrentWidget(views[next]);
-      });
-  auto clear = [&] {
-    for (auto *view : views)
-      if (view)
-        view->deactivate();
-  };
+  smallthingz::DesktopUi ui(app);
+  mp::VaultShell shell;
+  auto clear = [&] { shell.deactivate(); };
   QObject::connect(&app, &QGuiApplication::applicationStateChanged, &shell,
                    [&](Qt::ApplicationState state) {
                      if (state != Qt::ApplicationActive)
@@ -77,11 +32,10 @@ int main(int argc, char **argv) {
       &app, &QGuiApplication::commitDataRequest, &shell,
       [&](QSessionManager &) { clear(); }, Qt::DirectConnection);
 #endif
-  shell.resize(740, 510);
+  shell.resize(1000, 660);
   shell.show();
   int status = app.exec();
   clear();
-  QObject::disconnect(selector, nullptr, &shell, nullptr);
   QObject::disconnect(&app, nullptr, &shell, nullptr);
   return status;
 }

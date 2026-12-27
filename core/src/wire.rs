@@ -13,7 +13,7 @@ pub fn now() -> u64 {
 }
 
 pub enum Op {
-    Create(Secret), Unlock(Secret), List(View), Read(ItemRef),
+    Create(Secret), Unlock(Secret), List(View), Read(ItemRef), Preview(View, usize),
     Edit(Change), Receipt(Id), Backup(PathBuf), Migrate(Secret, PathBuf),
 }
 pub struct Request {
@@ -84,6 +84,11 @@ impl Request {
                 let destination = path(&p[n+2..])?;
                 Op::Migrate(Zeroizing::new(p[2..n+2].to_vec()), destination)
             }
+            13 | 14 if p.len() == 4 => {
+                let offset = u32::from_le_bytes(p.try_into().map_err(|_| Error::Invalid)?) as usize;
+                if offset > crate::history::LIMIT { return Err(Error::Invalid); }
+                Op::Preview(if b[42] == 13 { View::Live } else { View::Trash }, offset)
+            }
             _ => return Err(Error::Invalid),
         };
         Ok(Self { id: request, durable, expected, deadline, op })
@@ -99,6 +104,37 @@ pub fn summaries(values: Vec<Summary>) -> Secret {
         b.extend_from_slice(&s.deleted.unwrap_or(0).to_le_bytes());
     }
     b
+}
+// Only local human-readable list metadata, never complete item records.
+// Bounded pages fit the existing reply ABI even at maximum field lengths.
+pub const PREVIEW_PAGE: usize = 128;
+const PREVIEW_ROW_MAX: usize = 41 + 1 + 6 + 512 + 1024 + 2048;
+const _: () = assert!(8 + PREVIEW_PAGE * PREVIEW_ROW_MAX + 36 <= MAX_REPLY);
+pub fn previews(values: Vec<(Summary, &Item)>, offset: usize) -> Result<Secret> {
+    if offset > values.len() || values.len() > crate::history::LIMIT { return Err(Error::Invalid); }
+    let mut b = Zeroizing::new(Vec::with_capacity(8 + (values.len() - offset).min(PREVIEW_PAGE) * PREVIEW_ROW_MAX));
+    b.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    b.extend_from_slice(&(offset as u32).to_le_bytes());
+    for (s, item) in values.into_iter().skip(offset).take(PREVIEW_PAGE) {
+        b.extend_from_slice(&s.item.id);
+        b.extend_from_slice(&s.item.revision);
+        b.push((s.deleted.is_some() as u8) | ((s.conflict as u8) << 1));
+        b.extend_from_slice(&s.deleted.unwrap_or(0).to_le_bytes());
+        let (kind, title, username, origin): (u8, &str, &str, &str) = match item {
+            Item::Login { title, username, origin, .. } => (1, title, username, origin),
+            Item::SecureNote { title, .. } => (2, title, "", ""),
+            Item::Card { title, .. } => (3, title, "", ""),
+            Item::Identity { title, .. } => (4, title, "", ""),
+            _ => (0, "", "", ""),
+        };
+        b.push(kind);
+        for (field, limit) in [(title, 512), (username, 1024), (origin, 2048)] {
+            if field.len() > limit { return Err(Error::Invalid); }
+            b.extend_from_slice(&(field.len() as u16).to_le_bytes());
+            b.extend_from_slice(field.as_bytes());
+        }
+    }
+    Ok(b)
 }
 pub fn receipt(r: Option<Receipt>) -> Secret {
     let mut b = Zeroizing::new(Vec::with_capacity(49));
@@ -126,6 +162,45 @@ pub fn local_copy(item: &Item) -> Result<Secret> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_frames_are_bounded_and_never_serialize_secret_fields() {
+        let login = Item::Login {title:"Human title".into(), username:"User name".into(),
+            origin:"https://example.invalid".into(), password:"SYNTHETIC_SECRET".into()};
+        let note = Item::SecureNote {title:"Note title".into(),body:"SYNTHETIC_BODY".into()};
+        let card = Item::Card {title:"Card title".into(),holder:"SYNTHETIC_HOLDER".into(),
+            number:"0000000000000000".into(), expiry_month:1,expiry_year:2030,cvv:"123".into()};
+        let identity = Item::Identity {title:"Identity title".into(),name:"SYNTHETIC_NAME".into(),
+            email:"SYNTHETIC_EMAIL".into(),phone:"SYNTHETIC_PHONE".into(),address:"SYNTHETIC_ADDRESS".into()};
+        let totp = Item::Totp {title:"SYNTHETIC_TOTP_TITLE".into(),issuer:"Issuer".into(),
+            account:"Account".into(),secret_base32:"JBSWY3DPEHPK3PXP".into(),algorithm:"SHA1".into(),digits:6,period:30};
+        let summary = |n: u16| Summary { item: ItemRef { id: {
+            let mut x = [1;16]; x[..2].copy_from_slice(&n.to_be_bytes()); x
+        }, revision:[2;16]}, deleted:None, conflict:false };
+        let mut values: Vec<_> = (0..128).map(|n| (summary(n), &login)).collect();
+        for (i, item) in [&note,&card,&identity,&totp].into_iter().enumerate() {
+            values.push((summary(128+i as u16),item));
+        }
+        let page = previews(values.clone(),0).unwrap();
+        assert_eq!(&page[..8], &[132,0,0,0,0,0,0,0]);
+        assert!(page.windows(11).any(|w| w == b"Human title"));
+        assert!(!page.windows(16).any(|w| w == b"SYNTHETIC_SECRET"));
+        let second = previews(values.clone(),128).unwrap();
+        assert_eq!(&second[..8], &[132,0,0,0,128,0,0,0]);
+        assert!(!second.windows(9).any(|w| w == b"SYNTHETIC"));
+        assert!(!second.windows(16).any(|w| w == b"0000000000000000"));
+        assert!(previews(values.clone(),133).is_err());
+        assert_eq!(previews(values,132).unwrap().len(),8);
+        let mut frame = vec![1;63];
+        frame[..2].copy_from_slice(&[2,0]);
+        frame[34..42].copy_from_slice(&(now()+10000).to_le_bytes());
+        frame[42] = 13; frame[43..59].fill(0);
+        frame[59..].copy_from_slice(&128u32.to_le_bytes());
+        assert!(matches!(Request::parse(&frame).unwrap().op,Op::Preview(View::Live,128)));
+        frame[42] = 14;
+        assert!(matches!(Request::parse(&frame).unwrap().op,Op::Preview(View::Trash,128)));
+        frame[59..].copy_from_slice(&12289u32.to_le_bytes());
+        assert!(Request::parse(&frame).is_err());
+    }
     #[test]
     fn framing() {
         let mut b = vec![1;59];

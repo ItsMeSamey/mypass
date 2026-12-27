@@ -1,0 +1,13 @@
+[Unit]
+Description=MyPass local vault locator socket (no credential access)
+
+[Socket]
+ListenStream=%t/mypass/registry.sock
+FileDescriptorName=registry
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+Service=mypass.service
+
+[Install]
+WantedBy=sockets.target

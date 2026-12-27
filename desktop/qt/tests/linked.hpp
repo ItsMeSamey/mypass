@@ -241,12 +241,12 @@ inline bool uiTest(Window &w) {
   auto ids = [&] {
     QSet<QString> result;
     for (int i = 0; i < tree->topLevelItemCount(); ++i)
-      result.insert(tree->topLevelItem(i)->text(0));
+      result.insert(tree->topLevelItem(i)->data(0, Qt::UserRole + 1).toString());
     return result;
   };
   auto find = [&](const QString &id) -> QTreeWidgetItem * {
     for (int i = 0; i < tree->topLevelItemCount(); ++i)
-      if (tree->topLevelItem(i)->text(0) == id)
+      if (tree->topLevelItem(i)->data(0, Qt::UserRole + 1).toString() == id)
         return tree->topLevelItem(i);
     return nullptr;
   };
@@ -282,6 +282,12 @@ inline bool uiTest(Window &w) {
       title->setText("Synthetic login");
       site->setText("https://example.invalid");
       user->setText(name);
+      auto generate = dialog->findChild<QPushButton *>("generatePassword");
+      if (!generate) { dialog->reject(); return; }
+      generate->click();
+      if (pass->text().size() != 24 || pass->echoMode() != QLineEdit::Password) {
+        dialog->reject(); return;
+      }
       pass->setText(secret);
       const bool masked = pass->echoMode() == QLineEdit::Password &&
                           !shownText->isVisible() && shownText->text().isEmpty();
@@ -321,6 +327,18 @@ inline bool uiTest(Window &w) {
   CHECK(revealed);
   CHECK(first != second && !initial.contains(first) &&
         !initial.contains(second) && ids().size() == 3);
+  CHECK(find(first)->text(0) == "Synthetic login" && find(second)->text(0) == "Synthetic login");
+  CHECK(find(first)->text(2) == "synthetic-one" && find(second)->text(2) == "synthetic-two");
+  auto search = w.findChild<QLineEdit *>("searchVault");
+  auto types = w.findChild<QComboBox *>("types");
+  CHECK(search && types);
+  search->setText("synthetic-one");
+  CHECK(!find(first)->isHidden() && find(second)->isHidden());
+  search->clear();
+  types->setCurrentIndex(1);
+  CHECK(!find(first)->isHidden() && !find(second)->isHidden());
+  for (const auto &id : initial) CHECK(find(id)->isHidden());
+  types->setCurrentIndex(0);
   bool editedLogin = false, lockRemasked = false;
   auto openLogin = [&](const QString &id, const QString &name,
                        const QString &before, bool lockDuringReveal) {

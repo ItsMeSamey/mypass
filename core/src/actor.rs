@@ -272,6 +272,7 @@ impl Worker<'_> {
                 let engine = self.engine.as_mut().ok_or(Error::Locked)?;
                 match other {
                     Op::List(view) => wire::summaries(engine.history().summaries(view)),
+                    Op::Preview(view, offset) => wire::previews(engine.history().preview_heads(view), offset)?,
                     Op::Read(item) => wire::local_copy(engine.history().reveal(item)?)?,
                     Op::Edit(change) => wire::receipt(Some(engine.change(self.path,r.durable,change,fence)?)),
                     Op::Receipt(id) => wire::receipt(engine.receipt(self.path,id)?),
@@ -307,8 +308,8 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let id = r.id;
         let deadline = r.deadline;
         let skip = s.canceled || r.expected != s.session || deadline <= wire::now();
-        let needs_snapshot = matches!(&r.op,Op::Unlock(_) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Receipt(_));
-        let disclosure = matches!(&r.op, Op::Unlock(_) | Op::Read(_) | Op::List(_) | Op::Receipt(_));
+        let needs_snapshot = matches!(&r.op,Op::Unlock(_) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::Receipt(_));
+        let disclosure = matches!(&r.op, Op::Unlock(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::Receipt(_));
         drop(s);
         let result = if skip { Err(Error::Canceled) } else {
             w.execute(r, || shared.fence(generation,deadline))

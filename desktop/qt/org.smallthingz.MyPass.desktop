@@ -2,7 +2,7 @@
 Type=Application
 Name=MyPass
 GenericName=Local Vault
-Comment=Manage secure notes in a local encrypted vault
+Comment=Manage passwords and other entries in local encrypted vaults
 Exec=/usr/bin/mypass
 TryExec=/usr/bin/mypass
 Icon=org.smallthingz.MyPass

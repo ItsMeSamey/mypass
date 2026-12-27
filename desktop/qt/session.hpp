@@ -1,6 +1,7 @@
 #pragma once
 #include <QByteArray>
 #include <QList>
+#include <QStringDecoder>
 #include <QThread>
 #include <QUuid>
 #include <QtEndian>
@@ -46,7 +47,7 @@ struct Answer {
   int status = MYPASS_INVALID;
   // Only an unadmitted request or an exact completed prepublication denial.
   bool definitelyNotCommitted = false;
-  Id durable{}, target{}, queried{}, readItem{}, readRevision{};
+  Id durable{}, target{}, queried{}, readItem{}, readRevision{}, verifiedOrigin{};
   quint64 deadline = 0;
   Buffer payload;
 };
@@ -57,6 +58,8 @@ struct Row {
   Ref ref;
   bool trashed, conflict;
   quint64 deleted;
+  quint8 kind = 0;
+  QString title, username, origin;
 };
 inline Id readId(const char *p) {
   Id id;
@@ -88,6 +91,51 @@ inline QByteArray reference(Ref r) {
   QByteArray b(reinterpret_cast<const char *>(r.id.data()), 16);
   b.append(reinterpret_cast<const char *>(r.revision.data()), 16);
   return b;
+}
+inline QByteArray previewOffset(quint32 offset) {
+  QByteArray result(4, Qt::Uninitialized);
+  qToLittleEndian<quint32>(offset, result.data());
+  return result;
+}
+inline bool parsePreview(const QByteArray &b, bool trash, quint32 offset,
+                         quint32 &total, QList<Row> &rows) {
+  if (b.size() < 8 || b.size() > MYPASS_LOCAL_MAX_REQUEST) return false;
+  const auto n = qFromLittleEndian<quint32>(b.constData());
+  if (n > 12288 || offset > n || qFromLittleEndian<quint32>(b.constData()+4) != offset ||
+      rows.size() != offset || (offset && n != total)) return false;
+  qsizetype pos = 8;
+  QList<Row> next;
+  for (quint32 i = offset; i < n && i - offset < 128; ++i) {
+    if (b.size() - pos < 42) return false;
+    QList<Row> one;
+    if (!parseList(b.mid(pos, 41), trash, one) || one.size() != 1) return false;
+    auto row = one.takeFirst();
+    row.kind = quint8(b[pos+41]); pos += 42;
+    const Row *previous = !next.isEmpty() ? &next.last() :
+                          !rows.isEmpty() ? &rows.last() : nullptr;
+    if (row.kind > 4 || (previous &&
+        (previous->ref.id > row.ref.id ||
+         (previous->ref.id == row.ref.id && previous->ref.revision >= row.ref.revision)))) return false;
+    const int limits[]{512,1024,2048};
+    QString *fields[]{&row.title,&row.username,&row.origin};
+    for (int f=0; f<3; ++f) {
+      if (b.size()-pos < 2) return false;
+      const auto len = qFromLittleEndian<quint16>(b.constData()+pos); pos += 2;
+      if (len > limits[f] || b.size()-pos < len) return false;
+      QStringDecoder decoder(QStringDecoder::Utf8);
+      *fields[f] = decoder(QByteArrayView(b.constData()+pos,len));
+      if (decoder.hasError()) return false;
+      pos += len;
+    }
+    if ((row.kind == 0 && !row.title.isEmpty()) ||
+        (row.kind != 0 && row.title.trimmed().isEmpty()) ||
+        (row.kind != 1 && (!row.username.isEmpty() || !row.origin.isEmpty()))) return false;
+    next.append(std::move(row));
+  }
+  if (pos != b.size()) return false;
+  total = n;
+  rows.append(next);
+  return true;
 }
 struct Lease {
   Id id{};
@@ -181,6 +229,8 @@ public:
     case MYPASS_UNLOCK:
     case MYPASS_LIVE:
     case MYPASS_TRASH:
+    case MYPASS_PREVIEW_LIVE:
+    case MYPASS_PREVIEW_TRASH:
     case MYPASS_READ_LOCAL:
     case MYPASS_RECONCILE:
       break;
@@ -320,6 +370,7 @@ public:
       return a;
     const bool promote = op == MYPASS_CREATE || op == MYPASS_UNLOCK;
     const bool disclosure = op == MYPASS_LIVE || op == MYPASS_TRASH ||
+                            op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
                             op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE;
     // Rust Reply.deadline is nonzero only for promotion or successful
     // disclosure. Keep exact nonpromotion COMMITTED receipts after a clock

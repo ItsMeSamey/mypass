@@ -300,7 +300,7 @@ impl History {
         Ok(&rev.record.item)
     }
 
-    pub(crate) fn summaries(&self, view: View) -> Vec<Summary> {
+    pub(crate) fn preview_heads(&self, view: View) -> Vec<(Summary, &Item)> {
         let parents: HashSet<_> = self.revisions.iter().filter_map(|r| r.parent).collect();
         let mut counts = HashMap::new();
         let mut out = Vec::new();
@@ -308,15 +308,19 @@ impl History {
             if !parents.contains(&r.revision) {
                 *counts.entry(r.record.id).or_insert(0usize) += 1;
                 if r.record.deleted.is_some() == (view == View::Trash) {
-                    out.push(Summary { item: r.reference(), deleted: r.record.deleted, conflict: false });
+                    out.push((Summary { item: r.reference(), deleted: r.record.deleted, conflict: false }, &r.record.item));
                 }
             }
         }
-        for s in &mut out {
+        for (s, _) in &mut out {
             s.conflict = counts[&s.item.id] > 1;
         }
-        out.sort_unstable_by_key(|s| s.item);
+        out.sort_unstable_by_key(|(s, _)| s.item);
         out
+    }
+
+    pub(crate) fn summaries(&self, view: View) -> Vec<Summary> {
+        self.preview_heads(view).into_iter().map(|(s, _)| s).collect()
     }
 
     /// Reusing a request is idempotent only for the same action, base and data.

@@ -92,6 +92,13 @@ int32_t mypass_local_v2_submit(const uint8_t *c, const uint8_t *b, size_t n) {
     else
       promotion = token();
     break;
+  case MYPASS_PREVIEW_LIVE:
+    REQUIRE(n == 63 && qFromLittleEndian<quint32>(b + 59) == 0);
+    ++f.lists;
+    data = previewOffset(1) + previewOffset(0) + asBytes(f.item) + asBytes(f.revision) + QByteArray(9, 0);
+    data.append(char(2));
+    data.append(QByteArray("\x04\x00Note\x00\x00\x00\x00", 10));
+    break;
   case MYPASS_LIVE:
     ++f.lists;
     data = asBytes(f.item) + asBytes(f.revision) + QByteArray(9, 0);
@@ -357,6 +364,7 @@ static void deadlineReceipts() {
 }
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
+  smallthingz::DesktopUi uiTheme(app);
   REQUIRE(app.platformName() == "offscreen");
   for (int code : {MYPASS_CONFLICT, MYPASS_IO, MYPASS_UNCERTAIN}) {
     Scenario f(code);

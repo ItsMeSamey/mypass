@@ -76,6 +76,14 @@ inline Presence descend(Fd &fd, const QByteArray &name, bool create,
 } // namespace local
 // One fixed slot per controller. Only the core creates or modifies the vault.
 // A companion creation operation ID is a lookup key, never proof by itself.
+inline bool validSlot(const QByteArray &slot) {
+  if (slot == "personal" || slot == "work") return true;
+  if (!slot.startsWith("vault-") || slot.size() != 38) return false;
+  if (slot.mid(6) == QByteArray(32, '0')) return false;
+  for (char c : slot.mid(6))
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  return true;
+}
 class VaultDir {
   QByteArray base, slot;
   local::Fd pinned, coordinator;
@@ -84,7 +92,7 @@ class VaultDir {
   Presence walk(local::Fd &fd, bool create) const {
     if (base.isEmpty() || !base.startsWith('/') || base.contains('\0') ||
         base.size() > 4000 || !base.isValidUtf8() ||
-        (slot != "personal" && slot != "work") || getuid() != geteuid() ||
+        !validSlot(slot) || getuid() != geteuid() ||
         geteuid() == 0)
       return Presence::Unsafe;
     const auto parts = base.mid(1).split('/');
