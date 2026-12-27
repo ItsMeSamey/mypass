@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.util.AtomicFile
 import java.io.File
 import java.io.RandomAccessFile
@@ -13,14 +14,15 @@ import kotlin.concurrent.thread
 class ProbeControl : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        if (action !in setOf("dev.mypass.ARM", "dev.mypass.STATUS", "dev.mypass.CLEAR")) return
+        if (action !in sessionActions && action !in setOf("dev.mypass.ARM", "dev.mypass.STATUS", "dev.mypass.CLEAR")) return
         val app = context.applicationContext
         val ordered = isOrderedBroadcast
         val reply = goAsync()
         thread {
             try {
                 val result = runCatching {
-                    if (action == "dev.mypass.STATUS") status(app)
+                    if (action in sessionActions) checkSession(app,action)
+                    else if (action == "dev.mypass.STATUS") status(app)
                     else locked(app) {
                         val arm = action == "dev.mypass.ARM"
                         save(app, "OFF")
@@ -39,6 +41,58 @@ class ProbeControl : BroadcastReceiver() {
 
     companion object {
         private const val FIXTURE = "MyPass probe fixture only"
+        private val sessionActions = setOf("dev.mypass.SESSION_SAVE","dev.mypass.SESSION_RESTORE",
+            "dev.mypass.SESSION_LOCK","dev.mypass.SESSION_EXPIRE","dev.mypass.SESSION_CLEAR")
+
+        // Fixed input and isolated storage. No access to the vault or the live activity.
+        @Synchronized private fun checkSession(app: Context, action: String): String {
+            var result = "ERROR"
+            LoginSession.probe(app) { probe ->
+                val session = ScreenSession.fixture(app,probe)
+                if (action == "dev.mypass.SESSION_CLEAR") {
+                    session.clear(disable = true)
+                    check(!session.saved)
+                    result = "CLEARED"
+                    return@probe
+                }
+                if (!session.interactive) { result = "LOCKED"; return@probe }
+                if (!session.available()) { result = "UNAVAILABLE"; return@probe }
+                val pass = FIXTURE.toCharArray()
+                fun matches(): Boolean {
+                    val restored = session.restore()
+                    return try { restored.contentEquals(pass) } finally { restored.fill('\u0000') }
+                }
+                try {
+                    when (action) {
+                        "dev.mypass.SESSION_SAVE", "dev.mypass.SESSION_EXPIRE" -> {
+                            session.clear(disable = true)
+                            val short = action == "dev.mypass.SESSION_EXPIRE"
+                            val deadline = SystemClock.elapsedRealtime() + if (short) 2000 else SessionWindow.HOUR
+                            check(session.save(session.seal(pass,deadline),deadline))
+                            check(matches() && !session.enabled)
+                            if (short) {
+                                SystemClock.sleep((deadline-SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                                check(SystemClock.elapsedRealtime() >= deadline && runCatching { matches() }.isFailure)
+                                session.clear(disable = true)
+                                result = "EXPIRED"
+                            } else result = "SAVED"
+                        }
+                        "dev.mypass.SESSION_RESTORE" -> {
+                            check(matches())
+                            result = "RESTORED"
+                        }
+                        "dev.mypass.SESSION_LOCK" -> {
+                            check(matches())
+                            session.clear()
+                            check(!session.saved && runCatching { matches() }.isFailure)
+                            result = "REVOKED"
+                        }
+                    }
+                } finally { pass.fill('\u0000') }
+            }
+            return result
+        }
+
         private fun state(app: Context) = AtomicFile(File(app.noBackupFilesDir, "probe.state"))
         private fun save(app: Context, value: String) {
             val file = state(app)

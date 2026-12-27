@@ -29,6 +29,23 @@ class SessionWindowTest {
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(sdk=[35])
 class SessionRestartTest {
+    @Test fun sessionProbeClearCannotRevokePersonalSession() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        val personal = app.getSharedPreferences("screen-session",0)
+        val fixture = app.getSharedPreferences("probe-screen",0)
+        personal.edit().putString("personal.screen","synthetic").putLong("deadline",123L).commit()
+        fixture.edit().putString("probe.screen","other").putLong("deadline",500L).commit()
+        LoginSession.probe(app) {
+            val isolated = ScreenSession.fixture(app,it)
+            assertTrue(isolated.saved)
+            assertEquals(500L,isolated.deadline)
+            isolated.clear(disable = true)
+            assertFalse(isolated.saved)
+        }
+        assertEquals("synthetic",personal.getString("personal.screen",null))
+        assertEquals(123L,personal.getLong("deadline",0))
+    }
+
     @Test fun sealedDataSurvivesFreshInstanceButNotChangedLockNonceOrDeadline() {
         val app = org.robolectric.RuntimeEnvironment.getApplication()
         fun fresh() = ScreenSession(app,LoginSession(app))

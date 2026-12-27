@@ -28,9 +28,15 @@ internal object SessionWindow {
 }
 
 /** The provider's volatile secret and the device-unlocked Keystore key are both required. */
-internal class ScreenSession(private val context: Context, private val session: LoginSession) {
-    private val prefs = context.getSharedPreferences("screen-session", Context.MODE_PRIVATE)
-    private val alias = "personal.screen"
+internal class ScreenSession private constructor(private val context: Context, private val session: LoginSession,
+    diagnostic: Boolean) {
+    constructor(context: Context, session: LoginSession) : this(context,session,false)
+    private val prefs = context.getSharedPreferences(if (diagnostic) "probe-screen" else "screen-session", Context.MODE_PRIVATE)
+    private val alias = if (diagnostic) "probe.screen" else "personal.screen"
+
+    companion object {
+        fun fixture(context: Context, session: LoginSession) = ScreenSession(context,session,true)
+    }
     private val keyguard = context.getSystemService(KeyguardManager::class.java)
     private val power = context.getSystemService(PowerManager::class.java)
     val interactive get() = keyguard?.isDeviceSecure == true && !keyguard.isDeviceLocked &&
