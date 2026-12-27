@@ -362,12 +362,16 @@ class MainActivity : Activity() {
             if (!busy) { hide(); run() }
         }.apply {
             filterTouchesWhenObscured = true
-            bind(value, true, colors.buttonPalette)
+            val palette = colors.buttonPalette
+            bind(value, true, if (primary) palette.copy(accent = colors.onSurface, onAccent = colors.surface) else palette)
         }
         controls.add(button)
         val params = if (group === page) LinearLayout.LayoutParams(-1, -2)
             else LinearLayout.LayoutParams(0, -2, 1f)
-        group.addView(NativeButtonTouchTarget(button), params)
+        if (primary && group === page) {
+            button.minimumHeight = dp(48)
+            group.addView(button, params.apply { height = dp(48) })
+        } else group.addView(NativeButtonTouchTarget(button), params)
         return button
     }
 
@@ -477,7 +481,7 @@ class MainActivity : Activity() {
         page.addView(design.paragraph(this, "MyPass", HEADLINE_MEDIUM).apply {
             isAccessibilityHeading = true
         }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, dp(8), 0, dp(20)) })
-        if (create) label("Create a personal vault", TITLE_MEDIUM)
+        label("Personal vault", TITLE_MEDIUM)
         val panel = form()
         val password = field("Master password", sensitive = true, panel = panel)
         password.requestFocus()
@@ -529,7 +533,7 @@ class MainActivity : Activity() {
             }
             unlock(password.takeChars(), true)
         }
-        action(if (create) "Create" else "Unlock", true) { submit() }
+        action(if (create) "Create vault" else "Unlock", true) { submit() }
         if (!create && biometrics.enabled) {
             fun prompt() {
                 if (busy || !foreground) return
@@ -716,7 +720,8 @@ class MainActivity : Activity() {
             if (initial != letter) {
                 initial = letter
                 marker.removeAllViews()
-                NativeDetailCardMarker(context, appearance.typography[TITLE_MEDIUM], density, fonts, markerText = letter).also {
+                NativeDetailCardMarker(context, appearance.typography[TITLE_MEDIUM], density, fonts,
+                    appearance.detailCards.copy(markerRadiusDp = 0f), markerText = letter).also {
                     it.bind(colors)
                     marker.addView(it.view, -1, -1)
                 }

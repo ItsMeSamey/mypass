@@ -559,7 +559,7 @@ class Window final : public QWidget {
     const bool populated = active && !rows.isEmpty();
     rail->setVisible(populated && wide);
     kinds.setVisible(populated && !wide);
-    vaultName.setVisible((active && (wide || !populated)) || recoveryOnly);
+    vaultName.setVisible((active && (wide || (!populated && width() >= 550))) || recoveryOnly);
   }
   void resizeEvent(QResizeEvent *e) override { QWidget::resizeEvent(e); adapt(); }
   QSplitter *entries=nullptr;
@@ -714,8 +714,8 @@ class Window final : public QWidget {
     const int i = index();
     const bool selected = i >= 0 && i < rows.size() && !rows.at(i).conflict;
     gatePanel.setVisible(gate);
-    vaultPanel.setVisible(active);
-    heading->setVisible(active || recoveryOnly);
+    vaultPanel.parentWidget()->setVisible(active);
+    heading->parentWidget()->setVisible(active || recoveryOnly);
     tabs.setVisible(active);
     kinds.setVisible(active);
     const bool empty = rows.isEmpty();
@@ -733,7 +733,8 @@ class Window final : public QWidget {
     otherTypes->setEnabled(ready && !trash);
     centerSpace->changeSize(0,0,QSizePolicy::Minimum,empty?QSizePolicy::Expanding:QSizePolicy::Fixed);
     bottomSpace->changeSize(0,0,QSizePolicy::Minimum,empty?QSizePolicy::Expanding:QSizePolicy::Fixed);
-    creationRow->setAlignment(empty?Qt::AlignCenter:Qt::Alignment{});
+    creationRow->setStretch(0, empty ? 1 : 0);
+    creationRow->setStretch(creationRow->count()-1, empty ? 1 : 0);
     creationRow->parentWidget()->layout()->invalidate();
     const bool unlock = created || requiresUnlock;
     gateTitle.setText(vaultName.text());
@@ -916,6 +917,7 @@ class Window final : public QWidget {
     QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     layout.addRow(&buttons);
     smallthingz::compactForm(layout);
+    dialog.setMaximumWidth(qMax(640,dialog.fontMetrics().averageCharWidth()*78));
     connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     QShortcut lockEditor(QKeySequence("Ctrl+L"), &dialog);
@@ -991,7 +993,7 @@ class Window final : public QWidget {
     reveal.setAutoRepeat(false);
     passwordRow->addWidget(&secret, 1);
     passwordRow->addWidget(&reveal);
-    layout.addRow("&Password", passwordRow);
+    layout.addRow("Password", passwordRow);
     QSpinBox length; length.setRange(16,64); length.setValue(24);
     QPushButton generate("Generate");
     generate.setIcon(glyph("view-refresh"));
@@ -1047,6 +1049,7 @@ class Window final : public QWidget {
     QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     layout.addRow(&buttons);
     smallthingz::compactForm(layout);
+    dialog.setMaximumWidth(qMax(640,dialog.fontMetrics().averageCharWidth()*78));
     LoginData accepted, displayed;
     displayed.title = title.text();
     displayed.origin = origin.text();
@@ -1189,12 +1192,12 @@ class Window final : public QWidget {
     layout.addRow("&Title", &title);
     if (card) {
       layout.addRow("&Cardholder", &holder);
-      secretRow("Card &number", number, revealNumber);
+      secretRow("Card number", number, revealNumber);
       auto *expiry = new QHBoxLayout;
       expiry->addWidget(&month);
       expiry->addWidget(&year);
-      layout.addRow("&Expiry month / year", expiry);
-      secretRow("Security &code (optional)", cvv, revealCvv);
+      layout.addRow("Expiry month / year", expiry);
+      secretRow("Security code (optional)", cvv, revealCvv);
       layout.addRow(&revealed);
     } else {
       layout.addRow("&Name", &name);
@@ -1209,6 +1212,7 @@ class Window final : public QWidget {
     QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     layout.addRow(&buttons);
     smallthingz::compactForm(layout);
+    dialog.setMaximumWidth(qMax(640,dialog.fontMetrics().averageCharWidth()*78));
     SupplementalData accepted(original.kind), displayed(original.kind);
     displayed.title = title.text();
     if (card) {
@@ -1307,7 +1311,7 @@ class Window final : public QWidget {
     auto *keyRow=new QHBoxLayout;QPushButton clearKey("Clear key");
     clearKey.setObjectName("clearTotpSeed");clearKey.setAutoDefault(false);
     keyRow->addWidget(&seed,1);keyRow->addWidget(&clearKey);
-    layout.addRow("&Setup key",keyRow);
+    layout.addRow("Setup key",keyRow);
     layout.addRow("&Algorithm",&algorithm);layout.addRow("&Digits",&digits);
     layout.addRow("&Period",&period);
     QLabel warning;warning.setTextFormat(Qt::PlainText);warning.setWordWrap(true);layout.addRow(&warning);
@@ -1315,6 +1319,7 @@ class Window final : public QWidget {
     buttons.button(QDialogButtonBox::Save)->setText(fresh?"Save authenticator":"Replace authenticator");
     layout.addRow(&buttons);
     smallthingz::compactForm(layout);
+    dialog.setMaximumWidth(qMax(640,dialog.fontMetrics().averageCharWidth()*78));
     Buffer accepted;bool accepting=false;
     auto clearSeed=[&]{seed.clearInput();};
     auto syncSave=[&]{
@@ -1956,6 +1961,7 @@ private:
     auto nameFont = font(); nameFont.setBold(true);
     nameFont.setPointSizeF(nameFont.pointSizeF()*1.4);
     vaultName.setFont(nameFont);
+    vaultName.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
     auto brand = new QLabel;
     brand->setPixmap(glyph("vault").pixmap(24));
     bar->addWidget(brand);
@@ -2002,7 +2008,21 @@ private:
     settings->setPopupMode(QToolButton::InstantPopup);
     bar->addWidget(settings);
     bar->addWidget(&lock);
-    root->addWidget(heading);
+    // Stretch the gutters, not the controls. Margins would raise the window minimum.
+    auto column = [&](QWidget *content, int stretch) {
+      auto line = new QHBoxLayout;
+      line->setSpacing(0);
+      content->setMaximumWidth(qMax(1280,fontMetrics().averageCharWidth()*156));
+      line->addStretch();
+      line->addWidget(content,1);
+      line->addStretch();
+      // Hidden layouts keep their stretch factor. Hide the owning widget as a unit.
+      auto outer = new QWidget;
+      outer->setLayout(line);
+      line->setContentsMargins(0,0,0,0);
+      root->addWidget(outer,stretch);
+    };
+    column(heading,0);
     tabs.addTab(glyph("view-grid"),"All items");
     tabs.addTab(glyph("edit-delete"),"Trash");
     tabs.setShape(QTabBar::RoundedNorth);
@@ -2137,9 +2157,11 @@ private:
     listLayout->addWidget(emptyMark,0,Qt::AlignCenter);
     listLayout->addWidget(emptyTitle,0,Qt::AlignCenter);
     auto actions = creationRow = new QHBoxLayout;
+    actions->addStretch();
     actions->addWidget(&search,1);
     addLogin.setText("New login");
-    addLogin.setMinimumSize(105,unit+16);
+    addLogin.setFixedWidth(qMax(116,addLogin.fontMetrics().horizontalAdvance(addLogin.text())+40));
+    addLogin.setMinimumHeight(unit+16);
     addLogin.setShortcut(QKeySequence::New);
     addLogin.setToolTip("New login (Ctrl+N)");
     addLogin.setProperty("smallthingzPrimary",true);
@@ -2157,7 +2179,7 @@ private:
     otherTypes->setMenu(menu);
     otherTypes->setPopupMode(QToolButton::InstantPopup);
     actions->addWidget(otherTypes);
-    actions->setAlignment(Qt::AlignCenter);
+    actions->addStretch();
     listLayout->addLayout(actions);
     entries = new QSplitter;
     entries->setChildrenCollapsible(false);
@@ -2258,7 +2280,8 @@ private:
     listLayout->addWidget(entries,1);
     bottomSpace = new QSpacerItem(0,0);
     listLayout->addItem(bottomSpace);
-    root->addWidget(&vaultPanel, 1);
+    // Keep the toolbar, navigation and details on the same column grid.
+    column(&vaultPanel,1);
     root->addWidget(&resolve);
     status.setText(
         unsafe ? "Unsafe or incomplete vault storage. Access disabled."

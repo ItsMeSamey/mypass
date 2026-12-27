@@ -57,6 +57,7 @@ inline bool onboardingTest(const QString &root) {
     auto *first = shell.fixtureWindow()->findChild<QLineEdit *>("password");
     ONBOARD_CHECK(first && first->isVisible() && shell.fixtureWindow()->isCreating());
     QCoreApplication::processEvents();
+    ONBOARD_CHECK(qAbs(first->mapTo(&shell,first->rect().center()).y()-shell.rect().center().y()) < shell.height()/5);
     ONBOARD_CHECK(qAbs(first->mapTo(&shell, first->rect().center()).x()-shell.rect().center().x())<4);
     ONBOARD_CHECK(shell.fixtureSlot()=="personal" && VaultDir("personal").inspect()==Presence::Absent);
     ONBOARD_CHECK(enter(shell.fixtureWindow(),true));
@@ -70,6 +71,19 @@ inline bool onboardingTest(const QString &root) {
     ONBOARD_CHECK(settings && !settings->isVisible() && pw && pw->isVisible());
     w->fixtureHelperDir(root);
     ONBOARD_CHECK(enter(w,false));
+    auto *login = w->findChild<QPushButton *>("newLogin");
+    ONBOARD_CHECK(login && login->isVisible());
+    const QSize initial = shell.size();
+    for (int width : {480, 960, 2560, 520}) {
+      shell.resize(width, 540);
+      QCoreApplication::processEvents();
+      ONBOARD_CHECK(login->width() <= login->fontMetrics().horizontalAdvance(login->text()) + 128);
+      ONBOARD_CHECK(qAbs(login->mapTo(w,login->rect().center()).x()-w->rect().center().x()) < 65);
+      ONBOARD_CHECK(shell.width() <= width + 10);
+    }
+    shell.resize(initial);
+    QCoreApplication::processEvents();
+
     auto *sync = settings->menu()->findChild<QAction *>("syncPasswords");
     ONBOARD_CHECK(sync && sync->isCheckable() && !sync->isChecked());
     auto denied = [&] {
