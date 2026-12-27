@@ -12,7 +12,7 @@ mod linux {
             fd::{AsRawFd, FromRawFd, RawFd},
             unix::{
                 ffi::OsStrExt,
-                fs::MetadataExt,
+                fs::{FileTypeExt, MetadataExt},
                 net::{UnixListener, UnixStream},
             },
         },
@@ -27,8 +27,12 @@ mod linux {
     // Bounds alone do not authenticate ciphertext; the core must unlock it.
     const MIN_VAULT_FILE: u64 = 65;
     const MAX_VAULT_FILE: u64 = 20 * 1024 * 1024 + 64;
-    const MAX_WIRE: usize = 128;
+    const MAX_PATH: usize = 4000;
+    const MAX_WIRE: usize = MAX_PATH * 2 + 128;
+    const MAX_RESPONSE: usize = 16 * 1024;
     const IO_DEADLINE: Duration = Duration::from_millis(750);
+    // Include a cold systemd activation, still below the GUI's 3s timeout.
+    const CLIENT_DEADLINE: Duration = Duration::from_secs(2);
     const IDLE_EXIT: Duration = Duration::from_secs(15);
     const MAX_CLIENTS: usize = 128;
     const STATE: &str = "selection-v1.json";
@@ -125,26 +129,24 @@ mod linux {
             .ok_or_else(invalid)?;
         Ok(PathBuf::from(home).join(".local/share"))
     }
-    fn root_at(base: &Path) -> io::Result<Option<File>> {
-        let bytes = base.as_os_str().as_bytes();
-        if !base.is_absolute()
-            || bytes.len() > 4000
-            || !base.as_os_str().to_str().is_some_and(|s| !s.is_empty())
-        {
+    fn normalized_path(path: &Path) -> io::Result<&[u8]> {
+        let mut bytes = path.as_os_str().as_bytes();
+        if !path.is_absolute() || bytes.len() > MAX_PATH || path.as_os_str().to_str().is_none() {
             return Err(invalid());
         }
-        // reject paths with traversal or ambiguous separators, consistently with VaultDir
-        let parts = bytes.strip_prefix(b"/").ok_or_else(invalid)?;
-        let mut parts = parts;
-        while let Some(without) = parts.strip_suffix(b"/") {
-            parts = without;
+        while bytes.len() > 1 && bytes.ends_with(b"/") {
+            bytes = &bytes[..bytes.len() - 1];
         }
-        if parts
+        if bytes[1..]
             .split(|b| *b == b'/')
-            .any(|p| p.is_empty() || p == b"." || p == b"..")
+            .any(|p| p.is_empty() || p == b"." || p == b".." || p.contains(&0))
         {
             return Err(invalid());
         }
+        Ok(bytes)
+    }
+    fn walk_private_base(base: &Path, strict: bool) -> io::Result<Option<File>> {
+        normalized_path(base)?;
         let mut dir = open_root()?;
         if !trusted_dir(&dir.metadata()?, false) {
             return Err(invalid());
@@ -159,9 +161,16 @@ mod linux {
                 Err(e) => return Err(e),
             };
         }
-        if dir.metadata()?.uid() != uid() {
+        let meta = dir.metadata()?;
+        if meta.uid() != uid() || (strict && !trusted_dir(&meta, true)) {
             return Err(invalid());
         }
+        Ok(Some(dir))
+    }
+    fn root_at(base: &Path) -> io::Result<Option<File>> {
+        let Some(dir) = walk_private_base(base, false)? else {
+            return Ok(None);
+        };
         match directory_at(&dir, OsStr::new("mypass"), true) {
             Ok(root) => Ok(Some(root)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -600,19 +609,33 @@ mod linux {
             _ => Err(invalid()),
         }
     }
-    fn parse_wire(bytes: &[u8]) -> io::Result<Request> {
+    fn wire_request(base: &Path, request: &Request) -> io::Result<String> {
+        let base = hex(normalized_path(base)?);
+        Ok(match request {
+            Request::List => format!("BASE {base} LIST\n"),
+            Request::Select(locator) => {
+                format!("BASE {base} SELECT {} {}\n", locator.slot, locator.origin)
+            }
+        })
+    }
+    fn parse_wire(bytes: &[u8], base: &Path) -> io::Result<Request> {
         let s = std::str::from_utf8(bytes)
             .map_err(|_| invalid())?
             .strip_suffix('\n')
             .ok_or_else(invalid)?;
-        if s == "LIST" {
-            return Ok(Request::List);
+        let mut fields = s.split(' ');
+        // The socket-activated user manager and GUI may have different XDG
+        // environments. Never silently enumerate/write a different data root.
+        if fields.next() != Some("BASE")
+            || fields.next() != Some(hex(normalized_path(base)?).as_str())
+        {
+            return Err(invalid());
         }
-        let fields: Vec<_> = s.split(' ').collect();
-        if let ["SELECT", slot, origin] = fields.as_slice() {
-            return parse(&["select", slot, origin]);
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some("LIST"), None, None, None) => Ok(Request::List),
+            (Some("SELECT"), Some(slot), Some(origin), None) => parse(&["select", slot, origin]),
+            _ => Err(invalid()),
         }
-        Err(invalid())
     }
     fn same_user(stream: &UnixStream) -> bool {
         let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
@@ -629,7 +652,7 @@ mod linux {
         ok && len as usize == std::mem::size_of::<libc::ucred>()
             && unsafe { cred.assume_init() }.uid == uid()
     }
-    fn read_wire(stream: &mut UnixStream) -> io::Result<Request> {
+    fn read_wire(stream: &mut UnixStream, base: &Path) -> io::Result<Request> {
         let deadline = Instant::now() + IO_DEADLINE;
         let mut data = [0u8; MAX_WIRE];
         let mut len = 0;
@@ -650,7 +673,7 @@ mod linux {
                 if pos + 1 != len {
                     return Err(invalid());
                 }
-                return parse_wire(&data[..len]);
+                return parse_wire(&data[..len], base);
             }
         }
     }
@@ -669,7 +692,7 @@ mod linux {
         {
             return;
         }
-        let response = read_wire(&mut stream).and_then(|req| snapshot(base, req));
+        let response = read_wire(&mut stream, base).and_then(|req| snapshot(base, req));
         match response {
             Ok(s) => {
                 let _ = write_json(&mut stream, &s);
@@ -731,6 +754,195 @@ mod linux {
         }
         Ok(())
     }
+    struct Endpoint {
+        path: PathBuf,
+        socket: File,
+    }
+    fn socket_endpoint(runtime: &Path) -> io::Result<Option<Endpoint>> {
+        // XDG_RUNTIME_DIR must be an existing trusted runtime directory.
+        // Missing configuration/directory is not proof the service is absent.
+        let runtime_dir = walk_private_base(runtime, true)?.ok_or_else(invalid)?;
+        let parent = match directory_at(&runtime_dir, OsStr::new("mypass"), true) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let socket = match open_at(&parent, OsStr::new("registry.sock"), libc::O_PATH, 0) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let meta = socket.metadata()?;
+        if !meta.file_type().is_socket()
+            || meta.uid() != uid()
+            || meta.nlink() != 1
+            || meta.mode() & 0o7777 != 0o600
+        {
+            return Err(invalid());
+        }
+        Ok(Some(Endpoint {
+            path: runtime.join("mypass/registry.sock"),
+            socket,
+        }))
+    }
+    fn connect_bounded(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+            return Err(invalid());
+        }
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+            *dst = *src as libc::c_char;
+        }
+        let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
+            as libc::socklen_t;
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        if unsafe { libc::connect(fd, (&addr as *const libc::sockaddr_un).cast(), len) } != 0 {
+            let error = io::Error::last_os_error();
+            // A full Unix backlog can return EAGAIN; fail unavailable, never
+            // guess a local fallback while an activation endpoint exists.
+            if error.raw_os_error() != Some(libc::EINPROGRESS) {
+                return Err(error);
+            }
+            loop {
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(invalid)?;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let result = unsafe {
+                    libc::poll(
+                        &mut pfd,
+                        1,
+                        left.as_millis().max(1).min(i32::MAX as u128) as i32,
+                    )
+                };
+                if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if result <= 0 || pfd.revents & libc::POLLOUT == 0 {
+                    return Err(invalid());
+                }
+                let mut err = 0i32;
+                let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+                if unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut err as *mut i32).cast(),
+                        &mut len,
+                    )
+                } != 0
+                    || len as usize != std::mem::size_of::<i32>()
+                    || err != 0
+                {
+                    return Err(invalid());
+                }
+                break;
+            }
+        }
+        stream.set_nonblocking(false)?;
+        Ok(stream)
+    }
+    fn validate_snapshot(response: &Snapshot, request: &Request) -> io::Result<()> {
+        if response.vaults.len() > MAX_VAULTS
+            || response
+                .vaults
+                .iter()
+                .any(|v| !valid_slot(&v.slot) || !valid_origin(&v.origin))
+            || response.vaults.windows(2).any(|v| v[0].slot >= v[1].slot)
+            || response
+                .selected
+                .as_ref()
+                .is_some_and(|slot| !response.vaults.iter().any(|v| &v.slot == slot))
+            || (response.remembered_unavailable && response.selected.is_some())
+        {
+            return Err(invalid());
+        }
+        if let Request::Select(locator) = request {
+            if response.selected.as_deref() != Some(locator.slot.as_str())
+                || !response.vaults.contains(locator)
+                || response.remembered_unavailable
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+    fn remote_snapshot(base: &Path, request: &Request) -> io::Result<Option<Snapshot>> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(invalid)?;
+        let Some(endpoint) = socket_endpoint(&runtime)? else {
+            return Ok(None);
+        };
+        let deadline = Instant::now() + CLIENT_DEADLINE;
+        let mut stream = connect_bounded(&endpoint.path, deadline)?;
+        let current = socket_endpoint(&runtime)?.ok_or_else(invalid)?;
+        if !same_user(&stream)
+            || !same_inode(&endpoint.socket.metadata()?, &current.socket.metadata()?)
+        {
+            return Err(invalid());
+        }
+        let message = wire_request(base, request)?;
+        let mut sent = 0;
+        while sent < message.len() {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(invalid)?;
+            if left.is_zero() {
+                return Err(invalid());
+            }
+            stream.set_write_timeout(Some(left))?;
+            match stream.write(&message.as_bytes()[sent..]) {
+                Ok(0) => return Err(invalid()),
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(invalid)?;
+            if left.is_zero() {
+                return Err(invalid());
+            }
+            stream.set_read_timeout(Some(left))?;
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if reply.len() + n > MAX_RESPONSE {
+                return Err(invalid());
+            }
+            reply.extend_from_slice(&chunk[..n]);
+        }
+        if reply.last() != Some(&b'\n') || reply[..reply.len() - 1].contains(&b'\n') {
+            return Err(invalid());
+        }
+        let result: Snapshot = serde_json::from_slice(&reply).map_err(io::Error::other)?;
+        validate_snapshot(&result, request)?;
+        Ok(Some(result))
+    }
     fn activated_listener() -> io::Result<UnixListener> {
         // systemd provides precisely one listening descriptor starting at fd 3.
         if std::env::var("LISTEN_PID")
@@ -780,22 +992,8 @@ mod linux {
         }
         let listener = unsafe { UnixListener::from_raw_fd(fd) };
         let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(invalid)?);
-        if !runtime.is_absolute() || !trusted_dir(&std::fs::symlink_metadata(&runtime)?, true) {
-            return Err(invalid());
-        }
-        let expected = runtime.join("mypass/registry.sock");
-        let addr = listener.local_addr()?;
-        if addr.as_pathname() != Some(expected.as_path()) {
-            return Err(invalid());
-        }
-        // Socket directory must be private; filesystem symlinks are never trusted.
-        let parent = expected.parent().ok_or_else(invalid)?;
-        if !trusted_dir(&std::fs::symlink_metadata(parent)?, true) {
-            return Err(invalid());
-        }
-        use std::os::unix::fs::FileTypeExt;
-        let meta = std::fs::symlink_metadata(expected)?;
-        if !meta.file_type().is_socket() || meta.uid() != uid() || meta.mode() & 0o7777 != 0o600 {
+        let endpoint = socket_endpoint(&runtime)?.ok_or_else(invalid)?;
+        if listener.local_addr()?.as_pathname() != Some(endpoint.path.as_path()) {
             return Err(invalid());
         }
         Ok(listener)
@@ -827,7 +1025,14 @@ mod linux {
             return serve(activated_listener()?, &base, IDLE_EXIT);
         }
         let req = parse(&args)?;
-        write_json(io::stdout().lock(), &snapshot(&base, req)?)
+        normalized_path(&base)?;
+        // Local one-shot only if the private activation endpoint is absent.
+        // Wrong permissions, peer, path, reply or timeout fail closed.
+        let result = match remote_snapshot(&base, &req)? {
+            Some(snapshot) => snapshot,
+            None => snapshot(&base, req)?,
+        };
+        write_json(io::stdout().lock(), &result)
     }
     pub(crate) fn main() {
         if run().is_err() {
@@ -991,14 +1196,23 @@ mod linux {
             client
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
-            client.write_all(b"LIST\n").unwrap();
+            client
+                .write_all(wire_request(b, &Request::List).unwrap().as_bytes())
+                .unwrap();
             let mut reply = Vec::new();
             client.read_to_end(&mut reply).unwrap();
             let s: Snapshot = serde_json::from_slice(&reply).unwrap();
             assert_eq!(s.selected.as_deref(), Some("personal"));
             assert_eq!(s.vaults[0].origin, hex(&[7u8; 16]));
             assert!(!b.join("mypass").join(STATE).exists());
-            let command = format!("SELECT personal {}\n", hex(&[7u8; 16]));
+            let command = wire_request(
+                b,
+                &Request::Select(Locator {
+                    slot: "personal".into(),
+                    origin: hex(&[7u8; 16]),
+                }),
+            )
+            .unwrap();
             let mut client = UnixStream::connect(&socket).unwrap();
             client
                 .set_read_timeout(Some(Duration::from_secs(2)))
