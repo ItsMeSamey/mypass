@@ -3,6 +3,8 @@ package dev.mypass
 import android.app.KeyguardManager
 import android.content.Context
 import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties.*
 import android.util.Base64
@@ -13,6 +15,17 @@ import javax.crypto.SecretKey
 import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+
+/** The clock and mode are authenticated. A restart cannot extend a saved session. */
+internal object SessionWindow {
+    const val HOUR = 3_600_000L
+    fun deadline(now: Long, untilLock: Boolean) = if (untilLock) Long.MAX_VALUE else now + HOUR
+    fun aad(expires: Long, boot: Int, untilLock: Boolean, now: Long): ByteArray {
+        check(boot >= 0 && now >= 0 && expires > now)
+        check(if (untilLock) expires == Long.MAX_VALUE else expires - now <= HOUR)
+        return ByteBuffer.allocate(12).putInt(boot).putLong(expires).array()
+    }
+}
 
 /** The provider's volatile secret and the device-unlocked Keystore key are both required. */
 internal class ScreenSession(private val context: Context, private val session: LoginSession) {
@@ -28,14 +41,23 @@ internal class ScreenSession(private val context: Context, private val session: 
     val saved get() = prefs.contains(alias)
     fun available() = interactive && runCatching { session.deviceSecret().fill(0) }.isSuccess
 
-    fun save(blob: ByteArray?) {
-        if (blob == null || !interactive) return
-        prefs.edit().remove("setup").putBoolean("enabled", true).putString(alias, Base64.encodeToString(blob, Base64.NO_WRAP)).apply()
+    val deadline get() = prefs.getLong("deadline", 0L)
+    private fun binding(expires: Long, untilLock: Boolean) = SessionWindow.aad(expires,
+        Settings.Global.getInt(context.contentResolver,Settings.Global.BOOT_COUNT,-1),
+        untilLock,SystemClock.elapsedRealtime())
+
+    fun save(blob: ByteArray, expires: Long): Boolean {
+        if (!interactive || expires <= SystemClock.elapsedRealtime()) return false
+        val edit = prefs.edit().putLong("deadline",expires)
+        if (expires == Long.MAX_VALUE) edit.remove("setup").putBoolean("enabled", true)
+        val stored = edit.putString(alias, Base64.encodeToString(blob, Base64.NO_WRAP)).commit()
+        if (!stored) clear()
+        return stored
     }
 
     fun clear(disable: Boolean = false) {
         if (!saved && !disable) return
-        prefs.edit().remove(alias).apply { if (disable) remove("enabled").remove("setup") }.commit()
+        prefs.edit().remove(alias).remove("deadline").apply { if (disable) remove("enabled").remove("setup") }.commit()
         runCatching { keyStore().deleteEntry(alias) }
     }
 
@@ -47,15 +69,17 @@ internal class ScreenSession(private val context: Context, private val session: 
         generateKey()
     }
 
-    private fun crypt(data: ByteArray, key: SecretKey, seal: Boolean): ByteArray {
+    private fun crypt(data: ByteArray, key: SecretKey, seal: Boolean, aad: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         if (seal) {
             cipher.init(Cipher.ENCRYPT_MODE, key)
             require(cipher.iv.size == 12)
+            cipher.updateAAD(aad)
             return cipher.iv + cipher.doFinal(data)
         }
         require(data.size > 28)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, data, 0, 12))
+        cipher.updateAAD(aad)
         return cipher.doFinal(data, 12, data.size - 12)
     }
 
@@ -65,23 +89,26 @@ internal class ScreenSession(private val context: Context, private val session: 
         return try { SecretKeySpec(secret, "AES") } finally { secret.fill(0) }
     }
 
-    fun seal(pass: CharArray): ByteArray {
+    fun seal(pass: CharArray, expires: Long): ByteArray {
+        val aad = binding(expires,expires == Long.MAX_VALUE)
         val key = volatileKey()
         val data = ByteArray(pass.size * 2)
         return try {
             ByteBuffer.wrap(data).asCharBuffer().put(pass)
-            crypt(crypt(data, key, true), generate(), true)
+            crypt(crypt(data, key, true,aad), generate(), true,aad)
         } finally { data.fill(0) }
     }
 
     fun restore(): CharArray {
-        check(enabled && saved)
+        check(saved)
+        val expires = deadline
+        val aad = binding(expires,enabled)
         val key = volatileKey()
         val blob = Base64.decode(prefs.getString(alias, null), Base64.NO_WRAP)
-        val inner = crypt(blob, keyStore().getKey(alias, null) as SecretKey, false)
-        val data = crypt(inner, key, false)
+        val inner = crypt(blob, keyStore().getKey(alias, null) as SecretKey, false,aad)
+        val data = crypt(inner, key, false,aad)
         return try {
-            check(interactive)
+            check(interactive && expires == deadline && expires > SystemClock.elapsedRealtime())
             CharArray(data.size / 2).also { ByteBuffer.wrap(data).asCharBuffer().get(it) }
         } finally { data.fill(0) }
     }

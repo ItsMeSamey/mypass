@@ -47,7 +47,7 @@ class MainActivity : Activity() {
     private val screenSession by lazy { ScreenSession(applicationContext, session) }
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_OFF && (screenSession.enabled || stayUnlocked)) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF && (unlocked || busy || screenSession.saved)) {
                 retire()
                 if (foreground) gate(false)
             }
@@ -128,13 +128,13 @@ class MainActivity : Activity() {
             root.visibility = View.VISIBLE
             return
         }
-        if (unlocked && stayUnlocked) {
+        if (unlocked && screenSession.saved) {
             val token = epoch
             worker.execute {
                 val valid = runCatching { screenSession.restore().fill('\u0000') }.isSuccess
                 timer.post {
                     if (token != epoch || !foreground) return@post
-                    if (!valid || !screenSession.interactive) lockNow()
+                    if (!valid || !screenSession.interactive || SystemClock.elapsedRealtime() >= expires) lockNow()
                     else if (syncPrefs.getBoolean("pending", false)) PasswordsChanged.onChange?.invoke()
                     root.visibility = View.VISIBLE
                 }
@@ -150,17 +150,16 @@ class MainActivity : Activity() {
     }
 
     private fun resetTimeout() {
-        if (stayUnlocked) return
-        val hour = 3_600_000L
-        expires = SystemClock.elapsedRealtime() + hour
+        val now = SystemClock.elapsedRealtime()
+        expires = if (screenSession.saved) screenSession.deadline else now + SessionWindow.HOUR
         timer.removeCallbacks(timeout)
-        timer.postDelayed(timeout, hour)
+        if (!stayUnlocked) timer.postDelayed(timeout, expires - now)
     }
 
     override fun onUserInteraction() {
         super.onUserInteraction()
         if (foreground && unlocked && !stayUnlocked) {
-            if (SystemClock.elapsedRealtime() >= expires) lockNow() else resetTimeout()
+            if (SystemClock.elapsedRealtime() >= expires) lockNow() else if (!screenSession.saved) resetTimeout()
         }
     }
 
@@ -447,7 +446,7 @@ class MainActivity : Activity() {
     private fun checkVault() {
         screen(center = true)
         val account = pairedAccount()
-        stayUnlocked = screenSession.saved
+        val restoring = screenSession.saved
         runTask("Cannot open vault storage. Reopen MyPass.", job = {
             val exists = session.exists()
             val rows = if (exists && screenSession.saved) runCatching {
@@ -455,12 +454,14 @@ class MainActivity : Activity() {
             }.getOrNull() else null
             exists to rows
         }) { (exists, rows) ->
-            if (rows == null || !screenSession.interactive) {
-                if (stayUnlocked) { session.lock(); screenSession.clear() }
+            if (rows == null || !screenSession.interactive || screenSession.deadline <= SystemClock.elapsedRealtime()) {
+                if (restoring || rows != null) { session.lock(); screenSession.clear() }
                 stayUnlocked = false
                 gate(!exists)
             } else {
                 unlocked = true
+                stayUnlocked = screenSession.enabled
+                resetTimeout()
                 sessionAccount = account
                 afterChange(rows)
             }
@@ -496,7 +497,6 @@ class MainActivity : Activity() {
             val token = epoch
             confirm?.text?.clear()
             val untilLock = screenSession.enabled || (manual && screenSession.pendingSetup)
-            stayUnlocked = untilLock
             runTask(if (create) "Check storage and try again." else "Check your master password.", pass, {
                 val selected = pairedAccount()
                 check(epoch == token)
@@ -506,22 +506,22 @@ class MainActivity : Activity() {
                     check(epoch == token)
                 }
                 val enroll = manual && biometrics.automatic && !biometrics.enabled
-                val rows = session.unlock(if (untilLock || enroll) pass.copyOf() else pass, create && selected == null, selected)
+                val rows = session.unlock(pass.copyOf(), create && selected == null, selected)
                 if (enroll && token == epoch) biometrics.enroll(pass)
-                val blob = if (untilLock) runCatching { screenSession.seal(pass) }.getOrNull() else null
-                Triple(rows, selected, blob)
-            }) { (rows, selected, blob) ->
+                val deadline = SessionWindow.deadline(SystemClock.elapsedRealtime(),untilLock)
+                val blob = runCatching { screenSession.seal(pass,deadline) }.getOrNull()
+                Triple(rows, selected, blob to deadline)
+            }) { (rows, selected, envelope) ->
+                val (blob, deadline) = envelope
+                if (blob != null && !screenSession.interactive) { lockNow(); return@runTask }
+                val saved = blob != null && screenSession.save(blob,deadline)
                 unlocked = true
-                stayUnlocked = blob != null
+                stayUnlocked = saved && untilLock
                 resetTimeout()
-                if (blob != null) {
-                    if (!screenSession.interactive) { lockNow(); return@runTask }
-                    screenSession.save(blob)
-                }
                 sessionAccount = selected
                 if (selected != null) syncPrefs.edit().putString("account", selected).apply()
                 afterChange(rows)
-                if (untilLock && blob == null) notice = "Open Centeral to keep MyPass unlocked."
+                if (untilLock && !saved) notice = "Open Centeral to keep MyPass unlocked."
             }
         }
         fun submit() {
