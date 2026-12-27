@@ -15,7 +15,16 @@ internal data class LoginRow(val id: String, val title: String, val origin: Stri
 }
 
 /** Calls run on one worker. lock() may be called from the UI thread. */
-internal class LoginSession(context: Context) {
+internal class LoginSession private constructor(context: Context, private val probe: File?) {
+    constructor(context: Context) : this(context, null)
+
+    companion object {
+        fun probe(context: Context, task: (LoginSession) -> Unit) {
+            val dir = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "probe-").toFile()
+            val session = LoginSession(context, dir)
+            try { task(session) } finally { session.lock(); dir.deleteRecursively() }
+        }
+    }
     private val app = context.applicationContext
     private val owner = AtomicReference<Process?>()
     private val channel = AtomicReference<ParcelFileDescriptor?>()
@@ -23,7 +32,7 @@ internal class LoginSession(context: Context) {
     private val uri = Uri.parse("content://$endpoint.passwords")
     private val accountId = Regex("[0-9a-f]{64}")
     private lateinit var reader: BufferedReader
-    fun exists() = File(app.noBackupFilesDir, "personal.mypass").exists()
+    fun exists() = File(probe ?: app.noBackupFilesDir, "personal.mypass").exists()
 
     fun lock() {
         owner.getAndSet(null)?.destroyForcibly()
@@ -33,7 +42,7 @@ internal class LoginSession(context: Context) {
     private fun start(): Process {
         check(owner.get() == null)
         val exe = File(app.applicationInfo.nativeLibraryDir, "libmypass.so")
-        val child = ProcessBuilder(exe.path, "--mobile").directory(app.noBackupFilesDir).start()
+        val child = ProcessBuilder(exe.path, "--mobile").directory(probe ?: app.noBackupFilesDir).start()
         if (!owner.compareAndSet(null, child)) {
             child.destroyForcibly()
             error("Vault busy")
@@ -118,7 +127,7 @@ internal class LoginSession(context: Context) {
     fun exchange(account: String): List<LoginRow> {
         val p = checkNotNull(owner.get())
         require(account == account())
-        val file = checkNotNull(app.contentResolver.openFileDescriptor(Uri.withAppendedPath(uri,"sync/$account"), "rw"))
+        val file = checkNotNull(app.contentResolver.openFileDescriptor(Uri.withAppendedPath(uri, if (probe != null) "probe/$account" else "sync/$account"), "rw"))
         channel.set(file)
         var started = false
         try {

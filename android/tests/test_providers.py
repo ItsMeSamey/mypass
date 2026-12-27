@@ -24,7 +24,11 @@ class ProviderManifestTest(unittest.TestCase):
             peer = "com.smallthingz.centeral" + suffix
             self.assertEqual(centeral_names("./queries/package"), [peer])
             self.assertEqual(centeral_names("./uses-permission"), [peer + ".permission.SYNC"])
-            receiver, = [tag for doc in manifests for tag in doc.findall("./application/receiver")]
+            receivers = {tag.get(ANDROID+"name"): tag for doc in manifests for tag in doc.findall("./application/receiver")}
+            control = receivers.pop(".ProbeControl")
+            self.assertEqual(control.get(ANDROID+"permission"), "android.permission.DUMP")
+            self.assertEqual(control.get(ANDROID+"process"), ":probe")
+            receiver, = receivers.values()
             self.assertEqual(receiver.attrib[ANDROID+"name"], "dev.mypass.PasswordsChanged")
             self.assertEqual(receiver.attrib[ANDROID+"permission"], peer+".permission.SYNC")
             self.assertEqual(centeral_names("./application/receiver/intent-filter/action"), [peer+".PASSWORDS_CHANGED"])

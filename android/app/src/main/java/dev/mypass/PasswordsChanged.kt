@@ -13,10 +13,14 @@ internal val Context.syncPrefs get() = getSharedPreferences("centeral", Context.
 class PasswordsChanged : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val peer = context.centeral
-        if (intent.action != "$peer.PASSWORDS_CHANGED" || sentFromPackage != peer ||
+        if (sentFromPackage != peer ||
             sentFromUid < 0 || context.packageManager.checkSignatures(context.applicationInfo.uid,
                 sentFromUid) != PackageManager.SIGNATURE_MATCH) return
-        if (!context.syncPrefs.contains("account")) return
+        if (intent.action == "$peer.PASSWORDS_PROBE") {
+            ProbeControl.wake(context, this)
+            return
+        }
+        if (intent.action != "$peer.PASSWORDS_CHANGED" || !context.syncPrefs.contains("account")) return
         context.syncPrefs.edit().putBoolean("pending", true).apply()
         onChange?.invoke()
     }
