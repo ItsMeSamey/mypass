@@ -113,6 +113,7 @@ class MainActivity : Activity() {
     }
 
     private fun clear() {
+        PasswordsChanged.onChange = null
         hide()
         secrets.forEach { it.text.clear() }
         secrets.clear()
@@ -229,7 +230,14 @@ class MainActivity : Activity() {
         val password = field("Master password", sensitive = true)
         password.requestFocus()
         val confirm = if (create) field("Confirm master password", sensitive = true) else null
-        status.text = message
+        if (create) syncPrefs.edit().clear().apply()
+        val linked = syncPrefs.getString("account", null)
+        status.text = message.ifEmpty {
+            if (linked != null && syncPrefs.getBoolean("pending", false)) "Unlock to sync pending changes." else ""
+        }
+        if (linked != null) PasswordsChanged.onChange = {
+            if (!busy) status.text = "Unlock to sync pending changes."
+        }
         fun submit() {
             if (busy) return
             if (password.length() == 0) { password.error = "Enter a master password"; return }
@@ -240,7 +248,7 @@ class MainActivity : Activity() {
             confirm?.text?.clear()
             val pass = password.takeChars()
             runTask(if (create) "Could not create vault." else "Could not unlock vault.", pass,
-                { session.unlock(pass, create) }) { unlocked = true; showRows(it) }
+                { session.unlock(pass, create, linked) }) { unlocked = true; afterChange(it) }
         }
         action(if (create) "Create vault" else "Unlock vault", true) { submit() }
         (confirm ?: password).apply {
@@ -250,6 +258,13 @@ class MainActivity : Activity() {
             }
         }
         if (create) return
+        if (linked != null) {
+            action("Turn off automatic sync") {
+                syncPrefs.edit().clear().apply()
+                gate(false, "Automatic sync off.")
+            }
+            return
+        }
         val sync = LinearLayout(this).also { page.addView(it, -1, -2) }
         action("Sync passwords via Centeral", group = sync) {
             runTask("Check your Centeral account on this device.", job = { session.account() }) { account ->
@@ -257,21 +272,45 @@ class MainActivity : Activity() {
                 label("Sync login history and Trash with this Centeral account?")
                 label(account, 13)
                 label("Use one vault per device and the same master password on all devices.")
-                action("Confirm sync", true) {
+                label("Automatic sync runs on unlock, after edits and when Centeral reports changes.")
+                fun confirmSync(automatic: Boolean) {
                     if (password.length() == 0) password.error = "Enter your master password"
                     else {
                         val pass = password.takeChars()
                         runTask("Sync incomplete. Check Centeral and your password. Local changes may remain.",
-                            pass, { session.sync(account, pass) }) { gate(false, "Sync finished on this device.") }
+                            pass, { session.sync(account, pass) }) {
+                            if (automatic) syncPrefs.edit().putString("account", account).apply()
+                            gate(false, if (automatic) "Automatic sync on." else "Sync finished on this device.")
+                        }
                     }
                 }
+                action("Enable automatic sync", true) { confirmSync(true) }
+                action("Sync once") { confirmSync(false) }
                 action("Cancel") { gate(false) }
                 back = { gate(false) }
             }
         }
     }
 
-    private fun showRows(rows: List<LoginRow>, trash: Boolean = false, query: String = "") {
+    private fun afterChange(rows: List<LoginRow>, trash: Boolean = false, query: String = "") {
+        val account = syncPrefs.getString("account", null) ?: return showRows(rows, trash, query)
+        syncPrefs.edit().remove("pending").apply()
+        runTask("Sync interrupted. Check Centeral or turn off automatic sync.", job = {
+            try { session.exchange(account) }
+            catch (e: Exception) {
+                if (!session.active()) throw e
+                null
+            }
+        }) { merged ->
+            if (merged != null) showRows(merged, trash, query)
+            else {
+                showRows(rows, trash, query, retry = false)
+                status.text = "Sync pending. Check Centeral and unlock again."
+            }
+        }
+    }
+
+    private fun showRows(rows: List<LoginRow>, trash: Boolean = false, query: String = "", retry: Boolean = true) {
         screen(list = true, previous = { if (trash) showRows(rows) else lockNow() })
         label(if (trash) "Trash" else "Personal vault", 22)
         val bar = LinearLayout(this).also { page.addView(it, -1, -2) }
@@ -322,6 +361,12 @@ class MainActivity : Activity() {
         }
         search.doAfterTextChanged { filter(it.toString()) }
         filter(query)
+        if (!syncPrefs.contains("account")) return
+        // Defer changes while editing, revealing, or viewing details.
+        PasswordsChanged.onChange = {
+            if (!busy) afterChange(rows, trash, search.text.toString())
+        }
+        if (retry && syncPrefs.getBoolean("pending", false)) PasswordsChanged.onChange?.invoke()
     }
 
     private fun detail(row: LoginRow, previous: () -> Unit) {
@@ -332,7 +377,7 @@ class MainActivity : Activity() {
         when {
             row.conflict -> label("Conflicting versions. Editing is disabled.")
             row.deleted -> action("Restore", true) {
-                runTask("Restore failed.", job = { session.restore(row) }) { showRows(it) }
+                runTask("Restore failed.", job = { session.restore(row) }) { afterChange(it) }
             }
             else -> {
                 val value = label("", 18)
@@ -358,7 +403,7 @@ class MainActivity : Activity() {
                 action("Copy password") { read(true) }
                 action("Edit login", true) { edit(row) { detail(row, previous) } }
                 action("Move to Trash") {
-                    runTask("Move failed.", job = { session.trash(row) }) { showRows(it) }
+                    runTask("Move failed.", job = { session.trash(row) }) { afterChange(it) }
                 }
             }
         }
@@ -384,7 +429,7 @@ class MainActivity : Activity() {
                     runTask("Save not confirmed.", pass, {
                         val value = if (row != null && pass.isEmpty()) session.reveal(row) else pass
                         session.save(row, name, site, username, value)
-                    }) { showRows(it) }
+                    }) { afterChange(it) }
                 }
             }
         }

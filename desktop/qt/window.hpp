@@ -2,6 +2,7 @@
 #include "vault_dir.hpp"
 #include <QtWidgets>
 #include <QDate>
+#include <QFileSystemWatcher>
 #include <memory>
 #include <functional>
 #include <optional>
@@ -438,7 +439,11 @@ class Window final : public QWidget {
   const bool createOnly = false;
   Id expectedOrigin{}; // worker only
   bool unsafe = false, recoveryOnly = false, requiresUnlock = false;
-  QTimer idle, codeTimer;
+  QTimer idle, codeTimer, syncWake;
+  QFileSystemWatcher changes;
+  QByteArray linked;
+  bool pendingSync = false;
+  QString syncWarning;
   QElapsedTimer codeElapsed;
   quint64 codeStart=0, codeEnd=0, revealEpoch=0, codeIntentEpoch=0;
   int codeLifetime=0;
@@ -594,6 +599,7 @@ class Window final : public QWidget {
     password.setVisible(gate);
     confirmation.setVisible(gate && directory && !created && !requiresUnlock);
     confirmation.setEnabled(gate && !busy && !failed);
+    sync.setText(linked.isEmpty() ? "Sync passwords via Centeral…" : "Turn off automatic sync");
     sync.setVisible(gate && directory && requiresUnlock && !recovering());
     sync.setEnabled(gate && !busy && !failed && !stop);
     enter.setVisible(gate);
@@ -646,7 +652,8 @@ class Window final : public QWidget {
         ++visible;
     }
     if (active && !busy && !recovering()) {
-      if (rows.isEmpty())
+      if (!syncWarning.isEmpty()) status.setText(syncWarning);
+      else if (rows.isEmpty())
         status.clear();
       else if (!visible)
         status.setText("No matching items.");
@@ -691,6 +698,9 @@ class Window final : public QWidget {
     active = false;
     recoveryOnly = false;
     idle.stop();
+    syncWake.stop();
+    pendingSync = false;
+    syncWarning.clear();
     busy = true;
     controls();
     if (editor)
@@ -1202,6 +1212,12 @@ class Window final : public QWidget {
     request(fresh?MYPASS_INSERT_TOTP:MYPASS_REPLACE_TOTP,std::move(accepted.bytes));
   }
   void receive(int op, Answer &a) {
+    if (op == MYPASS_EXCHANGE && a.status == MYPASS_UNAVAILABLE) {
+      syncWarning = "Sync pending. Check Centeral and unlock again.";
+      busy = false;
+      return reload();
+    }
+    if (op == MYPASS_EXCHANGE) syncWarning.clear();
     // Expiry detected by a rejected code disclosure after releasing its
     // lease does not revoke the authenticated actor. Request a fresh code.
     if (op==MYPASS_TOTP_CODE && a.status==MYPASS_TOO_LATE) {
@@ -1252,6 +1268,7 @@ class Window final : public QWidget {
       }
       active = created = true;
       if (authenticatedVault && a.verifiedOrigin != Id{}) authenticatedVault(a.verifiedOrigin);
+      if (!linked.isEmpty() && op == MYPASS_UNLOCK) return exchange();
       reload();
       return;
     case MYPASS_PREVIEW_LIVE:
@@ -1378,7 +1395,36 @@ class Window final : public QWidget {
     default:
       break;
     }
+    if (!linked.isEmpty() && (op == MYPASS_INSERT || op == MYPASS_REPLACE ||
+        op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_RECONCILE))
+      return exchange();
     reload();
+  }
+  // Runtime files are hints only. The account and every frame are checked anew.
+  void watchProvider() {
+    if (linked.isEmpty()) return;
+    const auto runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (!runtime.startsWith('/')) return;
+    const auto dir = runtime + "/centeral";
+    const auto file = dir + "/passwords-changed";
+    auto target = QFileInfo(file).isFile() ? file : QDir(dir).exists() ? dir : runtime;
+    if (changes.files().contains(target) || changes.directories().contains(target)) return;
+    const auto old = changes.files() + changes.directories();
+    if (!old.isEmpty()) changes.removePaths(old);
+    if (changes.addPath(target) && target == file && active) scheduleExchange();
+  }
+  void scheduleExchange() {
+    if (linked.isEmpty() || !active || stop) return;
+    pendingSync = true;
+    syncWake.start(250);
+  }
+  void exchange() {
+    if (!active || stop || failed || linked.isEmpty() || recovering()) return;
+    if (busy || editor) return scheduleExchange();
+    pendingSync = false;
+    syncWake.stop();
+    hideReveal();
+    request(MYPASS_EXCHANGE);
   }
   QString helperDir = QCoreApplication::applicationDirPath();
 
@@ -1435,7 +1481,14 @@ class Window final : public QWidget {
     controls();
     password.setFocus();
   }
-  void syncPasswords(QString account = {}) {
+  void syncPasswords(QString account = {}, bool automatic = false) {
+    if (!linked.isEmpty()) {
+      if (directory->setAccount(expectedOrigin, {})) {
+        linked.clear();
+        return finishSync("Automatic sync off.");
+      }
+      return finishSync("Could not turn off automatic sync.");
+    }
     auto secret = std::make_shared<Buffer>();
     const bool identify = account.isEmpty();
     if (identify) {
@@ -1456,11 +1509,18 @@ class Window final : public QWidget {
       password.setText({});
     }
     status.setText(identify ? "Checking Centeral account…" : "Syncing passwords…");
-    QMetaObject::invokeMethod(worker, [this, epoch = generation, identify, account, secret]() mutable {
+    QMetaObject::invokeMethod(worker, [this, epoch = generation, identify, account, secret, automatic]() mutable {
       const bool ok = runSync(account, *secret);
       wipe(secret->bytes);
-      QMetaObject::invokeMethod(this, [this, epoch, identify, account, ok] {
+      QMetaObject::invokeMethod(this, [this, epoch, identify, account, ok, automatic] {
         if (epoch != generation) return;
+        if (!identify && ok && automatic) {
+          if (!directory->setAccount(expectedOrigin, account.toLatin1()))
+            return finishSync("Synced once. Could not enable automatic sync.");
+          linked = account.toLatin1();
+          watchProvider();
+          return finishSync("Automatic sync on.");
+        }
         if (!identify)
           return finishSync(ok ? "Sync finished on this device." : "Sync did not finish. Check your master password and Centeral connection. Local changes may have been saved.");
         if (!ok) return finishSync("Could not verify the vault or account. Check Centeral and unlock the vault locally before retrying.");
@@ -1471,12 +1531,15 @@ class Window final : public QWidget {
             "Use the same master password on all devices.", QMessageBox::Cancel, this);
         box->setAttribute(Qt::WA_DeleteOnClose);
         auto accept = box->addButton("Sync passwords", QMessageBox::AcceptRole);
+        auto enable = box->addButton("Enable automatic sync", QMessageBox::ActionRole);
+        box->setInformativeText("Automatic sync runs on unlock, after edits and when Centeral reports changes.");
         box->setDefaultButton(QMessageBox::Cancel);
         editor = box;
-        connect(box, &QDialog::finished, this, [this, epoch, account, box, accept] {
+        connect(box, &QDialog::finished, this, [this, epoch, account, box, accept, enable] {
           editor = nullptr;
           if (generation != epoch) return;
           if (box->clickedButton() == accept) syncPasswords(account);
+          else if (box->clickedButton() == enable) syncPasswords(account, true);
           else finishSync("Sync canceled. Vault locked.");
         });
         box->open();
@@ -1589,7 +1652,20 @@ class Window final : public QWidget {
         reserved = w;
         return true;
       };
-    auto result = core.call(op, data, &stop);
+    Answer result;
+    if (op == MYPASS_UNLOCK && !linked.isEmpty()) {
+      Buffer input;
+      input.bytes.reserve(80 + data.size());
+      input.bytes.append(linked).append(reinterpret_cast<const char *>(expectedOrigin.data()),16).append(data);
+      result = core.call(MYPASS_UNLOCK_LINKED, input.bytes, &stop);
+    } else if (op == MYPASS_EXCHANGE) {
+      QString account;
+      Buffer empty;
+      if (directory->linkedAccount(expectedOrigin) == linked && runSync(account, empty) &&
+          account.toLatin1() == linked && !stop)
+        result = core.call(op, linked, &stop);
+      else result.status = MYPASS_UNAVAILABLE;
+    } else result = core.call(op, data, &stop);
     core.beforeWrite = {};
     if (op == MYPASS_CREATE && result.durable != Id{})
       expectedOrigin = result.durable;
@@ -1661,6 +1737,7 @@ public:
     unsafe = state == Presence::Unsafe || (allowCreate.has_value() &&
              (*allowCreate ? state != Presence::Absent : state != Presence::Existing || origin == Id{}));
     requiresUnlock = state == Presence::Existing;
+    if (requiresUnlock && !unsafe) linked = directory->linkedAccount(origin);
     setup();
   }
   void addVaultActions(QWidget *actions) { gateForm->addWidget(actions); }
@@ -1678,6 +1755,14 @@ public:
 private:
   void setup() {
     setWindowTitle("MyPass");
+    syncWake.setSingleShot(true);
+    connect(&syncWake, &QTimer::timeout, this, [this] { if (pendingSync) exchange(); });
+    connect(&changes, &QFileSystemWatcher::directoryChanged, this, [this] { watchProvider(); });
+    connect(&changes, &QFileSystemWatcher::fileChanged, this, [this] {
+      watchProvider();
+      scheduleExchange();
+    });
+    watchProvider();
     idle.setSingleShot(true);
     idle.setInterval(5 * 60 * 1000);
     connect(&idle, &QTimer::timeout, this, [this] { seal(); });

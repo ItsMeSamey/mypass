@@ -84,6 +84,16 @@ fn session() -> Result<()> {
             .map_err(|_| Error::Io)?;
         return Ok(());
     }
+    // Bind once at unlock. Only the derived account key lives until lock.
+    let sync = if cmd.op == "unlock" && !cmd.account.is_empty() {
+        if cmd.account.len() != 64 || !cmd.account.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Invalid);
+        }
+        let session = key(&cmd.account, cmd.password.as_bytes())?;
+        Some((std::mem::take(&mut cmd.account), session))
+    } else {
+        None
+    };
     drop(cmd);
     loop {
         storage::confirm(&path, &engine.snapshot())?;
@@ -106,6 +116,18 @@ fn session() -> Result<()> {
         loop {
             let mut cmd = read_command(&mut input)?;
             let change = match cmd.op.as_str() {
+                "exchange" => {
+                    let (account, session) = sync.as_ref().ok_or(Error::Invalid)?;
+                    if cmd.account != *account {
+                        return Err(Error::Invalid);
+                    }
+                    storage::confirm(&path, &engine.snapshot())?;
+                    let bytes = exchange_open(&path, account, session, &mut engine, &mut input)?;
+                    out.write_all(&(bytes.len() as u32).to_be_bytes())
+                        .and_then(|_| out.write_all(&bytes))
+                        .map_err(|_| Error::Io)?;
+                    break;
+                }
                 "save" => {
                     let item = Item::Login {
                         title: std::mem::take(&mut cmd.title),

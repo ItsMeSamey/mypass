@@ -1,7 +1,7 @@
 # Maintainer: ItsMeSamey
 pkgname=itsmesamey.mypass
-pkgver=0.3.0
-pkgrel=3
+pkgver=0.1.0
+pkgrel=1
 pkgdesc='Local personal password manager with encrypted Rust vault and Qt desktop'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
@@ -27,7 +27,7 @@ build(){
     export MAKEFLAGS=-j1
     # Resolve the exact locked public graph once, before any compilation.
     cargo metadata --manifest-path core/Cargo.toml --locked --offline --filter-platform x86_64-unknown-linux-gnu --format-version=1 >"$srcdir/mypass-metadata.json" || return 1
-    cargo rustc --manifest-path core/Cargo.toml --release --lib --crate-type cdylib --locked --offline || return 1
+    cargo rustc --features centeral --manifest-path core/Cargo.toml --release --lib --crate-type cdylib --locked --offline || return 1
     cargo build --manifest-path core/Cargo.toml --release --features centeral --bin mypass-sync --bin mypassd --locked --offline || return 1
     local lib="$CARGO_TARGET_DIR/release/libmypass_core.so" digest
     digest=$(sha256sum "$lib"|cut -d ' ' -f1) || return 1

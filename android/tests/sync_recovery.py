@@ -60,6 +60,36 @@ class Recovery(unittest.TestCase):
         reveal=self.call(self.right,OPEN,dict(op="reveal",id=row["id"]))
         self.assertEqual(json.loads(reveal.splitlines()[-1]),[secret])
 
+    def test_unlocked_exchange_after_edits_and_account_binding(self):
+        linked = dict(OPEN, account=SYNC["account"])
+        exchange = dict(op="exchange", account=SYNC["account"])
+        save = dict(op="save", title="Fixture", password="synthetic-123")
+        result = self.call(self.left, linked, save, exchange, stream=LEFT+END)
+        initial, rows, reply = result.split(b"\n", 2)
+        self.assertEqual(initial, b"[]")
+        length = int.from_bytes(reply[:4], "big")
+        entry = reply[:4] + LEFT + reply[4:4+length]
+        self.assertEqual(json.loads(rows), json.loads(reply[4+length:]))
+        self.assertNotIn(b"synthetic-123", entry)
+        # The receiver remains editable and publishes a deletion in the same session.
+        delete = dict(op="trash", id=json.loads(rows)[0]["id"])
+        second = b"".join(json.dumps(c).encode()+b"\n" for c in (delete, exchange))
+        result = self.call(self.right, linked, exchange,
+                           stream=RIGHT+entry+END+second+RIGHT+entry+END)
+        data = result[3:]
+        merged, deleted, reply = data[4+int.from_bytes(data[:4], "big"):].split(b"\n", 2)
+        self.assertEqual(json.loads(merged), json.loads(rows))
+        self.assertTrue(json.loads(deleted)[0]["deleted"])
+        length = int.from_bytes(reply[:4], "big")
+        self.call(self.left, SYNC, stream=LEFT+reply[:4]+RIGHT+reply[4:4+length]+END)
+        self.assertTrue(json.loads(self.call(self.left, OPEN))[0]["deleted"])
+        for opening, request in ((OPEN, exchange), (linked, dict(exchange, account="d"*64))):
+            commands = b"".join(json.dumps(c).encode()+b"\n" for c in (opening, request))
+            p = subprocess.run([EXE,"--mobile"],input=commands+LEFT+END,cwd=self.left,
+                               capture_output=True, timeout=30)
+            self.assertEqual(p.returncode, 1)
+            self.assertEqual(p.stdout, self.call(self.left, OPEN))
+
     def test_duplicate_creation_and_failed_unlock_preserve_storage(self):
         path=self.left/"personal.mypass"
         before=path.read_bytes()

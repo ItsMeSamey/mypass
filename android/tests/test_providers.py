@@ -24,6 +24,10 @@ class ProviderManifestTest(unittest.TestCase):
             peer = "com.smallthingz.centeral" + suffix
             self.assertEqual(centeral_names("./queries/package"), [peer])
             self.assertEqual(centeral_names("./uses-permission"), [peer + ".permission.SYNC"])
+            receiver, = [tag for doc in manifests for tag in doc.findall("./application/receiver")]
+            self.assertEqual(receiver.attrib[ANDROID+"name"], "dev.mypass.PasswordsChanged")
+            self.assertEqual(receiver.attrib[ANDROID+"permission"], peer+".permission.SYNC")
+            self.assertEqual(centeral_names("./application/receiver/intent-filter/action"), [peer+".PASSWORDS_CHANGED"])
 
     def test_reference_requires_system_and_is_disabled(self):
         expected = {

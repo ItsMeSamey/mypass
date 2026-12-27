@@ -115,7 +115,7 @@ impl Client {
         if s.closed { return Err(Error::Closed); }
         if s.session != r.expected { return Err(Error::Locked); }
         if !matches!(s.phase, Phase::Idle) { return Err(Error::Busy); }
-        if s.active == matches!(&r.op, Op::Unlock(_) | Op::Create(_) | Op::Migrate(_,_)) {
+        if s.active == matches!(&r.op, Op::Unlock(..) | Op::Create(_) | Op::Migrate(_,_)) {
             return Err(Error::Locked);
         }
         if wire::now() >= r.deadline { return Err(Error::Canceled); }
@@ -247,10 +247,12 @@ struct Worker<'a> {
     path: &'a Path,
     bound: Option<Id>,
     engine: Option<Engine>,
+    #[cfg(all(feature = "centeral",target_os = "linux"))]
+    sync: Option<(String,crate::crypto::Session)>,
 }
 
 impl Worker<'_> {
-    fn execute(&mut self, r: Request, fence: impl FnOnce() -> Result<()>)
+    fn execute(&mut self, r: Request, fence: impl FnOnce() -> Result<()> + Send, _live: impl Fn() -> bool + Sync)
         -> Result<(Secret, Option<Id>, Option<crate::totp::Window>)> {
         let payload = match r.op {
             Op::Create(pass) => {
@@ -266,9 +268,17 @@ impl Worker<'_> {
                 Engine::migrate(self.path, &destination, &pass, r.durable, fence)?;
                 Zeroizing::new(Vec::new())
             }
-            Op::Unlock(pass) => {
+            Op::Unlock(pass, _link) => {
                 let session = token()?;
                 let engine = Engine::unlock(self.path, &pass, self.bound)?;
+                #[cfg(all(feature = "centeral",target_os = "linux"))]
+                {
+                    self.sync = if let Some((account,origin)) = _link {
+                        if engine.creation() != origin { return Err(Error::Authentication); }
+                        let key = crate::sync::key(&account, &pass)?;
+                        Some((account,key))
+                    } else { None };
+                }
                 self.bound = Some(engine.id());
                 self.engine = Some(engine);
                 return Ok((Zeroizing::new(Vec::new()),Some(session),None));
@@ -276,6 +286,13 @@ impl Worker<'_> {
             other => {
                 let engine = self.engine.as_mut().ok_or(Error::Locked)?;
                 match other {
+                    #[cfg(all(feature = "centeral",target_os = "linux"))]
+                    Op::Exchange(expected) => {
+                        let (account,key) = self.sync.as_ref().ok_or(Error::Locked)?;
+                        if account != &expected { return Err(Error::Authentication); }
+                        crate::sync::desktop(self.path,account,key,engine,fence,_live)?;
+                        Zeroizing::new(Vec::new())
+                    }
                     Op::List(view) => wire::summaries(engine.history().summaries(view)),
                     Op::Preview(view, offset) => wire::previews(engine.history().preview_heads(view), offset)?,
                     Op::PreviewTotp(view, offset) => wire::previews_with_totp(engine.history().preview_heads(view), offset,true)?,
@@ -300,7 +317,10 @@ impl Worker<'_> {
 }
 
 fn run(shared: &Shared, path: &Path) -> Result<()> {
-    let mut w = Worker { path, bound: None, engine: None };
+    let mut w = Worker { path, bound: None, engine: None,
+        #[cfg(all(feature = "centeral",target_os = "linux"))]
+        sync: None,
+    };
     let mut generation = 1;
     loop {
         let mut s = shared.get()?;
@@ -312,6 +332,8 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
             generation = s.generation;
             drop(s);
             w.engine = None;
+            #[cfg(all(feature = "centeral",target_os = "linux"))]
+            { w.sync = None; }
             continue;
         }
         let Phase::Queued(r) = std::mem::replace(&mut s.phase, Phase::Working)
@@ -319,11 +341,14 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let id = r.id;
         let deadline = r.deadline;
         let skip = s.canceled || r.expected != s.session || deadline <= wire::now();
-        let needs_snapshot = matches!(&r.op,Op::Unlock(_) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_));
-        let disclosure = matches!(&r.op, Op::Unlock(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_));
+        let needs_snapshot = matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_));
+        let disclosure = matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_));
         drop(s);
         let result = if skip { Err(Error::Canceled) } else {
-            w.execute(r, || shared.fence(generation,deadline))
+            w.execute(r, || shared.fence(generation,deadline), || {
+                shared.get().is_ok_and(|s| !s.closed && !s.canceled &&
+                    s.generation == generation && wire::now() < deadline)
+            })
         };
         let mut s = shared.get()?;
         if s.closed { return Ok(()); }
@@ -343,7 +368,11 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let canceled = !storage_failure && !published && (s.canceled || wire::now() >= deadline);
         let (code, payload, promote, code_window) = match result {
             _ if canceled => {
-                if !s.active { w.engine = None; }
+                if !s.active {
+                    w.engine = None;
+                    #[cfg(all(feature = "centeral",target_os = "linux"))]
+                    { w.sync = None; }
+                }
                 (Error::Canceled as i32, Zeroizing::new(Vec::new()), None, None)
             }
             Ok((data, new, window)) => (if published { 2i32 } else { 0 },data,new,window),
@@ -484,7 +513,7 @@ mod recovery_tests {
         assert_eq!(error.len(),36);
         assert!(error[20..].iter().all(|&b| b==0));
         assert_eq!(client.submit(request(first,3,Op::List(View::Live))),Err(Error::Locked));
-        let auth = call(&client,request(first,3,Op::Unlock(pass())),0);
+        let auth = call(&client,request(first,3,Op::Unlock(pass(),None)),0);
         let second:Id = auth[20..36].try_into().unwrap();
         assert!(first != second);
         assert_eq!(client.submit(request(first,4,Op::Receipt([102;16]))),Err(Error::Locked));

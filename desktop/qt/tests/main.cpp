@@ -115,6 +115,38 @@ inline bool onboardingTest(const QString &root) {
       if (box->buttonRole(button) == QMessageBox::AcceptRole) button->click();
     ONBOARD_CHECK(wait([&]{return w->settled();}) && w->message().startsWith("Sync did not finish") &&
                   pw->text().isEmpty() && pw->isVisible());
+    if (qEnvironmentVariableIsSet("MYPASS_TEST_CENTERAL")) {
+      const auto runtime = qgetenv("XDG_RUNTIME_DIR");
+      auto reset = qScopeGuard([&]{ qputenv("XDG_RUNTIME_DIR",runtime); });
+      ONBOARD_CHECK(qputenv("XDG_RUNTIME_DIR",QFile::encodeName(root)));
+      ONBOARD_CHECK(QDir().mkdir(root + "/centeral"));
+      QFile signal(root + "/centeral/passwords-changed");
+      ONBOARD_CHECK(signal.open(QIODevice::WriteOnly));
+      signal.close();
+      ONBOARD_CHECK(helper("mypass-sync", "exit 0"));
+      box = prompt();
+      ONBOARD_CHECK(box);
+      for (auto *button : box->buttons())
+        if (box->buttonRole(button) == QMessageBox::ActionRole) button->click();
+      ONBOARD_CHECK(wait([&]{return w->settled();}) && w->message() == "Automatic sync on.");
+      // The wrong account must keep all exchanges away from installed providers.
+      ONBOARD_CHECK(helper("centeral-passwords",
+        R"(echo x >> "$XDG_DATA_HOME/../checked" && echo )" + QByteArray(64,'b')));
+      QFileInfo checked(root + "/checked");
+      checked.setCaching(false);
+      ONBOARD_CHECK(enter(w,false) && checked.size() == 2);
+      ONBOARD_CHECK(signal.open(QIODevice::Append) && signal.write("x") == 1);
+      signal.close();
+      ONBOARD_CHECK(wait([&]{return w->settled() && checked.size() == 4;}));
+      w->deactivate();
+      ONBOARD_CHECK(wait([&]{return w->canSwitch();}));
+      ONBOARD_CHECK(signal.open(QIODevice::Append) && signal.write("x") == 1);
+      signal.close();
+      QElapsedTimer quiet; quiet.start();
+      ONBOARD_CHECK(wait([&]{return quiet.elapsed() > 500;}) && checked.size()==4);
+      sync->click();
+      ONBOARD_CHECK(w->message() == "Automatic sync off.");
+    }
     ONBOARD_CHECK(helper("centeral-passwords", "echo invalid"));
     ONBOARD_CHECK(!prompt() && w->settled() && pw->text().isEmpty());
 

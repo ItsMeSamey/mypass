@@ -222,6 +222,36 @@ public:
     return state == Presence::Existing && readRecord("pending", pending) &&
            pending.op != MYPASS_CREATE;
   }
+  // Only a public account ID, bound to this vault's creation receipt.
+  QByteArray linkedAccount(Id origin) const {
+    local::Fd parent;
+    if (origin == Id{} || walk(parent, false) != Presence::Existing) return {};
+    local::Fd fd(openat(parent.get(), "centeral", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    struct stat st{};
+    char data[80];
+    if (fd.get() < 0 || fstat(fd.get(), &st) || !local::regular(st) ||
+        st.st_size != sizeof data || ::read(fd.get(), data, sizeof data) != sizeof data ||
+        readId(data) != origin) return {};
+    QByteArray account(data+16, 64);
+    return QByteArray::fromHex(account).toHex() == account ? account : QByteArray{};
+  }
+  bool setAccount(Id origin, const QByteArray &account) {
+    Id actual{};
+    PendingWrite pending;
+    if (!prepare(false, actual, pending) || actual != origin || pending.id != Id{}) return false;
+    if (account.isEmpty())
+      return !linkedAccount(origin).isEmpty() && !unlinkat(pinned.get(),"centeral",0) &&
+             !fsync(pinned.get());
+    if (account.size() != 64 || QByteArray::fromHex(account).toHex() != account) return false;
+    local::Fd fd(openat(pinned.get(), "centeral", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (fd.get() < 0) return false;
+    QByteArray data(reinterpret_cast<const char *>(origin.data()),16);
+    data.append(account);
+    if (::write(fd.get(), data.constData(), data.size()) == data.size() &&
+        !fsync(fd.get()) && !fsync(pinned.get()) && linkedAccount(origin) == account) return true;
+    unlinkat(pinned.get(),"centeral",0);
+    return false;
+  }
   bool reserve(const PendingWrite &w) {
     const bool creating = w.op == MYPASS_CREATE;
     if (!check(creating) || w.id == Id{})

@@ -229,6 +229,8 @@ public:
     case MYPASS_RESTORE:
       persistent = true;
       break;
+    case MYPASS_UNLOCK_LINKED:
+    case MYPASS_EXCHANGE:
     case MYPASS_UNLOCK:
     case MYPASS_LIVE:
     case MYPASS_TRASH:
@@ -375,9 +377,11 @@ public:
           code == MYPASS_TOO_LARGE || code == MYPASS_CANCELED;
       return a;
     }
-    if (code != (p.durable == Id{} ? MYPASS_OK : MYPASS_COMMITTED))
+    if (op == MYPASS_EXCHANGE && l.length != 36) return a;
+    if (!(op == MYPASS_EXCHANGE && code == MYPASS_COMMITTED) &&
+        code != (p.durable == Id{} ? MYPASS_OK : MYPASS_COMMITTED))
       return a;
-    const bool promote = op == MYPASS_CREATE || op == MYPASS_UNLOCK;
+    const bool promote = op == MYPASS_CREATE || op == MYPASS_UNLOCK || op == MYPASS_UNLOCK_LINKED;
     const bool disclosure = op == MYPASS_LIVE || op == MYPASS_TRASH ||
                             op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
                             op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH ||

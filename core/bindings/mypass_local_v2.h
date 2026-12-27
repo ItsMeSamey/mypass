@@ -16,7 +16,11 @@ enum mypass_local_op {
     MYPASS_RESTORE, MYPASS_RECONCILE, MYPASS_BACKUP, MYPASS_MIGRATE_COPY,
     MYPASS_PREVIEW_LIVE, MYPASS_PREVIEW_TRASH,
     MYPASS_TOTP_CODE, MYPASS_INSERT_TOTP, MYPASS_REPLACE_TOTP,
-    MYPASS_PREVIEW_TOTP_LIVE, MYPASS_PREVIEW_TOTP_TRASH
+    MYPASS_PREVIEW_TOTP_LIVE, MYPASS_PREVIEW_TOTP_TRASH,
+    /* Linux centeral builds only. Unlock with account (64 lowercase hex),
+       creation receipt (16 raw bytes), password (1..1024 bytes).
+       Exchange repeats the account and returns OK or COMMITTED after a merge. */
+    MYPASS_UNLOCK_LINKED, MYPASS_EXCHANGE
 };
 enum mypass_local_status {
     MYPASS_OK = 0, MYPASS_PENDING = 1, MYPASS_COMMITTED = 2,

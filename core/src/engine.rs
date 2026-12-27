@@ -458,7 +458,7 @@ mod migration_tests {
 impl Engine {
     pub(crate) fn creation(&self) -> Id { self.document.created_by }
 
-    pub(crate) fn accept_logins(&mut self, path: &Path, incoming: &History) -> Result<()> {
+    pub(crate) fn accept_logins(&mut self, path: &Path, incoming: &History, fence: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut next = self.document.clone();
         next.history.merge(incoming)?;
         if next.history.receipt(next.created_by).is_some()
@@ -468,6 +468,6 @@ impl Engine {
         if next.history.identical(self.history()) {
             return storage::confirm(path, &self.committed);
         }
-        self.publish(path, next, || Ok(()))
+        self.publish(path, next, fence)
     }
 }

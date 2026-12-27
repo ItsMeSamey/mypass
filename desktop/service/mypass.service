@@ -6,8 +6,7 @@ Type=exec
 ExecStart=/usr/lib/mypass/mypassd serve
 UMask=0077
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=full
+# A user mount namespace maps root to nobody and prevents trusted-path checks.
 RestrictAddressFamilies=AF_UNIX
 RestrictSUIDSGID=yes
 LockPersonality=yes

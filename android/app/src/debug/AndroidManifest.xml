@@ -3,4 +3,12 @@
     <queries>
         <package android:name="com.smallthingz.centeral.syncqa"/>
     </queries>
+    <application>
+        <receiver android:name="dev.mypass.PasswordsChanged" android:exported="true"
+            android:permission="com.smallthingz.centeral.syncqa.permission.SYNC">
+            <intent-filter>
+                <action android:name="com.smallthingz.centeral.syncqa.PASSWORDS_CHANGED"/>
+            </intent-filter>
+        </receiver>
+    </application>
 </manifest>

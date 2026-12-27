@@ -13,8 +13,10 @@ pub fn now() -> u64 {
 }
 
 pub enum Op {
-    Create(Secret), Unlock(Secret), List(View), Read(ItemRef), Preview(View, usize),
+    Create(Secret), Unlock(Secret,Option<(String,Id)>), List(View), Read(ItemRef), Preview(View, usize),
     Edit(Change), Receipt(Id), Backup(PathBuf), Migrate(Secret, PathBuf),
+    #[cfg(all(feature = "centeral",target_os = "linux"))]
+    Exchange(String),
     TotpCode(ItemRef), EditTotp(Change), PreviewTotp(View, usize),
 }
 pub struct Request {
@@ -99,8 +101,19 @@ impl Request {
         let op = match b[42] {
             1 | 2 if (1..=1024).contains(&p.len()) => {
                 let pass = Zeroizing::new(p.to_vec());
-                if b[42] == 1 { Op::Create(pass) } else { Op::Unlock(pass) }
+                if b[42] == 1 { Op::Create(pass) } else { Op::Unlock(pass,None) }
             }
+            #[cfg(all(feature = "centeral",target_os = "linux"))]
+            20 if (81..=1104).contains(&p.len()) => {
+                let account = std::str::from_utf8(&p[..64]).map_err(|_| Error::Invalid)?;
+                if !account.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+                    return Err(Error::Invalid);
+                }
+                Op::Unlock(Zeroizing::new(p[80..].to_vec()),Some((account.to_string(),id(&p[64..80])?)))
+            }
+            #[cfg(all(feature = "centeral",target_os = "linux"))]
+            21 if p.len() == 64 && p.iter().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+                Op::Exchange(std::str::from_utf8(p).map_err(|_| Error::Invalid)?.to_owned()),
             3 if p.is_empty() => Op::List(View::Live),
             4 if p.is_empty() => Op::List(View::Trash),
             5 => Op::Read(reference(p)?),

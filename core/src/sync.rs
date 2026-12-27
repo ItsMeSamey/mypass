@@ -33,7 +33,7 @@ struct Snapshot {
     logins: History,
 }
 
-fn key(account: &str, password: &[u8]) -> Result<Session> {
+pub(crate) fn key(account: &str, password: &[u8]) -> Result<Session> {
     let salt = Sha256::digest(format!("MyPass/Centeral/logins/v1/{account}"));
     Session::derive(password, salt[..16].try_into().unwrap())
 }
@@ -50,8 +50,29 @@ fn device(r: &mut impl Read) -> Result<String> {
     String::from_utf8(id.to_vec()).map_err(|_| Error::Invalid)
 }
 fn exchange(input: &Input, engine: &mut Engine, stream: &mut impl Read) -> Result<Vec<u8>> {
-    let owner = device(stream)?;
     let session = key(&input.account, input.password.as_bytes())?;
+    exchange_open(&input.path, &input.account, &session, engine, stream)
+}
+
+fn exchange_open(
+    path: &std::path::Path,
+    account: &str,
+    session: &Session,
+    engine: &mut Engine,
+    stream: &mut impl Read,
+) -> Result<Vec<u8>> {
+    let (merged, output) = merge(account, session, engine, stream)?;
+    engine.accept_logins(path, &merged, || Ok(()))?;
+    Ok(output)
+}
+
+fn merge(
+    account: &str,
+    session: &Session,
+    engine: &Engine,
+    stream: &mut impl Read,
+) -> Result<(History, Vec<u8>)> {
+    let owner = device(stream)?;
     let mut merged = engine.history().logins()?;
     let mut local = None;
     let mut total = 0;
@@ -73,7 +94,7 @@ fn exchange(input: &Input, engine: &mut Engine, stream: &mut impl Read) -> Resul
         stream.read_exact(&mut bytes).map_err(|_| Error::Io)?;
         let plain = session.decrypt(&bytes)?;
         let snap: Snapshot = serde_json::from_slice(&plain).map_err(|_| Error::Authentication)?;
-        if snap.account != input.account
+        if snap.account != account
             || snap.device != source
             || snap.vault == [0; 16]
             || snap.logins.logins()?.count() != snap.logins.count()
@@ -92,7 +113,7 @@ fn exchange(input: &Input, engine: &mut Engine, stream: &mut impl Read) -> Resul
         bytes
     } else {
         let snapshot = Snapshot {
-            account: input.account.clone(),
+            account: account.to_owned(),
             device: owner,
             vault: engine.id(),
             logins: merged.clone(),
@@ -105,8 +126,7 @@ fn exchange(input: &Input, engine: &mut Engine, stream: &mut impl Read) -> Resul
         serde_json::to_writer(&mut *buf, &snapshot).map_err(|_| Error::Invalid)?;
         session.seal(&mut buf)?
     };
-    engine.accept_logins(&input.path, &merged)?;
-    Ok(output)
+    Ok((merged, output))
 }
 fn run(input: Input) -> Result<()> {
     if !input.path.is_absolute()
@@ -270,3 +290,71 @@ mod tests {
 
 mod mobile;
 pub use mobile::mobile_stdio;
+
+// The Qt actor already owns the unlocked engine. Keep its publication fence
+// and send only sealed frames to the sibling provider.
+#[cfg(target_os = "linux")]
+pub(crate) fn desktop(
+    path: &std::path::Path,
+    account: &str,
+    key: &Session,
+    engine: &mut Engine,
+    fence: impl FnOnce() -> Result<()> + Send,
+    live: impl Fn() -> bool + Sync,
+) -> Result<()> {
+    use std::{thread, time::Duration};
+    let bridge = std::env::current_exe()
+        .map_err(|_| Error::Unavailable)?
+        .with_file_name("centeral-passwords");
+    if !live() {
+        return Err(Error::Canceled);
+    }
+    let mut child = Command::new(bridge)
+        .arg(account)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Error::Unavailable)?;
+    let mut source = child.stdout.take().ok_or(Error::Unavailable)?;
+    let mut sink = child.stdin.take().ok_or(Error::Unavailable)?;
+    thread::scope(|scope| {
+        let check = &live;
+        let work = scope.spawn(move || -> Result<()> {
+            let (merged, bytes) =
+                merge(account, key, engine, &mut source).map_err(|_| Error::Unavailable)?;
+            if !check() {
+                return Err(Error::Canceled);
+            }
+            engine.accept_logins(path, &merged, fence)?;
+            if !check() {
+                return Err(Error::Canceled);
+            }
+            sink.write_all(&(bytes.len() as u32).to_be_bytes())
+                .and_then(|_| sink.write_all(&bytes))
+                .map_err(|_| Error::Unavailable)
+        });
+        let success = loop {
+            if !live() {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            match child.try_wait() {
+                Ok(Some(exit)) => break exit.success(),
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        work.join().map_err(|_| Error::Closed)??;
+        if success {
+            Ok(())
+        } else {
+            Err(Error::Unavailable)
+        }
+    })
+}
