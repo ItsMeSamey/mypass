@@ -1,0 +1,7 @@
+<resources>
+    <style name="MyPassTheme" parent="@style/ReverbHostTheme">
+        <item name="android:colorAccent">@android:color/system_primary_dark</item>
+        <item name="android:colorControlActivated">?android:attr/colorAccent</item>
+        <item name="android:textColorHighlight">@android:color/system_primary_container_dark</item>
+    </style>
+</resources>

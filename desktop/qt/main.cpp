@@ -26,12 +26,6 @@ int main(int argc, char **argv) {
   smallthingz::DesktopUi ui(app);
   mp::VaultShell shell;
   auto clear = [&] { shell.deactivate(); };
-  QObject::connect(&app, &QGuiApplication::applicationStateChanged, &shell,
-                   [&](Qt::ApplicationState state) {
-                     if (state != Qt::ApplicationActive)
-                       clear();
-                   });
-  QObject::connect(&app, &QCoreApplication::aboutToQuit, &shell, clear);
 #if QT_CONFIG(sessionmanager)
   QObject::connect(
       &app, &QGuiApplication::commitDataRequest, &shell,
@@ -43,7 +37,6 @@ int main(int argc, char **argv) {
 #endif
   shell.show();
   int status = app.exec();
-  clear();
   QObject::disconnect(&app, nullptr, &shell, nullptr);
   return status;
 }

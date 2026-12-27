@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
   <application android:label="MyPass" android:allowBackup="false"
-      android:usesCleartextTraffic="false" android:theme="@android:style/Theme.Material.NoActionBar">
+      android:usesCleartextTraffic="false" android:theme="@style/MyPassTheme"
+      android:icon="@mipmap/mypass" android:roundIcon="@mipmap/mypass">
     <activity android:name=".MainActivity" android:exported="true"
         android:excludeFromRecents="true" android:windowSoftInputMode="adjustResize">
       <intent-filter>

@@ -639,7 +639,7 @@ inline bool uiTest(Window &w) {
   button("enter")->click();
   CHECK(wait() && ids().size() == 5 && ids().contains(cardId) && ids().contains(identityId));
   button("lock")->click();
-  CHECK(wait() && w.message() == "Locked");
+  CHECK(wait() && w.message().isEmpty() && pw->isVisible() && pw->text().isEmpty() && tree->topLevelItemCount() == 0);
   qInfo() << "PASS offscreen Qt create, add, edit, trash, lock, unlock, "
              "restore, rejected write, same-site login identities, masked reveal, locked draft and relock, card/identity revisions";
   return true;

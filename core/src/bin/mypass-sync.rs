@@ -13,6 +13,10 @@ fn main() {
     };
     if !protected
         || !match std::env::args().nth(1).as_deref() {
+            #[cfg(target_os = "linux")]
+            Some("--discover") => mypass_core::remote_vault(None),
+            #[cfg(target_os = "linux")]
+            Some("--verify") => std::env::args().nth(2).is_some_and(|account| mypass_core::remote_vault(Some(&account))),
             Some("--mobile") => mypass_core::mobile_stdio(),
             None => mypass_core::sync_stdio(),
             _ => false,

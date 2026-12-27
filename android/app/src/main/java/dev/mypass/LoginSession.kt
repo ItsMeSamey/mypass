@@ -87,10 +87,21 @@ internal class LoginSession(context: Context) {
     fun restore(row: LoginRow) = rows(JSONObject().put("op","restore").put("id",row.id))
     fun reveal(row: LoginRow) = request(JSONObject().put("op","reveal").put("id",row.id)).getString(0).toCharArray()
 
-    fun account(): String {
+    private fun verifyProvider() {
         val pm = app.packageManager
         check(pm.resolveContentProvider(uri.authority!!, 0)?.packageName == endpoint)
         check(pm.checkSignatures(app.packageName,endpoint) == PackageManager.SIGNATURE_MATCH)
+    }
+
+    fun deviceSecret(): ByteArray {
+        verifyProvider()
+        val nonce = checkNotNull(app.contentResolver.call(uri, "unlockedSession", null, null)?.getByteArray("nonce"))
+        if (nonce.size != 32) { nonce.fill(0); error("Session unavailable") }
+        return nonce
+    }
+
+    fun account(): String {
+        verifyProvider()
         val id = checkNotNull(app.contentResolver.call(uri, "identity", null, null)?.getString("account"))
         require(accountId.matches(id))
         return id

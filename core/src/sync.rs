@@ -358,3 +358,87 @@ pub(crate) fn desktop(
         }
     })
 }
+// Discover an existing login history without creating a vault. Verify every
+// envelope before the first local write. No password travels on argv.
+#[cfg(target_os = "linux")]
+pub fn remote_vault(verify: Option<&str>) -> bool {
+    let check = || -> Result<()> {
+        let helper = std::env::current_exe()
+            .map_err(|_| Error::Io)?
+            .with_file_name("centeral-passwords");
+        let identity = Command::new(&helper)
+            .arg("--identity")
+            .output()
+            .map_err(|_| Error::Io)?;
+        let account = std::str::from_utf8(&identity.stdout)
+            .map_err(|_| Error::Invalid)?
+            .trim();
+        if !identity.status.success()
+            || account.len() != 64
+            || !account.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Error::Invalid);
+        }
+        let key = if let Some(expected) = verify {
+            if account != expected {
+                return Err(Error::Conflict);
+            }
+            let mut pass = Zeroizing::new(Vec::with_capacity(1025));
+            io::stdin().take(1025).read_to_end(&mut pass).map_err(|_| Error::Io)?;
+            if !(1..=1024).contains(&pass.len()) {
+                return Err(Error::Invalid);
+            }
+            Some(key(account, &pass)?)
+        } else {
+            None
+        };
+        // The bridge stops after its terminator when stdin is closed.
+        let out = Command::new(helper)
+            .arg(account)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|_| Error::Io)?;
+        let mut data = out.stdout.as_slice();
+        let owner = device(&mut data)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut merged = History::new();
+        loop {
+            let len = u32::from_be_bytes(read(&mut data)?) as usize;
+            if len == 0 {
+                break;
+            }
+            let source = device(&mut data)?;
+            if len > MAX
+                || len > data.len()
+                || source == owner
+                || seen.len() >= 128
+                || !seen.insert(source.clone())
+            {
+                return Err(Error::Conflict);
+            }
+            let (encrypted, rest) = data.split_at(len);
+            data = rest;
+            if let Some(session) = key.as_ref() {
+                let plain = session.decrypt(encrypted)?;
+                let snapshot: Snapshot =
+                    serde_json::from_slice(&plain).map_err(|_| Error::Authentication)?;
+                if snapshot.account != account
+                    || snapshot.device != source
+                    || snapshot.vault == [0; 16]
+                    || snapshot.logins.logins()?.count() != snapshot.logins.count()
+                {
+                    return Err(Error::Authentication);
+                }
+                merged.merge(&snapshot.logins)?;
+            }
+        }
+        if seen.is_empty() || !data.is_empty() {
+            return Err(Error::Missing);
+        }
+        if verify.is_none() {
+            println!("{account}")
+        }
+        Ok(())
+    };
+    check().is_ok()
+}

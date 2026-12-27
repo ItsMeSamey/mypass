@@ -1,5 +1,6 @@
 #pragma once
 #include "vault_dir.hpp"
+#include "session_key.hpp"
 #include <QtWidgets>
 #include <QDate>
 #include <QFileSystemWatcher>
@@ -20,6 +21,7 @@
 #include <QMouseEvent>
 #include <QValidator>
 #include <limits>
+#include <time.h>
 namespace mp {
 inline QByteArray note(const QString &title, const QString &body) {
   return QJsonDocument(
@@ -96,6 +98,29 @@ protected:
     QLineEdit::keyPressEvent(event);
   }
 };
+inline void addEye(QLineEdit &line) {
+  const auto icon = [&line](bool shown) {
+    return smallthingz::systemIcon(line,shown?"view-conceal":"view-reveal",QStyle::SP_DialogHelpButton);
+  };
+  auto eye=line.addAction(icon(false),QLineEdit::TrailingPosition);
+  eye->setText("Show password");
+  eye->setCheckable(true);
+  auto timeout=new QTimer(&line);
+  timeout->setSingleShot(true);
+  QObject::connect(timeout,&QTimer::timeout,eye,[eye]{eye->setChecked(false);});
+  QObject::connect(eye,&QAction::toggled,&line,[&line,eye,icon,timeout](bool show) {
+    line.setEchoMode(show?QLineEdit::Normal:QLineEdit::Password);
+    eye->setIcon(icon(show));
+    eye->setText(show?"Hide password":"Show password");
+    if(show)timeout->start(10000);else timeout->stop();
+  });
+  QObject::connect(&line,&QLineEdit::textChanged,eye,[eye](const QString &value){
+    if (value.isEmpty())eye->setChecked(false);
+  });
+  QObject::connect(qApp,&QApplication::focusChanged,eye,[eye,&line](QWidget *old,QWidget *){
+    if(old==&line)eye->setChecked(false);
+  });
+}
 // Authenticator seeds are input-only. No reveal, undo/redo, context menu,
 // drag, or clipboard output is offered. QLineEdit clears its undo history on
 // setText; the short-lived modal owns the field and destroys it on exit.
@@ -440,8 +465,46 @@ class Window final : public QWidget {
   Id expectedOrigin{}; // worker only
   bool unsafe = false, recoveryOnly = false, requiresUnlock = false;
   QTimer idle, codeTimer, syncWake;
+  SessionKey cache;
+  bool keep = false;
+  static constexpr int hourMs = 60 * 60 * 1000;
+  qint64 lockAt = 0;
+  static qint64 bootMs() {
+    timespec t{};
+    if (clock_gettime(CLOCK_BOOTTIME, &t)) return -1;
+    return qint64(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
+  }
+  void refreshIdle(qint64 now) {
+    if (keep) { idle.stop(); return; }
+    lockAt = now + hourMs;
+    idle.start(now < 0 ? 0 : hourMs);
+  }
+  bool eventFilter(QObject *target, QEvent *event) override {
+    if (!idle.isActive()) return false;
+    switch (event->type()) {
+    case QEvent::ApplicationActivate:
+    case QEvent::WindowActivate:
+    case QEvent::KeyPress:
+    case QEvent::MouseButtonPress:
+    case QEvent::TouchBegin:
+    case QEvent::Wheel:
+    case QEvent::Paint: {
+      auto now = bootMs();
+      if (now < 0 || now >= lockAt) {
+        seal();
+        return event->type() != QEvent::Paint;
+      }
+      if (event->type() != QEvent::Paint && (target == qApp ||
+          (target->isWidgetType() && (target == window() || isAncestorOf(static_cast<QWidget*>(target))))))
+        refreshIdle(now);
+      break;
+    }
+    default: break;
+    }
+    return false;
+  }
   QFileSystemWatcher changes;
-  QByteArray linked;
+  QByteArray linked, incoming;
   bool pendingSync = false;
   QString syncWarning;
   QElapsedTimer codeElapsed;
@@ -472,16 +535,28 @@ class Window final : public QWidget {
   quint32 previewTotal = 0;
   enum class ReadIntent { Edit, View, Reveal, Copy };
   ReadIntent intent = ReadIntent::Edit;
-  QWidget vaultPanel, gatePanel;
+  QWidget vaultPanel;
+  smallthingz::Panel gatePanel{smallthingz::Surface::Content};
+  smallthingz::Panel *heading=nullptr;
+  smallthingz::IconButton *otherTypes=nullptr;
+  QScrollArea *detailPane=nullptr;
+  QSplitter *entries=nullptr;
+  QSpacerItem *centerSpace=nullptr, *bottomSpace=nullptr;
+  QHBoxLayout *creationRow=nullptr;
+  QProgressBar progress;
+  smallthingz::IconButton *settings = nullptr;
+  QAction *stay = nullptr, *sync = nullptr;
+  QString stayKey() const { return "stay/" + QString::fromLatin1(QCryptographicHash::hash(path,QCryptographicHash::Sha256).toHex()); }
   QVBoxLayout *gateForm = nullptr;
-  QLabel vaultName, gateTitle, gateHint, detailTitle, detailInfo, revealed, codeTime;
+  QLabel vaultName, gateTitle, detailTitle, detailInfo, revealed, codeTime;
   QComboBox kinds;
   QPushButton view{"View details"}, reveal{"Reveal password"}, copy{"Copy password"};
   QPushButton showCode{"Show one-time code"}, copyCode{"Copy one-time code"}, replaceSeed{"Replace authenticator…"};
   QByteArray revealLease;
-  QLineEdit password, confirmation, search;
+  SecretLineEdit password{QString()}, confirmation{QString()};
+  QLineEdit search;
   QLabel status;
-  QPushButton sync{"Sync passwords via Centeral…"};
+
   QPushButton enter{"&Create vault"}, lock{"&Lock"}, add{"&New note…"},
       addLogin{"New &login…"}, addCard{"New &card…"},
       addIdentity{"New &identity…"}, addTotp{"New &authenticator…"}, edit{"&Open entry…"}, move{"Move to &Trash"}, resolve{"Check receipt"};
@@ -531,10 +606,8 @@ class Window final : public QWidget {
     hideReveal();
     const int i = index();
     if (!active || i < 0 || i >= rows.size()) {
-      detailTitle.setText(rows.isEmpty() ? (tabs.currentIndex() ? "Trash is empty" : "Your vault is empty")
-                                         : "Select an item");
-      detailInfo.setText(rows.isEmpty() ? (tabs.currentIndex() ? "Deleted items appear here." : "Use New login to save a password.")
-                                        : "");
+      detailTitle.clear();
+      detailInfo.clear();
       return;
     }
     const auto &r = rows.at(i);
@@ -577,10 +650,21 @@ class Window final : public QWidget {
     codeIntentEpoch=revealEpoch;
     request(MYPASS_TOTP_CODE,reference(rows.at(i).ref));
   }
+  static void symbol(QPushButton &button,const QString &name,const QString &label) {
+    button.setText({});
+    button.setFlat(true);
+    button.setAccessibleName(label);
+    button.setToolTip(label);
+    button.setIcon(smallthingz::systemIcon(button,name,QStyle::SP_FileIcon));
+  }
+  void copied(QPushButton &button) {
+    button.setDown(true);
+    QTimer::singleShot(250,&button,[&button]{button.setDown(false);});
+  }
   void copyPassword(const QString &password) {
     if (!isActiveWindow() || password.isEmpty()) return;
     ClipboardLease::instance().publish(password);
-    status.setText("Password copied. MyPass clears its own clipboard copy after 30 seconds if still owned.");
+    copied(copy);
   }
   void controls() {
     const bool authenticated = active && !busy && !failed;
@@ -591,22 +675,37 @@ class Window final : public QWidget {
     const bool selected = i >= 0 && i < rows.size() && !rows.at(i).conflict;
     gatePanel.setVisible(gate);
     vaultPanel.setVisible(active);
+    heading->setVisible(active || recoveryOnly);
+    tabs.setVisible(active);
+    kinds.setVisible(active);
+    const bool empty = !trash && rows.isEmpty();
+    detailPane->setVisible(active && i>=0 && i<rows.size());
+    entries->setVisible(!empty);
+    search.setVisible(!empty);
+    addLogin.setVisible(!trash);
+    add.setVisible(!trash);
+    otherTypes->setVisible(!trash);
+    otherTypes->setEnabled(ready && !trash);
+    centerSpace->changeSize(0,0,QSizePolicy::Minimum,empty?QSizePolicy::Expanding:QSizePolicy::Fixed);
+    bottomSpace->changeSize(0,0,QSizePolicy::Minimum,empty?QSizePolicy::Expanding:QSizePolicy::Fixed);
+    creationRow->setAlignment(empty?Qt::AlignCenter:Qt::Alignment{});
+    creationRow->parentWidget()->layout()->invalidate();
     const bool unlock = created || requiresUnlock;
     gateTitle.setText(vaultName.text());
-    gateHint.setVisible(!unlock);
+    progress.setVisible(gate && busy);
     vaultName.setVisible(active || recoveryOnly);
     status.setAlignment(active ? Qt::AlignLeft : Qt::AlignCenter);
     password.setVisible(gate);
-    confirmation.setVisible(gate && directory && !created && !requiresUnlock);
+    confirmation.setVisible(gate && directory && !unlock && incoming.isEmpty());
     confirmation.setEnabled(gate && !busy && !failed);
-    sync.setText(linked.isEmpty() ? "Sync passwords via Centeral…" : "Turn off automatic sync");
-    sync.setVisible(gate && directory && requiresUnlock && !recovering());
-    sync.setEnabled(gate && !busy && !failed && !stop);
+    settings->setVisible(active && directory);
+    settings->setEnabled(ready);
+    sync->setChecked(!linked.isEmpty());
     enter.setVisible(gate);
     enter.setEnabled(gate && !busy && !failed);
     password.setEnabled(gate && !busy && !failed);
-    enter.setText((created || requiresUnlock) ? "&Unlock vault"
-                                              : "&Create vault");
+    enter.setText(unlock || !incoming.isEmpty() ? "&Unlock" : "&Create vault");
+
     lock.setVisible(active || recoveryOnly);
     lock.setEnabled((active || recoveryOnly) && !stop.load());
     tabs.setEnabled(ready);
@@ -630,15 +729,18 @@ class Window final : public QWidget {
     for(auto *b:{&reveal,&copy}) b->setVisible(selected && kind == 1 && !trash);
     move.setVisible(selected);
     kinds.setEnabled(ready);
-    move.setText(trash ? "&Restore" : "&Move to Trash");
+    symbol(move,trash?"edit-undo":"edit-delete",trash?"Restore":"Move to Trash");
     move.setEnabled(ready && selected);
     resolve.setVisible(recoveryOnly && recovering());
     resolve.setEnabled(recoveryOnly && !busy && !failed && recovering());
-    if (switchState)
-      switchState(canSwitch());
+    if (switchState) switchState(canSwitch());
+    if (createAfterLock && canSwitch()) {
+      createAfterLock = false;
+      QTimer::singleShot(0,this,[this]{if (anotherVault) anotherVault();});
+    }
   }
   void filter() {
-    int visible = 0;
+
     for (int i = 0; i < tree.topLevelItemCount(); ++i) {
       auto *it = tree.topLevelItem(i);
       const auto &r = rows.at(it->data(0, Qt::UserRole).toInt());
@@ -648,19 +750,10 @@ class Window final : public QWidget {
                          r.origin.contains(query, Qt::CaseInsensitive) ||
                          (r.kind == 0 && kindName(0).contains(query, Qt::CaseInsensitive));
       it->setHidden(!match || (kinds.currentIndex() > 0 && r.kind != kinds.currentIndex()));
-      if (!it->isHidden())
-        ++visible;
+
     }
     if (active && !busy && !recovering()) {
-      if (!syncWarning.isEmpty()) status.setText(syncWarning);
-      else if (rows.isEmpty())
-        status.clear();
-      else if (!visible)
-        status.setText("No matching items.");
-      else
-        status.setText(
-            QString(visible == 1 ? "%1 item" : "%1 items")
-                .arg(visible));
+      status.setText(syncWarning);
     }
     showDetail();
     controls();
@@ -697,6 +790,7 @@ class Window final : public QWidget {
     ++generation;
     active = false;
     recoveryOnly = false;
+    cache.forget(); keep = false;
     idle.stop();
     syncWake.stop();
     pendingSync = false;
@@ -709,7 +803,7 @@ class Window final : public QWidget {
     search.clear();
     password.setText({});
     confirmation.setText({});
-    status.setText("Locking…");
+    status.clear();
     QMetaObject::invokeMethod(
         worker,
         [this, afterFailure, missing] {
@@ -738,7 +832,7 @@ class Window final : public QWidget {
                 else if (afterFailure)
                   status.setText("Request failed. Vault locked.");
                 else
-                  status.setText("Locked");
+                  status.clear();
                 controls();
                 if (!failed && !unsafe) password.setFocus();
               },
@@ -837,6 +931,7 @@ class Window final : public QWidget {
     layout.addRow("&Username", &user);
     auto *passwordRow = new QHBoxLayout;
     QPushButton reveal("Hold to reveal");
+    symbol(reveal,"view-reveal","Hold to reveal password");
     reveal.setObjectName("loginReveal");
     reveal.setAutoDefault(false);
     reveal.setAutoRepeat(false);
@@ -1017,6 +1112,7 @@ class Window final : public QWidget {
             });
     auto secretRow = [&](const QString &label, SecretLineEdit &field, QPushButton &reveal) {
       auto *row = new QHBoxLayout;
+      symbol(reveal,"view-reveal","Hold to reveal");
       reveal.setAutoDefault(false);
       reveal.setAutoRepeat(false);
       row->addWidget(&field, 1);
@@ -1255,7 +1351,7 @@ class Window final : public QWidget {
     case MYPASS_CREATE:
     case MYPASS_UNLOCK:
       requiresUnlock = true;
-      idle.start();
+      refreshIdle(bootMs());
       {
         QSignalBlocker block(&tabs);
         tabs.setCurrentIndex(0);
@@ -1268,7 +1364,10 @@ class Window final : public QWidget {
       }
       active = created = true;
       if (authenticatedVault && a.verifiedOrigin != Id{}) authenticatedVault(a.verifiedOrigin);
-      if (!linked.isEmpty() && op == MYPASS_UNLOCK) return exchange();
+      if (!linked.isEmpty()) {
+        watchProvider();
+        scheduleExchange();
+      }
       reload();
       return;
     case MYPASS_PREVIEW_LIVE:
@@ -1300,7 +1399,7 @@ class Window final : public QWidget {
       if(!left){status.setText("Code expired. Show or copy a new code.");return;}
       if(intent==ReadIntent::Copy){
         ClipboardLease::instance().publish(code.digits,left);
-        status.setText("One-time code copied. MyPass clears its own clipboard copy at expiry or after 30 seconds.");
+        copied(copyCode);
       }else if(intent==ReadIntent::View){
         codeStart=code.start;codeEnd=code.end;codeLifetime=left;codeElapsed.start();
         revealed.setText(code.digits);updateCodeTime();
@@ -1428,9 +1527,38 @@ class Window final : public QWidget {
   }
   QString helperDir = QCoreApplication::applicationDirPath();
 
+  bool remoteCheck(const QByteArray &account, const QByteArray &pass) {
+    QProcess check;
+    check.setStandardErrorFile(QProcess::nullDevice());
+    check.start(helperDir + "/mypass-sync", {"--verify", QString::fromLatin1(account)}, QIODevice::WriteOnly);
+    if (!check.waitForStarted(3000) || stop || check.write(pass) != pass.size()) return false;
+    check.closeWriteChannel();
+    QDeadlineTimer limit(20000);
+    while (check.state() != QProcess::NotRunning && !stop && !limit.hasExpired())
+      check.waitForFinished(50);
+    if (check.state() != QProcess::NotRunning) {check.kill();check.waitForFinished();return false;}
+    return !stop && check.exitStatus()==QProcess::NormalExit && check.exitCode()==0;
+  }
+  void discoverVault() {
+    if (!directory || !path.endsWith("/personal/vault.mypass") || !isCreating() || busy || stop) return;
+    auto probe = new QProcess(this);
+    connect(probe,&QProcess::finished,this,[this,probe](int result,QProcess::ExitStatus state) {
+      auto account=probe->readAllStandardOutput().trimmed();
+      probe->deleteLater();
+      if (result || state!=QProcess::NormalExit || busy || stop || !isCreating() ||
+          !password.text().isEmpty() || !confirmation.text().isEmpty() ||
+          account.size()!=64 || QByteArray::fromHex(account).toHex()!=account) return;
+      incoming=account;
+      controls();
+    });
+    connect(probe,&QProcess::errorOccurred,probe,[probe](auto error){
+      if(error==QProcess::FailedToStart)probe->deleteLater();
+    });
+    QTimer::singleShot(8000,probe,[probe]{probe->kill();});
+    probe->start(helperDir+"/mypass-sync",{"--discover"}, QIODevice::ReadOnly);
+  }
   // Run on the vault worker. Retirement waits for the helper to exit.
-  bool runSync(QString &account, Buffer &secret) {
-    const bool identify = account.isEmpty();
+  bool identifyAccount(QString &account) {
     Id origin{};
     PendingWrite pending;
     if (stop || !directory->prepare(false, origin, pending) ||
@@ -1438,27 +1566,11 @@ class Window final : public QWidget {
       return false;
     QProcess child;
     child.setStandardErrorFile(QProcess::nullDevice());
-    if (identify)
-      child.start(helperDir + "/centeral-passwords", {"--identity"}, QIODevice::ReadOnly);
-    else
-      child.start(helperDir + "/mypass-sync", {}, QIODevice::WriteOnly);
+    child.start(helperDir + "/centeral-passwords", {"--identity"}, QIODevice::ReadOnly);
     if (!child.waitForStarted(3000) || stop) return false;
-    if (!identify) {
-      Buffer wire;
-      auto pass = QString::fromUtf8(secret.bytes);
-      wipe(secret.bytes);
-      auto receipt = QByteArray(reinterpret_cast<const char *>(origin.data()), 16).toHex();
-      wire.bytes = QJsonDocument(QJsonObject{
-          {"path", QString::fromUtf8(path)}, {"password", pass}, {"account", account},
-          {"origin", QString::fromLatin1(receipt)}}).toJson(QJsonDocument::Compact);
-      wipeText(pass);
-      if (stop || child.write(wire.bytes) != wire.bytes.size() || child.write("\n", 1) != 1)
-        return false;
-      child.closeWriteChannel();
-    }
-    QDeadlineTimer deadline(identify ? 5000 : 120000);
+    QDeadlineTimer deadline(5000);
     while (child.state() != QProcess::NotRunning) {
-      if (stop || deadline.hasExpired() || (identify && child.bytesAvailable() > 65)) {
+      if (stop || deadline.hasExpired() || child.bytesAvailable() > 65) {
         child.kill();
         child.waitForFinished();
         return false;
@@ -1466,7 +1578,7 @@ class Window final : public QWidget {
       child.waitForFinished(50);
     }
     if (child.exitStatus() != QProcess::NormalExit || child.exitCode() != 0) return false;
-    if (!identify) return directory->check(false);
+
     auto output = child.readAllStandardOutput();
     if (output.size() != 65 || !output.endsWith('\n')) return false;
     output.chop(1);
@@ -1474,73 +1586,41 @@ class Window final : public QWidget {
     account = QString::fromLatin1(output);
     return true;
   }
-  void finishSync(const QString &message) {
-    password.setText({});
-    busy = false;
-    status.setText(message);
-    controls();
-    password.setFocus();
-  }
-  void syncPasswords(QString account = {}, bool automatic = false) {
-    if (!linked.isEmpty()) {
+  void changeSync(bool enable) {
+    if (!directory || !active || busy || stop || recovering()) return;
+    if (!enable) {
       if (directory->setAccount(expectedOrigin, {})) {
         linked.clear();
-        return finishSync("Automatic sync off.");
-      }
-      return finishSync("Could not turn off automatic sync.");
-    }
-    auto secret = std::make_shared<Buffer>();
-    const bool identify = account.isEmpty();
-    if (identify) {
-      if (!sync.isVisible() || !sync.isEnabled()) return;
-      for (const auto &name : {"centeral-passwords", "mypass-sync"}) {
-        QFileInfo helper(helperDir + "/" + name);
-        if (!helper.isFile() || !helper.isExecutable())
-          return finishSync(QString("Sync unavailable. Install %1 beside MyPass.").arg(name));
-      }
-      Buffer check;
-      check.bytes = password.text().toUtf8();
-      if (check.bytes.isEmpty() || check.bytes.size() > 1024)
-        return finishSync("Enter a password of 1 to 1024 UTF-8 bytes.");
-      busy = true;
+        pendingSync=false;
+        syncWake.stop();
+        syncWarning.clear();
+        status.clear();
+      } else status.setText("Could not disable sync.");
       controls();
-    } else {
-      secret->bytes = password.text().toUtf8();
-      password.setText({});
+      return;
     }
-    status.setText(identify ? "Checking Centeral account…" : "Syncing passwords…");
-    QMetaObject::invokeMethod(worker, [this, epoch = generation, identify, account, secret, automatic]() mutable {
-      const bool ok = runSync(account, *secret);
-      wipe(secret->bytes);
-      QMetaObject::invokeMethod(this, [this, epoch, identify, account, ok, automatic] {
-        if (epoch != generation) return;
-        if (!identify && ok && automatic) {
-          if (!directory->setAccount(expectedOrigin, account.toLatin1()))
-            return finishSync("Synced once. Could not enable automatic sync.");
-          linked = account.toLatin1();
-          watchProvider();
-          return finishSync("Automatic sync on.");
-        }
-        if (!identify)
-          return finishSync(ok ? "Sync finished on this device." : "Sync did not finish. Check your master password and Centeral connection. Local changes may have been saved.");
-        if (!ok) return finishSync("Could not verify the vault or account. Check Centeral and unlock the vault locally before retrying.");
-        status.setText("Confirm the Centeral account before syncing.");
-        auto box = new QMessageBox(QMessageBox::Warning, "Sync passwords via Centeral",
-            "Sync login history from " + vaultName.text() + ", including Trash, with this Centeral account?\n" +
-            account + "\n\nOne vault per account on this device. "
-            "Use the same master password on all devices.", QMessageBox::Cancel, this);
+    busy=true;
+    controls();
+    QMetaObject::invokeMethod(worker,[this,epoch=generation] {
+      QString account;
+      const bool ok=identifyAccount(account);
+      QMetaObject::invokeMethod(this,[this,epoch,ok,account] {
+        if (epoch!=generation) return;
+        busy=false;
+        controls();
+        if (!ok) { status.setText("Open Centeral and try again."); return; }
+        auto box=new QMessageBox(QMessageBox::Question,"Sync with Centeral",
+            "Lock and link logins and Trash to this account?\n"+account,QMessageBox::Cancel|QMessageBox::Yes,this);
         box->setAttribute(Qt::WA_DeleteOnClose);
-        auto accept = box->addButton("Sync passwords", QMessageBox::AcceptRole);
-        auto enable = box->addButton("Enable automatic sync", QMessageBox::ActionRole);
-        box->setInformativeText("Automatic sync runs on unlock, after edits and when Centeral reports changes.");
         box->setDefaultButton(QMessageBox::Cancel);
-        editor = box;
-        connect(box, &QDialog::finished, this, [this, epoch, account, box, accept, enable] {
-          editor = nullptr;
-          if (generation != epoch) return;
-          if (box->clickedButton() == accept) syncPasswords(account);
-          else if (box->clickedButton() == enable) syncPasswords(account, true);
-          else finishSync("Sync canceled. Vault locked.");
+        editor=box;
+        connect(box,&QDialog::finished,this,[this,epoch,account](int result){
+          editor=nullptr;
+          if (epoch!=generation || !active || result!=QMessageBox::Yes) return;
+          if (directory->setAccount(expectedOrigin,account.toLatin1())) {
+            linked=account.toLatin1();
+            seal();
+          } else status.setText("Could not save sync settings.");
         });
         box->open();
       });
@@ -1561,7 +1641,7 @@ class Window final : public QWidget {
     }
     busy = true;
     controls();
-    status.setText("Working…");
+    status.clear();
     auto input = std::make_shared<Buffer>();
     input->bytes = std::move(data);
     auto epoch = generation;
@@ -1571,11 +1651,28 @@ class Window final : public QWidget {
         [this, input, op, epoch, prior] {
           auto result = std::make_shared<Answer>();
           PendingWrite pending = prior;
+          const bool bootstrap = op == MYPASS_CREATE && !incoming.isEmpty();
+          if (bootstrap && !remoteCheck(incoming,input->bytes)) {
+            wipe(input->bytes);
+            QMetaObject::invokeMethod(this,[this,epoch]{
+              if (epoch!=generation) return;
+              busy=false;
+              controls();
+              status.setText("Check the master password and Centeral connection.");
+              password.setFocus();
+            });
+            return;
+          }
           *result = perform(op, input->bytes, pending);
-          wipe(input->bytes);
+          if (bootstrap && result->status==MYPASS_COMMITTED && !stop &&
+              directory->setAccount(expectedOrigin,incoming) && core.lock()==MYPASS_OK) {
+            linked=incoming;
+            *result=perform(MYPASS_UNLOCK,input->bytes,pending);
+          }
+          if (op != MYPASS_UNLOCK && op != MYPASS_CREATE) wipe(input->bytes);
           QMetaObject::invokeMethod(
               this,
-              [this, result, op, epoch, pending] {
+              [this, result, op, epoch, pending, input] {
                 if (generation != epoch) {
                   // Only the single job being retired can contribute a receipt.
                   if (stop && generation == epoch + 1) {
@@ -1594,6 +1691,13 @@ class Window final : public QWidget {
                   if (pending.op == MYPASS_CREATE)
                     requiresUnlock = true;
                 }
+                if ((op == MYPASS_UNLOCK || op == MYPASS_CREATE) && result->verifiedOrigin != Id{} &&
+                    (result->status == MYPASS_OK || result->status == MYPASS_COMMITTED) && stay->isChecked()) {
+                  cache.bind(result->verifiedOrigin);
+                  keep = cache.save(input->bytes);
+                  if (!keep) syncWarning = "Session keyring unavailable. MyPass will lock after one hour.";
+                }
+                wipe(input->bytes);
                 receive(op, *result);
               },
               Qt::QueuedConnection);
@@ -1660,8 +1764,7 @@ class Window final : public QWidget {
       result = core.call(MYPASS_UNLOCK_LINKED, input.bytes, &stop);
     } else if (op == MYPASS_EXCHANGE) {
       QString account;
-      Buffer empty;
-      if (directory->linkedAccount(expectedOrigin) == linked && runSync(account, empty) &&
+      if (directory->linkedAccount(expectedOrigin) == linked && identifyAccount(account) &&
           account.toLatin1() == linked && !stop)
         result = core.call(op, linked, &stop);
       else result.status = MYPASS_UNAVAILABLE;
@@ -1724,6 +1827,8 @@ protected:
     return QWidget::event(e);
   }
 public:
+  bool createAfterLock = false;
+  std::function<void()> anotherVault;
   std::function<void(bool)> switchState;
   std::function<void(Id)> authenticatedVault;
 #ifdef MYPASS_TEST_HARNESS
@@ -1739,6 +1844,16 @@ public:
     requiresUnlock = state == Presence::Existing;
     if (requiresUnlock && !unsafe) linked = directory->linkedAccount(origin);
     setup();
+    QTimer::singleShot(0,this,[this]{
+      if (requiresUnlock && !unsafe && expectedOrigin != Id{} && !busy && password.text().isEmpty()) {
+        cache.bind(expectedOrigin);
+        Buffer saved;
+        if (cache.restore(saved.bytes)) {
+          stay->setChecked(true);
+          request(MYPASS_UNLOCK, std::move(saved.bytes));
+        }
+      } else discoverVault();
+    });
   }
   void addVaultActions(QWidget *actions) { gateForm->addWidget(actions); }
   void setVaultName(const QString &name) { vaultName.setText(name); controls(); }
@@ -1764,7 +1879,8 @@ private:
     });
     watchProvider();
     idle.setSingleShot(true);
-    idle.setInterval(5 * 60 * 1000);
+    idle.setTimerType(Qt::PreciseTimer);
+    qApp->installEventFilter(this);
     connect(&idle, &QTimer::timeout, this, [this] { seal(); });
     resize(760, 480);
     worker->moveToThread(&thread);
@@ -1773,16 +1889,57 @@ private:
     auto root = new QVBoxLayout(this);
     root->setContentsMargins(0,0,0,0);
 
-    auto bar = new QHBoxLayout;
+    heading = new smallthingz::Panel(smallthingz::Surface::Side,nullptr,QBoxLayout::LeftToRight);
+    auto bar = heading->box();
+    bar->setContentsMargins(14,8,14,8);
+    bar->setSpacing(10);
     vaultName.setText("MyPass");
     auto nameFont = font(); nameFont.setBold(true);
     nameFont.setPointSizeF(nameFont.pointSizeF()*1.4);
     vaultName.setFont(nameFont);
     bar->addWidget(&vaultName,1);
-    lock.setText("&Lock vault");
+    bar->addWidget(&tabs);
+    bar->addWidget(&kinds);
+    symbol(lock,"system-lock-screen","Lock vault");
     lock.setToolTip("Lock vault (Ctrl+L)");
+    settings = new smallthingz::IconButton("Settings","preferences-system",QStyle::SP_FileDialogDetailedView);
+    settings->setObjectName("vaultSettings");
+    auto vaultMenu = new QMenu(settings);
+    stay = vaultMenu->addAction("Stay unlocked until I lock");
+    stay->setCheckable(true);
+    stay->setChecked(QSettings("ItsMeSamey","MyPass").value(stayKey(),false).toBool());
+    sync = vaultMenu->addAction("Sync with Centeral");
+    sync->setCheckable(true);
+    sync->setObjectName("syncPasswords");
+    vaultMenu->addSeparator();
+    auto createVault = vaultMenu->addAction("Create another vault");
+    createVault->setObjectName("anotherVault");
+    connect(createVault,&QAction::triggered,this,[this]{
+      if (active && !busy && anotherVault) { createAfterLock = true; seal(); }
+    });
+    connect(stay,&QAction::triggered,this,[this](bool on){
+      if (!active || busy) return;
+      if (on) {
+        QMessageBox box(QMessageBox::Warning,"Stay unlocked",
+            "From your next unlock, save the master password in the Linux session keyring? Programs sharing that keyring can read it. Lock removes it.",
+            QMessageBox::Cancel | QMessageBox::Yes,this);
+        box.setDefaultButton(QMessageBox::Cancel);
+        editor=&box;
+        const bool accept=box.exec()==QMessageBox::Yes;
+        editor=nullptr;
+        if (!active || !accept) { stay->setChecked(false); return; }
+      } else cache.forget();
+      QSettings("ItsMeSamey","MyPass").setValue(stayKey(),on);
+      keep=on;
+      refreshIdle(bootMs());
+    });
+    connect(sync,&QAction::triggered,this,[this](bool on){ changeSync(on); });
+    smallthingz::compact(*vaultMenu);
+    settings->setMenu(vaultMenu);
+    settings->setPopupMode(QToolButton::InstantPopup);
+    bar->addWidget(settings);
     bar->addWidget(&lock);
-    root->addLayout(bar);
+    root->addWidget(heading);
     tabs.addTab("&All items");
     tabs.addTab("&Trash");
     tabs.setShape(QTabBar::RoundedNorth);
@@ -1796,6 +1953,8 @@ private:
     search.setClearButtonEnabled(true);
     search.setPlaceholderText("Search vault");
     search.setAccessibleName("Search vault");
+    addEye(password);
+    addEye(confirmation);
     password.setEchoMode(QLineEdit::Password);
     password.setPlaceholderText("Master password");
     password.setAccessibleName("Master password");
@@ -1822,59 +1981,72 @@ private:
     resolve.setObjectName("resolve");
     smallthingz::useFlatTabs(&tabs);
     smallthingz::useSlimBars(tree, "vault");
-    auto gate = new QVBoxLayout(&gatePanel);
-    auto form = new smallthingz::Panel(smallthingz::Surface::Content);
+    auto gate = gatePanel.box();
+    auto form = new QWidget;
     form->setMinimumWidth(360);
     form->setMaximumWidth(460);
     auto formLayout = gateForm = new QVBoxLayout;
-    form->box()->addLayout(formLayout);
+    form->setLayout(formLayout);
     formLayout->setContentsMargins(14,14,14,14);
     formLayout->setSpacing(10);
-    for (QWidget *control : QList<QWidget *>{&enter,&password,&confirmation,&sync,&lock,&search,&kinds})
+    for (QWidget *control : QList<QWidget *>{&enter,&password,&confirmation,&lock,&search,&kinds})
       control->setMinimumHeight(fontMetrics().height()+12);
     password.setTextMargins(6,0,6,0);
     confirmation.setTextMargins(6,0,6,0);
     enter.setDefault(true);
+    enter.setProperty("smallthingzPrimary",true);
     enter.setMinimumHeight(fontMetrics().height()+18);
-    enter.setStyleSheet("QPushButton:enabled { background: palette(highlight); color: palette(highlighted-text); border: 0; font-weight: bold; } QPushButton:pressed { border: 2px solid palette(text); }");
-    sync.setFlat(true);
-    gateHint.setText("Keep your master password safe. It can’t be reset.");
-    gateHint.setWordWrap(true);
-    gateHint.setAlignment(Qt::AlignCenter);
+
+
     gateTitle.setAlignment(Qt::AlignCenter);
     auto titleFont = gateTitle.font(); titleFont.setPointSizeF(titleFont.pointSizeF()*1.35);
     titleFont.setBold(true); gateTitle.setFont(titleFont);
     formLayout->addWidget(&gateTitle);
-    formLayout->addWidget(&gateHint);
+    progress.setRange(0,0);
+    progress.setFixedHeight(3);
+    progress.setTextVisible(false);
+    progress.setAccessibleName("Opening vault");
+    formLayout->addWidget(&progress);
     formLayout->addSpacing(6);
     formLayout->addWidget(&password);
     formLayout->addWidget(&confirmation);
     formLayout->addWidget(&enter);
-    formLayout->addWidget(&sync);
-    sync.setObjectName("syncPasswords");
-    connect(&sync, &QPushButton::clicked, this, [this] { syncPasswords(); });
     gate->addStretch();
     gate->addWidget(form, 0, Qt::AlignHCenter);
     gate->addStretch();
     root->addWidget(&gatePanel, 1);
-    auto layout = new QHBoxLayout(&vaultPanel);
+    auto layout = new QVBoxLayout(&vaultPanel);
     layout->setContentsMargins(0,0,0,0);
-    auto splitter = new QSplitter;
-    splitter->setChildrenCollapsible(false);
-    auto nav = new smallthingz::Panel(smallthingz::Surface::Side);
-    auto navLayout = nav->box();
-    navLayout->setContentsMargins(10,10,10,10);
-    navLayout->setSpacing(6);
-    for (auto *b : {&addLogin,&add,&addCard,&addIdentity,&addTotp,&view,&edit,&reveal,&copy,&move,&showCode,&copyCode,&replaceSeed})
-      b->setMinimumHeight(fontMetrics().height()+10);
+    auto page = new smallthingz::Panel(smallthingz::Surface::Content);
+    layout->addWidget(page);
+    auto listLayout = page->box();
+    listLayout->setContentsMargins(16,12,16,12);
+    listLayout->setSpacing(10);
     kinds.setAccessibleName("Filter by item type");
-    navLayout->addWidget(&tabs); navLayout->addWidget(&kinds);
-    navLayout->addSpacing(12); navLayout->addWidget(&addLogin);
-    navLayout->addWidget(&add); navLayout->addWidget(&addCard);
-    navLayout->addWidget(&addIdentity); navLayout->addWidget(&addTotp); navLayout->addStretch();
-    auto list = new QWidget; auto listLayout = new QVBoxLayout(list);
-    listLayout->addWidget(&search); listLayout->addWidget(&tree, 1);
-    auto detail = new smallthingz::Panel(smallthingz::Surface::Content);
+    centerSpace = new QSpacerItem(0,0);
+    listLayout->addItem(centerSpace);
+    auto actions = creationRow = new QHBoxLayout;
+    actions->addWidget(&search,1);
+    addLogin.setText("New login");
+    addLogin.setProperty("smallthingzPrimary",true);
+    actions->addWidget(&addLogin);
+    symbol(add,"document-new","New secure note");
+    actions->addWidget(&add);
+    otherTypes=new smallthingz::IconButton("More item types","list-add",QStyle::SP_FileIcon);
+    auto menu=new QMenu(otherTypes);
+    for(auto *b:{&addCard,&addIdentity,&addTotp}) {
+      b->setParent(&vaultPanel);
+      b->hide();
+      menu->addAction(b->text(),b,&QPushButton::click);
+    }
+    otherTypes->setMenu(menu);
+    otherTypes->setPopupMode(QToolButton::InstantPopup);
+    actions->addWidget(otherTypes);
+    actions->setAlignment(Qt::AlignCenter);
+    listLayout->addLayout(actions);
+    entries = new QSplitter;
+    entries->setChildrenCollapsible(false);
+    auto detail = new smallthingz::Panel(smallthingz::Surface::Side);
     auto detailLayout = detail->box();
     detailLayout->setContentsMargins(10,10,10,10);
     detailLayout->setSpacing(8);
@@ -1893,23 +2065,39 @@ private:
     codeTime.hide();
     codeTimer.setSingleShot(true);
     connect(&codeTimer,&QTimer::timeout,this,[this]{updateCodeTime();});
-    detailLayout->addWidget(&view); detailLayout->addWidget(&edit);
-    detailLayout->addWidget(&reveal); detailLayout->addWidget(&copy);
-    detailLayout->addWidget(&showCode);detailLayout->addWidget(&copyCode);detailLayout->addWidget(&replaceSeed);
-    detailLayout->addWidget(&move); detailLayout->addStretch();
-    auto scroll = new QScrollArea; scroll->setWidgetResizable(true);
-    scroll->setFrameShape(QFrame::NoFrame);
-    smallthingz::useSlimBars(*scroll, "detail");
-    scroll->setWidget(detail);
-    splitter->addWidget(nav); splitter->addWidget(list); splitter->addWidget(scroll);
-    splitter->setSizes({175,450,300});
-    splitter->setStretchFactor(1, 1); splitter->setStretchFactor(2, 1);
-    layout->addWidget(splitter);
+    symbol(edit,"document-edit","Edit entry");
+    symbol(reveal,"view-reveal","Reveal password");
+    symbol(copy,"edit-copy","Copy password");
+    symbol(showCode,"view-reveal","Show one-time code");
+    symbol(copyCode,"edit-copy","Copy one-time code");
+    symbol(replaceSeed,"document-edit","Replace authenticator");
+    auto tools = new QHBoxLayout;
+    for(auto *b : {&view,&reveal,&copy,&showCode,&copyCode,&edit,&replaceSeed})
+      tools->addWidget(b);
+    tools->addStretch();
+    tools->addWidget(&move);
+    detailLayout->addLayout(tools);
+    detailLayout->addStretch();
+    detailPane = new QScrollArea;
+    detailPane->setWidgetResizable(true);
+    detailPane->setFrameShape(QFrame::NoFrame);
+    smallthingz::useSlimBars(*detailPane,"detail");
+    detailPane->setWidget(detail);
+    tree.setFrameShape(QFrame::NoFrame);
+    tree.viewport()->setAutoFillBackground(false);
+    entries->addWidget(&tree);
+    entries->addWidget(detailPane);
+    entries->setSizes({450,300});
+    entries->setStretchFactor(0,1);
+    entries->setStretchFactor(1,1);
+    listLayout->addWidget(entries,1);
+    bottomSpace = new QSpacerItem(0,0);
+    listLayout->addItem(bottomSpace);
     root->addWidget(&vaultPanel, 1);
     root->addWidget(&resolve);
     status.setText(
         unsafe ? "Unsafe or incomplete vault storage. Access disabled."
-        : requiresUnlock ? "Vault locked"
+        : requiresUnlock ? ""
                          : "");
     status.setWordWrap(true);
     status.setTextFormat(Qt::PlainText);
@@ -1918,7 +2106,7 @@ private:
     connect(&enter, &QPushButton::clicked, this, [this] {
       const bool unlock = created || requiresUnlock;
       const bool match =
-          unlock || !directory || confirmation.text() == password.text();
+          !incoming.isEmpty() || unlock || !directory || confirmation.text() == password.text();
       auto b = password.text().toUtf8();
       password.setText({});
       confirmation.setText({});
@@ -1998,6 +2186,14 @@ private:
 
 public:
 #ifdef MYPASS_TEST_HARNESS
+  bool fixtureIdle() {
+    lockAt = bootMs() + 60000;
+    QEvent foreground(QEvent::WindowActivate);
+    eventFilter(window(), &foreground);
+    if (lockAt - bootMs() < hourMs - 1000) return false;
+    lockAt = bootMs();
+    return eventFilter(window(), &foreground) && !active && !idle.isActive();
+  }
   void fixtureHelperDir(const QString &dir) { helperDir = dir; }
   Ref fixtureSelected() const {
     const auto i = index();

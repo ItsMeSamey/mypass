@@ -13,6 +13,7 @@ tasks.named('preBuild').configure { dependsOn buildNative }
 
 android {
     namespace = 'dev.mypass'
+    testOptions.unitTests.includeAndroidResources = true
     compileSdk = 37
     buildTypes { debug { applicationIdSuffix ".syncqa" } }
     packaging {
@@ -43,4 +44,10 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
-dependencies { implementation project(':native-ui') }
+dependencies {
+    implementation project(':native-ui')
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.16.1'
+}
+
+apply from: project(':native-ui').file('gradle/native-screen.gradle')

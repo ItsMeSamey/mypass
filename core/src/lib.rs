@@ -33,3 +33,5 @@ fn token() -> Result<Id> {
 mod sync;
 #[cfg(feature = "centeral")]
 pub use sync::{sync_stdio,mobile_stdio};
+#[cfg(all(feature = "centeral", target_os = "linux"))]
+pub use sync::remote_vault;

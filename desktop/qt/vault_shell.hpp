@@ -86,7 +86,7 @@ class VaultShell final : public QWidget {
     switchVault.setEnabled(change);
     create.setText(catalog.vaults.isEmpty() ? "Create a vault" : "Create another vault");
     const bool creating = current && current->isCreating();
-    create.setVisible(!current || (!creating && current->canSwitch()));
+    create.setVisible(!current || choosing);
     create.setDefault(!current);
     refresh.setText(creating ? "Cancel" : "Check for vaults");
     refresh.setToolTip(creating ? "Cancel vault creation" : "Search again for local MyPass vaults");
@@ -95,7 +95,7 @@ class VaultShell final : public QWidget {
     refresh.setVisible(!current || (creating && current->canSwitch() &&
                         (!catalog.vaults.isEmpty() || catalog.unavailable)));
     options.setVisible(!current || (current->canSwitch() &&
-                       (!creating || !catalog.vaults.isEmpty() || catalog.unavailable)));
+                       (choosing || catalog.vaults.size()>1 || (creating && !catalog.vaults.isEmpty()) || catalog.unavailable)));
   }
   void discard() {
     if (current) {
@@ -118,6 +118,7 @@ class VaultShell final : public QWidget {
     slot = ownedName; origin = expected;
     current = new Window(std::move(directory), fresh, expected);
     current->setVaultName(title(slot));
+    current->anotherVault = [this]{ startCreate(); };
     current->switchState = [this](bool) { controls(); };
     current->authenticatedVault = [this](Id authenticated) {
       if (closing || authenticated == Id{} ||
@@ -273,7 +274,7 @@ public:
       choosing = false; controls();
     });
     welcome.setText("MyPass");
-    intro.setText("Checking for local vaults…");
+    intro.clear();
     controls();
     invoke({"list"});
   }
