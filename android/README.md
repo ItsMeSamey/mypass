@@ -32,7 +32,7 @@ MyPass enables sync with a verified paired Centeral account by default. It check
 
 Automatic sync runs on unlock and after saving, deleting or restoring a login. A signed Centeral change signal refreshes an open login list. While editing or viewing details, refresh waits until you return to the list. While locked, MyPass records only a pending flag. It runs no background service. Unlock also catches up after missed signals or interrupted publication.
 
-The app launches the bundled Rust helper for local storage and sync. Centeral receives encrypted login history. Native autofill is opt-in. Credential Manager and passkeys are disabled. See [provider policy](PROVIDERS.md).
+The app launches the bundled Rust helper for local storage and sync. Centeral receives encrypted login history. Native autofill is opt-in. [Device passkeys](passkeys/README.md) require Android Credential Manager opt-in. See [provider policy](PROVIDERS.md).
 
 ## Recovery checks
 

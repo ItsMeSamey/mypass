@@ -587,6 +587,12 @@ class MainActivity : Activity() {
                     android.net.Uri.parse("package:$packageName")))
             }.onFailure { notice = "Select MyPass in Android autofill settings." }
         }
+        action("Set up passkeys") {
+            if (unlocked) runCatching {
+                startActivity(Intent(android.provider.Settings.ACTION_CREDENTIAL_PROVIDER,
+                    android.net.Uri.parse("package:$packageName")))
+            }.onFailure { notice = "Select MyPass in Android Credential Manager." }
+        }
         val capable = biometrics.enabled || biometrics.available
         setting("Biometric unlock", capable && biometrics.automatic, capable, requireNotNull(getDrawable(R.drawable.mypass_biometric))) { on ->
             biometrics.automatic = on

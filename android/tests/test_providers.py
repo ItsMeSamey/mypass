@@ -22,6 +22,26 @@ class ProviderManifestTest(unittest.TestCase):
         self.assertEqual(approval.get(ANDROID+"exported"), "false")
         self.assertFalse(approval.findall("intent-filter"))
 
+    def test_passkey_provider_is_system_bound_and_approval_private(self):
+        main = ROOT / "passkeys/src/main"
+        manifest = ET.parse(main / "AndroidManifest.xml")
+        service, = manifest.findall("./application/service")
+        self.assertEqual(service.get(ANDROID+"name"), ".NativePasskeys")
+        self.assertEqual(service.get(ANDROID+"permission"), "android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE")
+        self.assertEqual(service.get(ANDROID+"exported"), "true")
+        action, = service.findall("intent-filter/action")
+        self.assertEqual(action.get(ANDROID+"name"), "android.service.credentials.CredentialProviderService")
+        metadata, = service.findall("meta-data")
+        self.assertEqual(metadata.get(ANDROID+"name"), "android.credentials.provider")
+        self.assertEqual(metadata.get(ANDROID+"resource"), "@xml/native_passkeys")
+        capability, = ET.parse(main / "res/xml/native_passkeys.xml").findall("./capabilities/capability")
+        self.assertEqual(capability.get("name"), "androidx.credentials.TYPE_PUBLIC_KEY_CREDENTIAL")
+        approval, = manifest.findall("./application/activity")
+        self.assertEqual(approval.get(ANDROID+"name"), ".PasskeyApproval")
+        self.assertEqual(approval.get(ANDROID+"exported"), "false")
+        self.assertFalse(approval.findall("intent-filter"))
+        self.assertIsNone(approval.get(ANDROID+"theme"))
+
     def test_sync_stays_in_its_variant(self):
         for variant, suffix in (("debug", ".syncqa"), ("release", "")):
             manifests = [ET.parse(ROOT / "app/src" / source / "AndroidManifest.xml")

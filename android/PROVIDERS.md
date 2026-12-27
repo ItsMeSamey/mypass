@@ -2,7 +2,7 @@
 
 Choose MyPass in Android's autofill settings from the unlocked vault. For native apps, save a login with a username and no website. MyPass offers a single-use prompt for a focused, explicitly tagged username and password pair. Unlock with an enrolled biometric or the master password, select a login, verify the app and confirm.
 
-The first fill binds the login to the package and pins the app's signing certificate on this device. MyPass rejects ambiguous forms, changed signers, web content, conflicted entries and deleted logins. Automatic saving, Credential Manager and passkeys are disabled.
+The first fill binds the login to the package and pins the app's signing certificate on this device. MyPass rejects ambiguous forms, changed signers, web content, conflicted entries and deleted logins. Automatic saving is disabled. For native apps, [passkeys](passkeys/README.md) use Android Credential Manager and Android Keystore.
 
 ## Web and credential provider requirements
 
@@ -13,7 +13,7 @@ The first fill binds the login to the package and pins the app's signing certifi
 
 ## Android-specific work still open
 
-Autofill requires a validated focused partition and a separate authenticated release step. Do not offer a dataset or save prompt for unrelated fields. Credential Manager must distinguish initial discovery from the final system request. Reject absent caller identity and validate the final caller again. Bind any future one-shot selection to its original request. For passkeys, require verified relying-party authorization, challenge, origin and user verification before delegating a supported operation to the Rust authenticator. The private key stays inside that boundary.
+Autofill requires a validated focused partition and a separate authenticated release step. Do not offer a dataset or save prompt for unrelated fields. Credential Manager must distinguish initial discovery from the final system request. Reject absent caller identity and validate the final caller again. Bind any future one-shot selection to its original request. For passkeys, require verified relying-party authorization, challenge, origin and user verification before authorizing an Android Keystore operation. The private key stays inside that boundary.
 
 Run `python3 tests/test_providers.py -v` for source manifest checks. These checks do not inspect a merged APK, compile Kotlin, verify callers or exercise system services. Before release, test permission enforcement, cancellation, a changed signer, wrong origin, wrong vault, stale selection and lock races on an isolated Android test fixture.
 

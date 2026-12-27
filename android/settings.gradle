@@ -1,4 +1,4 @@
 pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
 rootProject.name = 'MyPass'
-include ':app', ':native-ui'
+include ':app', ':native-ui', ':passkeys'
 project(':native-ui').projectDir = file('../ui/build.gradle').isFile() ? file('../ui') : file('../../ui')
