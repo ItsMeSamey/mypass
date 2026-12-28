@@ -2,13 +2,22 @@ package dev.mypass.passkeys
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.Signature
+import android.content.pm.SigningInfo
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.OutcomeReceiver
 import android.os.SystemClock
 import androidx.credentials.exceptions.CreateCredentialException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.ClearCredentialException
 import androidx.credentials.provider.BeginCreateCredentialResponse
 import androidx.credentials.provider.BeginCreatePublicKeyCredentialRequest
+import androidx.credentials.provider.BeginGetCredentialRequest
+import androidx.credentials.provider.BeginGetCredentialResponse
+import androidx.credentials.provider.BeginGetPublicKeyCredentialOption
+import androidx.credentials.provider.CallingAppInfo
+import androidx.credentials.provider.ProviderClearCredentialStateRequest
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -79,4 +88,88 @@ class EntryTest {
             assertNull(shadowOf(it.get()).resultIntent)
         }
     }
+    @Test fun canceledProviderRequestsNeverSupersedeClaimedOriginal() {
+        val app = RuntimeEnvironment.getApplication()
+        val service = Robolectric.buildService(NativePasskeys::class.java).create()
+        val provider = service.get()
+        val original = Selection(Options.parse(options,true),null,CancellationSignal())
+        val prefs = provider.getSharedPreferences("passkeys",0)
+        // Owned noncredential sentinel makes the generic get entry path
+        // eligible without creating a real signing key or passkey record.
+        prefs.edit().putString("fixture-presence","synthetic").commit()
+        Pending.offer(app,original)
+        assertSame(original,Pending.take(original.token))
+        val cancelled = CancellationSignal().apply { cancel() }
+        val create = BeginCreatePublicKeyCredentialRequest(options,null,Bundle(),null)
+        val getOptions = """{"rpId":"example.org","challenge":"QW5kcm9pZFRlc3RGaXh0dXJl"}"""
+        val get = BeginGetCredentialRequest(listOf(BeginGetPublicKeyCredentialOption(Bundle(),"fixture",getOptions)),null)
+        val signing = SigningInfo().also { shadowOf(it).setSignatures(arrayOf(Signature(byteArrayOf(1,2,3)))) }
+        val clear = ProviderClearCredentialStateRequest(CallingAppInfo("fixture.invalid",signing,null))
+        var clears = 0
+        val clearReceiver = object : OutcomeReceiver<Void?,ClearCredentialException> {
+            override fun onResult(result: Void?) { clears++ }
+            override fun onError(error: ClearCredentialException) { fail("Unexpected clear error") }
+        }
+        try {
+            provider.onBeginCreateCredentialRequest(create,cancelled,
+                object : OutcomeReceiver<BeginCreateCredentialResponse,CreateCredentialException> {
+                    override fun onResult(result: BeginCreateCredentialResponse) { fail("Canceled create callback") }
+                    override fun onError(error: CreateCredentialException) { fail("Canceled create error") }
+                })
+            assertTrue(Pending.active(original))
+            provider.onBeginGetCredentialRequest(get,cancelled,
+                object : OutcomeReceiver<BeginGetCredentialResponse,GetCredentialException> {
+                    override fun onResult(result: BeginGetCredentialResponse) { fail("Canceled get callback") }
+                    override fun onError(error: GetCredentialException) { fail("Canceled get error") }
+                })
+            assertTrue(Pending.active(original))
+            provider.onClearCredentialStateRequest(clear,cancelled,clearReceiver)
+            assertEquals(0,clears)
+            assertTrue(Pending.active(original))
+
+            val invalid = Selection(Options.parse(options,true),null,cancelled)
+            assertThrows(IllegalStateException::class.java) { Pending.offer(app,invalid) }
+            assertTrue(Pending.active(original))
+            Pending.cancel(invalid)
+            assertTrue(Pending.active(original))
+            provider.onClearCredentialStateRequest(clear,CancellationSignal(),clearReceiver)
+            assertEquals(1,clears)
+            assertFalse(Pending.active(original))
+        } finally {
+            Pending.cancel(original)
+            prefs.edit().remove("fixture-presence").commit()
+            service.destroy()
+        }
+    }
+
+    @Test fun lateCancellationCancelsOnlyExactOwnedPendingSender() {
+        val app = RuntimeEnvironment.getApplication()
+        fun issue(signal: CancellationSignal) = Selection(Options.parse(options,true),null,signal)
+        val originalSignal = CancellationSignal()
+        val original = issue(originalSignal)
+        val originalSender = Pending.offer(app,original)
+        assertSame(original,Pending.take(original.token))
+        assertFalse(shadowOf(originalSender).isCanceled)
+        originalSignal.cancel()
+        assertFalse(Pending.active(original))
+        assertTrue(shadowOf(originalSender).isCanceled)
+
+        val predecessorSignal = CancellationSignal()
+        val predecessor = issue(predecessorSignal)
+        val predecessorSender = Pending.offer(app,predecessor)
+        val successorSignal = CancellationSignal()
+        val successor = issue(successorSignal)
+        val successorSender = Pending.offer(app,successor)
+        try {
+            assertTrue(shadowOf(predecessorSender).isCanceled)
+            assertSame(successor,Pending.take(successor.token))
+            predecessorSignal.cancel()
+            assertTrue(Pending.active(successor))
+            assertFalse(shadowOf(successorSender).isCanceled)
+            successorSignal.cancel()
+            assertFalse(Pending.active(successor))
+            assertTrue(shadowOf(successorSender).isCanceled)
+        } finally { Pending.cancel(successor) }
+    }
+
 }

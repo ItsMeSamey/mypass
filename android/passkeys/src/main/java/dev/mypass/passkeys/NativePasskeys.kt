@@ -12,6 +12,7 @@ import androidx.credentials.GetPublicKeyCredentialOption
 import androidx.credentials.exceptions.*
 import androidx.credentials.provider.*
 import java.util.UUID
+import java.lang.ref.WeakReference
 
 private fun CallingAppInfo.native(): NativeClient {
     require(!isOriginPopulated())
@@ -33,6 +34,12 @@ internal class Selection(
     val token = UUID.randomUUID().toString()
     val deadline = SystemClock.elapsedRealtime() + 90_000
     fun valid() = !signal.isCanceled && SystemClock.elapsedRealtime() < deadline
+    fun retireOnCancellation() {
+        // The platform may retain its query signal after a replacement;
+        // don't retain an obsolete approval or clear a listener in-flight.
+        val exact = WeakReference(this)
+        signal.setOnCancelListener { exact.get()?.let { Pending.cancel(it) } }
+    }
     fun verify(intent: Intent): NativeClient {
         val client = if (options.create) {
             val request = requireNotNull(PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent))
@@ -55,14 +62,30 @@ internal class Selection(
 /** Mutable only for Android's final provider request. Never read app-supplied extras. */
 internal object Pending {
     private var selected: Selection? = null
+    private var selectedSender: PendingIntent? = null
     private var claimed = false
-    @Synchronized fun offer(context: Context, request: Selection): PendingIntent {
-        val intent = Intent(context,PasskeyApproval::class.java).setAction(request.token)
-        val sender = PendingIntent.getActivity(context,0,intent,
-            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_MUTABLE)
-        selected = request
-        claimed = false
-        return sender
+    fun offer(context: Context, request: Selection): PendingIntent {
+        check(request.valid())
+        // Android can wait for a running cancel callback while registering a
+        // listener. Arm outside the owner monitor, then repeat admission.
+        request.retireOnCancellation()
+        return synchronized(this) {
+            check(request.valid())
+            val intent = Intent(context,PasskeyApproval::class.java).setAction(request.token)
+            val sender = PendingIntent.getActivity(context,0,intent,
+                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_MUTABLE)
+            // Cancellation before publication must not retire the prior approval.
+            if (!request.valid()) {
+                sender.cancel()
+                error("Passkey request unavailable")
+            }
+            val previous = selectedSender
+            selected = request
+            selectedSender = sender
+            claimed = false
+            previous?.let { runCatching { it.cancel() } }
+            sender
+        }
     }
     @Synchronized fun take(token: String?): Selection? {
         val s = selected ?: return null
@@ -72,7 +95,13 @@ internal object Pending {
     }
     @Synchronized fun active(s: Selection) = selected === s && claimed && s.valid()
     @Synchronized fun cancel(s: Selection? = null) {
-        if (s == null || s === selected) selected = null
+        if (s == null || s === selected) {
+            val sender = selectedSender
+            selected = null
+            selectedSender = null
+            claimed = false
+            sender?.let { runCatching { it.cancel() } }
+        }
     }
 }
 
@@ -81,13 +110,18 @@ class NativePasskeys : CredentialProviderService() {
         request: BeginCreateCredentialRequest, cancellationSignal: CancellationSignal,
         callback: OutcomeReceiver<BeginCreateCredentialResponse,CreateCredentialException>
     ) {
+        if (cancellationSignal.isCanceled) return
+        var offered: Selection? = null
         val result = runCatching {
             require(request is BeginCreatePublicKeyCredentialRequest && request.clientDataHash == null)
             val options = Options.parse(request.requestJson,true)
             val ticket = Selection(options,request.callingAppInfo?.native(),cancellationSignal)
-            val entry = CreateEntry.Builder("MyPass on this device",Pending.offer(this,ticket)).build()
+            val sender = Pending.offer(this,ticket)
+            offered = ticket
+            val entry = CreateEntry.Builder("MyPass on this device",sender).build()
             BeginCreateCredentialResponse(listOf(entry))
         }.getOrNull()
+        if (result == null || cancellationSignal.isCanceled) offered?.let { Pending.cancel(it) }
         if (!cancellationSignal.isCanceled) {
             if (result == null) callback.onError(CreateCredentialUnknownException())
             else callback.onResult(result)
@@ -98,6 +132,8 @@ class NativePasskeys : CredentialProviderService() {
         request: BeginGetCredentialRequest, cancellationSignal: CancellationSignal,
         callback: OutcomeReceiver<BeginGetCredentialResponse,GetCredentialException>
     ) {
+        if (cancellationSignal.isCanceled) return
+        var offered: Selection? = null
         val result = runCatching {
             val input = request.beginGetCredentialOptions.single() as BeginGetPublicKeyCredentialOption
             require(input.clientDataHash == null)
@@ -106,9 +142,12 @@ class NativePasskeys : CredentialProviderService() {
             val prefs = getSharedPreferences("passkeys",MODE_PRIVATE)
             require(if (client != null) prefs.contains(options.scope(client)) else prefs.all.isNotEmpty())
             val ticket = Selection(options,client,cancellationSignal)
-            val entry = PublicKeyCredentialEntry.Builder(this,"MyPass",Pending.offer(this,ticket),input).build()
+            val sender = Pending.offer(this,ticket)
+            offered = ticket
+            val entry = PublicKeyCredentialEntry.Builder(this,"MyPass",sender,input).build()
             BeginGetCredentialResponse(listOf(entry))
         }.getOrNull()
+        if (result == null || cancellationSignal.isCanceled) offered?.let { Pending.cancel(it) }
         if (!cancellationSignal.isCanceled) callback.onResult(result ?: BeginGetCredentialResponse())
     }
 
@@ -116,6 +155,7 @@ class NativePasskeys : CredentialProviderService() {
         request: ProviderClearCredentialStateRequest, cancellationSignal: CancellationSignal,
         callback: OutcomeReceiver<Void?,ClearCredentialException>
     ) {
+        if (cancellationSignal.isCanceled) return
         Pending.cancel()
         if (!cancellationSignal.isCanceled) callback.onResult(null)
     }
