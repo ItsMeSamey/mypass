@@ -69,6 +69,9 @@ class MainActivity : Activity() {
     private val identityWorker = Executors.newSingleThreadExecutor()
     private val identityDiscovery = AtomicBoolean(false)
     private var foreground = false
+    private val wakeOwner = Any()
+    private val syncVisit = SyncWakeVisit()
+    private var listWake: (() -> Unit)? = null
     private var expires = 0L
     private val timeout = Runnable { if (foreground) lockNow() else retire() }
     @Volatile private var epoch = 0L
@@ -129,6 +132,8 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         foreground = true
+        val visit = syncVisit.begin()
+        PasswordsChanged.wakes.retire(wakeOwner)
         discoverSyncReview()
         if (!unlocked && busy) {
             root.visibility = View.VISIBLE
@@ -139,9 +144,12 @@ class MainActivity : Activity() {
             worker.execute {
                 val valid = runCatching { screenSession.restore().fill('\u0000') }.isSuccess
                 timer.post {
-                    if (token != epoch || !foreground) return@post
+                    if (token != epoch || !foreground || !syncVisit.isCurrent(visit)) return@post
                     if (!valid || !screenSession.interactive || SystemClock.elapsedRealtime() >= expires) lockNow()
-                    else if (syncPrefs.getBoolean("pending", false)) PasswordsChanged.onChange?.invoke()
+                    else {
+                        admitSyncWake(visit)
+                        if (syncPrefs.getBoolean("pending", false)) wakeOwnSync()
+                    }
                     root.visibility = View.VISIBLE
                 }
             }
@@ -150,9 +158,30 @@ class MainActivity : Activity() {
         if (unlocked && SystemClock.elapsedRealtime() >= expires) retire()
         if (unlocked) {
             resetTimeout()
-            if (syncPrefs.getBoolean("pending", false)) PasswordsChanged.onChange?.invoke()
+            admitSyncWake(visit)
+            if (syncPrefs.getBoolean("pending", false)) wakeOwnSync()
         } else checkVault()
         root.visibility = View.VISIBLE
+    }
+
+    private fun syncWakeReady(): Boolean = foreground && unlocked && syncVisit.ready() != null
+
+    private fun activateSyncWake() {
+        if (syncWakeReady()) listWake?.let { PasswordsChanged.wakes.register(wakeOwner,it) }
+    }
+
+    private fun admitSyncWake(visit: Any?) {
+        if (!foreground || !unlocked || !syncVisit.admit(visit)) return
+        activateSyncWake()
+    }
+
+    private fun suspendSyncWake() {
+        syncVisit.retireAdmission()
+        PasswordsChanged.wakes.retire(wakeOwner)
+    }
+
+    private fun wakeOwnSync() {
+        if (syncWakeReady()) PasswordsChanged.wakes.notifyOwner(wakeOwner)
     }
 
     private fun resetTimeout() {
@@ -173,6 +202,8 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         foreground = false
+        syncVisit.pause()
+        PasswordsChanged.wakes.retire(wakeOwner)
         root.visibility = View.INVISIBLE
         hide()
         if (isFinishing || (!unlocked && !biometrics.prompting) || (unlocked && screenSession.enabled && !stayUnlocked))
@@ -221,6 +252,7 @@ class MainActivity : Activity() {
         // A retired in-flight exchange has an unknown outcome. The next
         // authenticated session may catch up, but a disconnected account may not.
         if (syncing) sessionAccount?.let(::recordSyncPending)
+        suspendSyncWake()
         if (!preserve) retireSaved()
         resumeAdmitted = false
         stayUnlocked = false
@@ -296,7 +328,8 @@ class MainActivity : Activity() {
     }
 
     private fun clear() {
-        PasswordsChanged.onChange = null
+        listWake = null
+        PasswordsChanged.wakes.retire(wakeOwner)
         updateList = null
         hide()
         secrets.forEach { it.text.clear() }
@@ -507,6 +540,7 @@ class MainActivity : Activity() {
                 stayUnlocked = screenSession.enabled
                 resetTimeout()
                 sessionAccount = account
+                admitSyncWake(syncVisit.current())
                 afterChange(rows)
             }
         }
@@ -585,6 +619,7 @@ class MainActivity : Activity() {
                 stayUnlocked = saved && untilLock
                 resetTimeout()
                 sessionAccount = selected
+                admitSyncWake(syncVisit.current())
                 afterChange(rows)
                 if (retirementWarning.isNotEmpty()) notice = retirementWarning
                 else if (untilLock && !saved) notice = "Open Centeral to keep MyPass unlocked."
@@ -756,19 +791,24 @@ class MainActivity : Activity() {
     private fun exchange(account: String, newDemand: Boolean = false) {
         val link = syncLink()
         if (newDemand && link.permits(account)) syncPrefs.signalDemand()
+        if (link.permits(account) && !syncWakeReady()) {
+            recordSyncPending(account)
+            return
+        }
         when (syncAdmission(link, account, busy, syncing)) {
             SyncAdmission.IGNORE -> return
             SyncAdmission.DEFER -> { recordSyncPending(account); return }
             SyncAdmission.START -> Unit
         }
         val token = epoch
+        val visit = checkNotNull(syncVisit.ready())
         syncing = true
         val demand = syncPrefs.ensureDemand()
         worker.execute {
             if (token != epoch) return@execute
             // Recheck persisted ownership before touching the provider. A
             // settings disconnect may race with queued (not yet admitted) work.
-            val admitted = !syncPrefs.getBoolean("off", false) &&
+            val admitted = syncVisit.permits(visit) && !syncPrefs.getBoolean("off", false) &&
                 syncPrefs.getString("account", null) == account
             val merged = if (admitted) runCatching { session.exchange(account) }.getOrNull() else null
             timer.post {
@@ -782,8 +822,7 @@ class MainActivity : Activity() {
                     if (syncLink().permits(account)) {
                         syncPrefs.completeDemand(demand)
                         if (notice == SYNC_RETRY_MESSAGE) notice = ""
-                        if (foreground && syncPrefs.getBoolean("pending", false))
-                            PasswordsChanged.onChange?.invoke()
+                        if (syncPrefs.getBoolean("pending", false)) wakeOwnSync()
                     }
                 } else when (syncFailure(syncLink(), account, admitted, session.active())) {
                     SyncFailure.LOCK -> {
@@ -795,7 +834,14 @@ class MainActivity : Activity() {
                         recordSyncPending(account)
                         notice = SYNC_RETRY_MESSAGE
                     }
-                    SyncFailure.IGNORE -> Unit
+                    SyncFailure.IGNORE -> {
+                        // This Activity may have revalidated a new foreground
+                        // visit while the old queued transaction was retiring.
+                        // Retry only our own current registered list, never a
+                        // different Activity, and retain the durable demand.
+                        if (!admitted && !syncVisit.permits(visit) && syncPrefs.getBoolean("pending", false))
+                            wakeOwnSync()
+                    }
                 }
             }
         }
@@ -961,8 +1007,10 @@ class MainActivity : Activity() {
         }
         updateList?.invoke(rows)
         if (linked == null) return
-        PasswordsChanged.onChange = { if (foreground) exchange(linked) }
-        if (retry && syncPrefs.getBoolean("pending", false)) PasswordsChanged.onChange?.invoke()
+        val token = epoch
+        listWake = { if (epoch == token && syncWakeReady() && syncLink().permits(linked)) exchange(linked) }
+        activateSyncWake()
+        if (retry && syncPrefs.getBoolean("pending", false)) wakeOwnSync()
     }
 
     private fun detail(row: LoginRow, previous: () -> Unit) {

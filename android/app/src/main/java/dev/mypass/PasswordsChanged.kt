@@ -44,10 +44,10 @@ class PasswordsChanged : BroadcastReceiver() {
         }
         if (intent.action != "$peer.PASSWORDS_CHANGED" || !context.syncPrefs.contains("account")) return
         context.syncPrefs.signalDemand()
-        onChange?.invoke()
+        wakes.notifyCurrent()
     }
 
     internal companion object {
-        var onChange: (() -> Unit)? = null
+        val wakes = SyncWakeOwners()
     }
 }
