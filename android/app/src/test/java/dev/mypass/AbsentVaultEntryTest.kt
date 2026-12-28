@@ -106,6 +106,32 @@ class AbsentVaultEntryTest {
         assertEquals(before,snapshot())
     }
 
+    @Test fun authenticatedProcessWithMissingDurableMarkerCannotRenderCreate() {
+        clearAll()
+        assertTrue(PersonalVaultReceipt.afterAuthenticatedOpen(app)) // owned synthetic boundary
+        // Model loss of the only durable marker while the same app is alive.
+        // The production flow must not write or recreate this metadata here.
+        assertTrue(preferences("personal-vault-presence").edit().clear().commit())
+        val before=snapshot()
+        val controller=Robolectric.buildActivity(MainActivity::class.java).create()
+        val activity=controller.get()
+        try {
+            assertEquals(VaultEntry.Recovery,entry(activity,false))
+            assertEquals(VaultEntry.Unlock,entry(activity,true))
+            val gate=MainActivity::class.java.getDeclaredMethod("gate",Boolean::class.javaPrimitiveType,String::class.java)
+            gate.isAccessible=true;gate.invoke(activity,true,"")
+            val root=MainActivity::class.java.getDeclaredField("root").apply { isAccessible=true }.get(activity) as ViewGroup
+            fun fields(view: View): Int = when (view) {
+                is EditText -> 1
+                is ViewGroup -> (0 until view.childCount).sumOf { fields(view.getChildAt(it)) }
+                else -> 0
+            }
+            assertTrue(root.childCount>0);assertEquals(0,fields(root))
+            assertEquals(before,snapshot())
+        } finally { controller.destroy() }
+        assertEquals(before,snapshot())
+    }
+
     @Test fun actualMissingVaultGateDoesNotRenderPasswordFieldsOrForget() {
         clearAll()
         seed("biometric") { it.putString("personal.unlock","owned synthetic enrollment") }
