@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <mypass_local_v2.h>
 #include <utility>
 #include <time.h>
@@ -20,6 +21,19 @@ inline qint64 bootMs() {
   timespec t{};
   if (clock_gettime(CLOCK_BOOTTIME, &t)) return -1;
   return qint64(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
+}
+inline bool validTotpWindow(quint64 start,quint64 end) {
+  return end>start && end-start<=300 && start%(end-start)==0 &&
+         end<=quint64(std::numeric_limits<qint64>::max()/1000);
+}
+inline bool validTotpPayload(QByteArrayView b) {
+  if (b.size()!=23 && b.size()!=25) return false;
+  const auto start=qFromLittleEndian<quint64>(b.data());
+  const auto end=qFromLittleEndian<quint64>(b.data()+8);
+  const int n=quint8(b[16]);
+  if ((n!=6 && n!=8) || b.size()!=17+n || !validTotpWindow(start,end)) return false;
+  for (int j=0;j<n;++j) if (b[17+j]<'0'||b[17+j]>'9') return false;
+  return true;
 }
 inline Id token() {
   const auto raw = QUuid::createUuid().toRfc4122();
@@ -169,8 +183,17 @@ struct Lease {
 class Session {
   Id client{}, session{};
   bool opened = false, poisoned = false;
+#ifdef MYPASS_TEST_HARNESS
+  bool fixtureLateCompletedTotp = false;
+#endif
 
 public:
+#ifdef MYPASS_TEST_HARNESS
+  // Simulate an admission deadline crossing only after a real successful
+  // native response is copied and released, never alter native clocks.
+  void fixtureExpireNextCompletedTotp() { fixtureLateCompletedTotp=true; }
+  bool fixtureLateTotpPending() const { return fixtureLateCompletedTotp; }
+#endif
   std::function<bool(int, Id, Id)> beforeWrite;
   struct Pending {
     Id expected{}, admission{}, durable{};
@@ -402,10 +425,25 @@ public:
     // Rust Reply.deadline is nonzero only for promotion or successful
     // disclosure. Keep exact nonpromotion COMMITTED receipts after a clock
     // boundary; do not use a late promotion or display a late disclosure.
-    if ((promote || disclosure) && mypass_local_v2_now_ms() >= p.deadline)
-      return a;
     if (promote != (next != Id{}))
       return a;
+    if (promote || disclosure) {
+      bool late = mypass_local_v2_now_ms() >= p.deadline;
+#ifdef MYPASS_TEST_HARNESS
+      if (op==MYPASS_TOTP_CODE && fixtureLateCompletedTotp) {
+        fixtureLateCompletedTotp=false;
+        late=true;
+      }
+#endif
+      if (late) {
+        // Only an exact completed, copied and released code reply is known
+        // not to have a pending native lease or storage/owner error. Its
+        // expiration is recoverable without locking the authenticated vault.
+        if (op==MYPASS_TOTP_CODE && validTotpPayload(QByteArrayView(b+36,qsizetype(l.length-36))))
+          a.status=MYPASS_TOO_LATE;
+        return a;
+      }
+    }
     if (promote) {
       if (l.length != 36 || next == session)
         return a;

@@ -258,8 +258,7 @@ struct TotpWindow {
   quint64 start=0,end=0;
   qint64 wallAtCopy=-1, bootAtCopy=-1;
   bool valid() const {
-    return end>start && end-start<=300 && start%(end-start)==0 &&
-           end<=quint64(std::numeric_limits<qint64>::max()/1000);
+    return validTotpWindow(start,end);
   }
   // Absolute time, original lifetime and suspend-aware elapsed time must
   // all still agree. Neither a queued callback nor a rollback renews it.
@@ -279,13 +278,10 @@ struct TotpCode {
   QString digits;
   ~TotpCode() { wipeText(digits); }
   bool decode(const QByteArray &b) {
-    if (b.size()!=23 && b.size()!=25) return false;
+    if (!validTotpPayload(b)) return false;
     window.start=qFromLittleEndian<quint64>(b.constData());
     window.end=qFromLittleEndian<quint64>(b.constData()+8);
-    const int n=quint8(b[16]);
-    if ((n!=6 && n!=8) || b.size()!=17+n || !window.valid()) return false;
-    for (int j=0;j<n;++j) if (b[17+j]<'0'||b[17+j]>'9') return false;
-    digits=QString::fromLatin1(b.constData()+17,n);
+    digits=QString::fromLatin1(b.constData()+17,quint8(b[16]));
     return true;
   }
 };
@@ -1527,7 +1523,7 @@ class Window final : public QWidget {
     const bool expiringSuccess = op == MYPASS_CREATE || op == MYPASS_UNLOCK ||
                                  op == MYPASS_LIVE || op == MYPASS_TRASH ||
                                  op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
-                                 op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE || op == MYPASS_TOTP_CODE ||
+                                 op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE ||
                                  op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH;
     if (expiringSuccess && mypass_local_v2_now_ms() >= a.deadline) {
       wipe(a.payload.bytes);
@@ -1587,7 +1583,11 @@ class Window final : public QWidget {
         hideReveal();return;
       }
       code.window.wallAtCopy=a.totpWallAtCopy; code.window.bootAtCopy=a.totpBootAtCopy;
-      if(!code.window.remaining()){status.setText("Code expired. Show or copy a new code.");return;}
+      // A successful authenticated, selected code can become stale in the
+      // UI queue. Do not lock a healthy vault just to discard this code.
+      if(mypass_local_v2_now_ms()>=a.deadline || !code.window.remaining()){
+        status.setText("Code expired. Show or copy a new code.");return;
+      }
       if(intent==ReadIntent::Copy){
         if(ClipboardLease::instance().publishCode(code.digits,code.window)) copied(copyCode);
         else status.setText("Code expired. Show or copy a new code.");
@@ -2598,14 +2598,15 @@ public:
   }
   // Only the isolated linked fixture supplies literal delayed replies. The
   // real native request remains exercised separately by the product test.
-  void fixtureReceiveTotp(bool clipboard, const TotpWindow &window, QByteArray digits) {
+  void fixtureReceiveTotp(bool clipboard, const TotpWindow &window, QByteArray digits,
+                          bool admissionExpired=false) {
     const Ref selected=fixtureSelected();
     if (!selectedRef(selected) || rows.at(index()).kind!=5) return;
     hideReveal();
     intent=clipboard ? ReadIntent::Copy : ReadIntent::View;
     codeIntentEpoch=revealEpoch;
     Answer a;
-    a.status=MYPASS_OK; a.deadline=mypass_local_v2_now_ms()+60000;
+    a.status=MYPASS_OK; a.deadline=mypass_local_v2_now_ms()+(admissionExpired ? 0 : 60000);
     a.readItem=selected.id; a.readRevision=selected.revision;
     a.totpWallAtCopy=window.wallAtCopy; a.totpBootAtCopy=window.bootAtCopy;
     a.payload.bytes.resize(17);

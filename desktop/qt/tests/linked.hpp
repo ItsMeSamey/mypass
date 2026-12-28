@@ -860,6 +860,14 @@ inline bool totpReceiptWindowTest() {
   CHECK(!malformed.valid()&&!tooLong.valid()&&!overflow.valid());
   const TotpWindow one{12,13,12000,10};
   CHECK(one.remaining(12999,1009)==1&&one.remaining(13000,1010)==0);
+  QByteArray frame(17,0);
+  qToLittleEndian<quint64>(120,frame.data());
+  qToLittleEndian<quint64>(150,frame.data()+8);
+  frame[16]=6; frame.append("123456");
+  CHECK(validTotpPayload(frame)&&!validTotpPayload(frame.chopped(1)));
+  frame[16]=8; CHECK(!validTotpPayload(frame)); frame[16]=6;
+  frame[17]='x'; CHECK(!validTotpPayload(frame)); frame[17]='1';
+  qToLittleEndian<quint64>(121,frame.data()); CHECK(!validTotpPayload(frame));
   return true;
 }
 inline TotpWindow fixtureCodeWindow() {
@@ -1018,6 +1026,13 @@ inline bool totpProductTest(const QString &root) {
     CHECK(shown->text().isEmpty()&&expiry->text().isEmpty());
     w.fixtureReceiveTotp(true,rollback,"445566");
     CHECK(clipboard->text(QClipboard::Clipboard)=="external literal sentinel");
+    // A valid current-window code can nevertheless miss its original
+    // admission deadline in the UI queue. Discard it without locking.
+    w.fixtureReceiveTotp(false,literal,"991122",true);
+    CHECK(shown->text().isEmpty()&&expiry->text().isEmpty()&&w.fixtureSelected().id==live.id);
+    CHECK(button("showTotpCode")->isEnabled()&&button("copyTotpCode")->isEnabled());
+    w.fixtureReceiveTotp(true,literal,"991122",true);
+    CHECK(clipboard->text(QClipboard::Clipboard)=="external literal sentinel"&&w.fixtureSelected().id==live.id);
     w.fixtureReceiveTotp(false,literal,"778899");
     CHECK(shown->text()=="778899"&&expiry->isVisible());
     w.fixtureReceiveTotp(true,literal,"778899");
@@ -1058,6 +1073,23 @@ inline bool totpProductTest(const QString &root) {
   CHECK(typed.status==MYPASS_OK&&parsePreview(typed.payload.bytes,false,0,total,rows,true)&&rows.size()==1&&rows[0].kind==5&&rows[0].ref.revision==live.revision);
   CHECK(!typed.payload.bytes.contains("BBBBBBBBBBBBBBBB")&&!typed.payload.bytes.contains("AAAAAAAAAAAAAAAA"));
   CHECK(s.call(MYPASS_READ_LOCAL,reference(live)).status==MYPASS_UNAVAILABLE);
+  // Actual native copied/released code, with only its completed reply's
+  // controller deadline made late. A rollover before copy may reject first.
+  const auto owner=s.current();
+  s.fixtureExpireNextCompletedTotp();
+  for (int attempt=0;attempt<3&&s.fixtureLateTotpPending();++attempt) {
+    auto expired=s.call(MYPASS_TOTP_CODE,reference(live));
+    CHECK(expired.status==MYPASS_TOO_LATE&&expired.payload.bytes.isEmpty());
+  }
+  CHECK(!s.fixtureLateTotpPending()&&s.current()==owner);
+  bool fresh=false;
+  for (int attempt=0;attempt<3&&!fresh;++attempt) {
+    auto reply=s.call(MYPASS_TOTP_CODE,reference(live));
+    if (reply.status==MYPASS_TOO_LATE) { CHECK(reply.payload.bytes.isEmpty()); continue; }
+    CHECK(reply.status==MYPASS_OK&&validTotpPayload(reply.payload.bytes));
+    fresh=true;
+  }
+  CHECK(fresh&&s.current()==owner);
   CHECK(s.lock()==MYPASS_OK&&s.close()==MYPASS_OK);
   return true;
 }
