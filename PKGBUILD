@@ -1,7 +1,7 @@
 # Maintainer: ItsMeSamey
 pkgname=itsmesamey.mypass
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Local personal password manager with encrypted Rust vault and Qt desktop'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
@@ -9,9 +9,9 @@ license=('MIT')
 depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'openssl' 'hicolor-icon-theme' 'python')
 makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf')
 _ui_pin=b1b5baad32e3705fd5522aef8252b404fb2320b3
-# Put the verified git archive in SRCDEST before building.
-source=("smallthingz-ui-${_ui_pin}.tar.gz")
-sha256sums=('b558a23c7b09f4a143475dbcff1d74244ecfceaaf5559f3bedf2c446d41f92a2')
+# Immutable public UI source; verify the official archive before building.
+source=("smallthingz-ui-${_ui_pin}.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/${_ui_pin}")
+sha256sums=('fb5106122b091e9ed4156d831d20d78e52784082473c600d241f1b2a2a5538bb')
 # Keep the exact tested executable and private shared library.
 options=('!debug' '!lto' '!strip')
 

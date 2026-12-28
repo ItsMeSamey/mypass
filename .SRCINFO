@@ -1,6 +1,6 @@
 pkgbase = itsmesamey.mypass
 	pkgdesc = Local personal password manager with encrypted Rust vault and Qt desktop
-	pkgver = 0.3.0
+	pkgver = 0.1.0
 	pkgrel = 3
 	url = https://github.com/ItsMeSamey/mypass
 	arch = x86_64
@@ -13,14 +13,17 @@ pkgbase = itsmesamey.mypass
 	makedepends = python
 	makedepends = pkgconf
 	depends = qt6-base
+	depends = qt6-svg
 	depends = glibc
 	depends = libgcc
 	depends = libstdc++
+	depends = openssl
 	depends = hicolor-icon-theme
+	depends = python
 	options = !debug
 	options = !lto
 	options = !strip
-	source = smallthingz-ui-0be9246371e841ccd31e7c30f21aa2ca97405adf.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/0be9246371e841ccd31e7c30f21aa2ca97405adf
-	sha256sums = cfef84c15a850d4251cd475268eeb9815576e07ae41a127ed4a772e900ce4dbd
+	source = smallthingz-ui-b1b5baad32e3705fd5522aef8252b404fb2320b3.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/b1b5baad32e3705fd5522aef8252b404fb2320b3
+	sha256sums = fb5106122b091e9ed4156d831d20d78e52784082473c600d241f1b2a2a5538bb
 
 pkgname = itsmesamey.mypass

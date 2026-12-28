@@ -627,7 +627,9 @@ inline bool uiTest(Window &w) {
   CHECK(imported.valid());
   w.fixtureReplace(priorIdentity, imported.encoded());
   CHECK(wait() && find(identityId));
-  tree->setCurrentItem(find(identityId));
+  // Replacing an entry also reloads the list. Keep the same entry selected
+  // with its fresh revision, without revealing any value or reselecting it.
+  CHECK(tree->currentItem() == find(identityId));
   const auto importedRef = w.fixtureSelected();
   CHECK(importedRef.id == priorIdentity.id && importedRef.revision != priorIdentity.revision);
   CHECK(openExtra(identityId, "identityEditor", [&](QDialog *dialog) {
@@ -649,7 +651,7 @@ inline bool uiTest(Window &w) {
     actions->button(QDialogButtonBox::Save)->click();
     return true;
   }));
-  tree->setCurrentItem(find(identityId));
+  CHECK(tree->currentItem() == find(identityId));
   const auto editedIdentity = w.fixtureSelected();
   CHECK(editedIdentity.id == importedRef.id && editedIdentity.revision != importedRef.revision);
   CHECK(openExtra(cardId, "cardEditor", [&](QDialog *dialog) {

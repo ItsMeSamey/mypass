@@ -563,6 +563,7 @@ class Window final : public QWidget {
       requiresUnlock = true;
   }
   QList<Row> rows;
+  Id restoreSelection{};
   quint32 previewTotal = 0;
   enum class ReadIntent { Edit, View, Reveal, Copy, Browser };
   QWidget vaultPanel;
@@ -708,6 +709,7 @@ class Window final : public QWidget {
     detailInfo.setText(info);
   }
   void clearRows() {
+    restoreSelection = {};
     tree.clear();
     for (auto &r : rows)
       for (auto *v : {&r.title, &r.username, &r.origin}) wipeText(*v);
@@ -838,7 +840,8 @@ class Window final : public QWidget {
       QTimer::singleShot(0,this,[this]{if (anotherVault) anotherVault();});
     }
   }
-  void filter() {
+  void filter(Id restore = {}) {
+    QTreeWidgetItem *restoreItem = nullptr;
 
     for (int i = 0; i < tree.topLevelItemCount(); ++i) {
       auto *it = tree.topLevelItem(i);
@@ -849,7 +852,14 @@ class Window final : public QWidget {
                          r.origin.contains(query, Qt::CaseInsensitive) ||
                          (r.kind == 0 && kindName(0).contains(query, Qt::CaseInsensitive));
       it->setHidden(!match || (kinds.currentIndex() > 0 && r.kind != kinds.currentIndex()));
+      if (restore != Id{} && r.ref.id == restore && !r.conflict && !it->isHidden())
+        restoreItem = it;
 
+    }
+    if (restore != Id{}) {
+      // No stale revision, reveal or read intent is carried into new rows.
+      QSignalBlocker block(&tree);
+      tree.setCurrentItem(restoreItem);
     }
     if (active && !busy && !recovering()) {
       status.setText(sessionWarning.isEmpty() ? syncWarning : sessionWarning);
@@ -877,10 +887,15 @@ class Window final : public QWidget {
     tree.setColumnHidden(1,true);
     tree.setColumnHidden(2,true);
     tree.header()->setStretchLastSection(false);
-    filter();
+    filter(std::exchange(restoreSelection, Id{}));
   }
-  void reload() {
+  void reload(bool preserveSelection = true) {
+    Id previous{};
+    const auto i = index();
+    if (preserveSelection && active && i >= 0 && i < rows.size() && !rows.at(i).conflict)
+      previous = rows.at(i).ref.id;
     clearRows();
+    restoreSelection = previous;
     request(tabs.currentIndex() == 1 ? MYPASS_PREVIEW_TOTP_TRASH : MYPASS_PREVIEW_TOTP_LIVE,
             previewOffset(0));
   }
@@ -1486,7 +1501,7 @@ class Window final : public QWidget {
         watchProvider();
         scheduleExchange();
       }
-      reload();
+      reload(false);
       return;
     case MYPASS_PREVIEW_LIVE:
     case MYPASS_PREVIEW_TRASH:
@@ -2434,9 +2449,10 @@ private:
     connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) { if (state != Qt::ApplicationActive) hideReveal(); });
     connect(&lock, &QPushButton::clicked, this, [this] { seal(); });
     connect(&tabs, &QTabBar::currentChanged, this, [this] {
+      restoreSelection = {};
       finishBrowser(nullptr);
       if (active && !busy && !recovering())
-        reload();
+        reload(false);
     });
     connect(&tree, &QTreeWidget::currentItemChanged, this,
             [this] { showDetail(); controls(); });
