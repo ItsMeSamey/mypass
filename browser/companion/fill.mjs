@@ -79,6 +79,17 @@ function remainingSince(start, now, limit) {
 
 export async function fill(api, target, readClock = clockNow) {
   const {tabId,windowId,origin} = target
+  // Bound the action from worker entry, before any asynchronous tab or
+  // document eligibility probe can be delayed behind unrelated work.
+  const start = readClock()
+  if (!validClock(start)) return false
+  let previous = start
+  function sampleClock() {
+    const now = readClock()
+    if (!validClock(now) || now.wall < previous.wall || now.elapsed < previous.elapsed) return null
+    previous = now
+    return now
+  }
   async function current() {
     const tab = await api.tabs.get(tabId)
     if (!tab.active || tab.incognito || tab.discarded || tab.status !== 'complete' || tab.pendingUrl ||
@@ -88,27 +99,23 @@ export async function fill(api, target, readClock = clockNow) {
     return {url:tab.url, focused:win.focused}
   }
   const initial = await current()
-  if (!initial.focused) return false
+  if (!initial.focused || !remainingSince(start,sampleClock(),75000)) return false
   const [probe] = await api.scripting.executeScript({
     target:{tabId,frameIds:[0]}, world:'ISOLATED', func:login, args:[initial.url,null]
   })
-  if (!probe?.result || probe.frameId !== 0 || !probe.documentId) return false
+  if (!probe?.result || probe.frameId !== 0 || !probe.documentId ||
+      !remainingSince(start,sampleClock(),75000)) return false
   const query = {v:1,origin,request:crypto.randomUUID()}
-  const start = readClock()
-  if (!validClock(start)) return false
   const result = await approve(api,query)
-  const receipt = readClock()
+  const receipt = sampleClock()
   if (!remainingSince(start,receipt,75000) || !result || Object.keys(result).length !== 5 ||
       result.v !== 1 || result.origin !== origin || result.request !== query.request ||
       typeof result.username !== 'string' || !result.username ||
       typeof result.password !== 'string' || !result.password) return false
   // Desktop approval can temporarily take focus away from the browser.
   // Bound both the original approval and the exact successful receipt.
-  let previous = receipt
   function remaining() {
-    const now = readClock()
-    if (!validClock(now) || now.wall < previous.wall || now.elapsed < previous.elapsed) return 0
-    previous = now
+    const now = sampleClock()
     return Math.min(remainingSince(start,now,75000),remainingSince(receipt,now,10000))
   }
   while (remaining() > 0) {

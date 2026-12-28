@@ -147,3 +147,34 @@ test('fresh approval retains the original same-document fill path',async()=>{
   assert.equal(f.calls.length,2)
   assert.deepEqual(f.calls[1].target,{tabId:6,documentIds:['same']})
 })
+
+
+test('delayed initial document probe never launches a stale native approval',async()=>{
+  for(const advance of [clock=>{clock.elapsed+=75_000},clock=>{clock.wall+=75_000},
+                         clock=>{clock.wall-=100},clock=>{clock.elapsed-=1}]) {
+    const clock={wall:1_800_000_000_000,elapsed:500}
+    const f=fixture()
+    const probe=f.api.scripting.executeScript
+    f.api.scripting.executeScript=async params=>{
+      const result=await probe(params)
+      advance(clock)
+      return result
+    }
+    assert.equal(await fill(f.api,target,()=>({...clock})),false)
+    assert.equal(f.messages.length,0)
+    assert.equal(f.calls.length,1)
+  }
+})
+
+test('initial tab/window validation expiry or rollback stops before document probing',async()=>{
+  for(const advance of [clock=>{clock.wall+=75_000},clock=>{clock.elapsed+=75_000},
+                         clock=>{clock.wall-=1},clock=>{clock.elapsed-=1}]) {
+    const clock={wall:1_800_000_000_000,elapsed:500}
+    const f=fixture()
+    const window=f.api.windows.get
+    f.api.windows.get=async id=>{const result=await window(id);advance(clock);return result}
+    assert.equal(await fill(f.api,target,()=>({...clock})),false)
+    assert.equal(f.messages.length,0)
+    assert.equal(f.calls.length,0)
+  }
+})
