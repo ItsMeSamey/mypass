@@ -94,6 +94,60 @@ static void accountLinkTest(const QString &base) {
   CHECK(bytesAt(root+"/work/centeral")==legacy &&
         bytesAt(root+"/"+thirdName+"/centeral")=="invalid-owned-marker");
 }
+static void priorSyncMarkerTest(const QString &base) {
+  const auto data=base+"/prior-marker-data";
+  CHECK(QDir().mkdir(data) && chmod(QFile::encodeName(data).constData(),0700)==0);
+  CHECK(qputenv("XDG_DATA_HOME",QFile::encodeName(data)));
+  const auto root=data+"/mypass";
+  CHECK(QDir().mkdir(root) && chmod(QFile::encodeName(root).constData(),0700)==0);
+  const auto personal=root+"/personal";
+  CHECK(QDir().mkdir(personal) && chmod(QFile::encodeName(personal).constData(),0700)==0);
+  const QByteArray priorMarker=QByteArray(16,'x')+QByteArray(64,'a');
+  privateWrite(personal+"/centeral",priorMarker);
+  VaultDir first("personal"); Id origin{}; PendingWrite pending;
+  if (first.inspect()!=Presence::Unsafe) {
+    std::fprintf(stderr,"Prior marker wrongly classified as fresh absence\n"); std::abort();
+  }
+  CHECK(!first.prepare(true,origin,pending));
+  CHECK(bytesAt(personal+"/centeral")==priorMarker);
+  CHECK(!QFile::exists(personal+"/desktop-owner.lock") && !QFile::exists(personal+"/origin") &&
+        !QFile::exists(personal+"/vault.mypass"));
+  const auto malformed=root+"/work";
+  CHECK(QDir().mkdir(malformed) && chmod(QFile::encodeName(malformed).constData(),0700)==0);
+  privateWrite(malformed+"/centeral","owned-malformed-prior-marker");
+  VaultDir second("work");
+  CHECK(second.inspect()==Presence::Unsafe && !second.prepare(true,origin,pending));
+  CHECK(bytesAt(malformed+"/centeral")=="owned-malformed-prior-marker" && !QFile::exists(malformed+"/desktop-owner.lock"));
+  const auto uncertain=QStringLiteral("vault-2123456789abcdef0123456789abcdef");
+  const auto uncertainSlot=root+"/"+uncertain;
+  CHECK(QDir().mkdir(uncertainSlot) && chmod(QFile::encodeName(uncertainSlot).constData(),0700)==0);
+  CHECK(symlink("missing-owned-marker",QFile::encodeName(uncertainSlot+"/centeral").constData())==0);
+  VaultDir unknown(uncertain.toLatin1());
+  CHECK(unknown.inspect()==Presence::Unsafe && !unknown.prepare(true,origin,pending));
+  struct stat alias{};
+  CHECK(lstat(QFile::encodeName(uncertainSlot+"/centeral").constData(),&alias)==0 && S_ISLNK(alias.st_mode));
+  CHECK(!QFile::exists(uncertainSlot+"/desktop-owner.lock"));
+  const auto alternate=QStringLiteral("vault-0123456789abcdef0123456789abcdef");
+  {
+    VaultDir fresh(alternate.toLatin1());
+    CHECK(fresh.inspect()==Presence::Absent && fresh.prepare(true,origin,pending) && fresh.check(true));
+    const auto path=root+"/"+alternate+"/centeral";
+    privateWrite(path,"owned-late-marker");
+    CHECK(!fresh.check(true));
+    Id id{}; id.fill(3);
+    CHECK(!fresh.reserve({MYPASS_CREATE,id,{}}));
+    CHECK(bytesAt(path)=="owned-late-marker" && !QFile::exists(root+"/"+alternate+"/origin"));
+    // Explicit synthetic fixture cleanup only, the same fresh owner can retry.
+    CHECK(QFile::remove(path) && fresh.check(true));
+  }
+  const auto existing=QStringLiteral("vault-1123456789abcdef0123456789abcdef");
+  const auto known=syntheticSlot(root,existing,4);
+  privateWrite(root+"/"+existing+"/centeral","owned-existing-malformed-marker");
+  VaultDir localVault(existing.toLatin1());
+  CHECK(localVault.inspect()==Presence::Existing && localVault.prepare(false,origin,pending) && origin==known);
+  CHECK(bytesAt(root+"/"+existing+"/centeral")=="owned-existing-malformed-marker");
+  std::fprintf(stderr,"PASS prior marker creation refusal, late marker fence, existing local vault remains usable\n");
+}
 int main() {
   QTemporaryDir temp;
   CHECK(temp.isValid());
@@ -118,5 +172,6 @@ int main() {
   CHECK(local::checkFile(root.get(), "vault") == Presence::Unsafe);
   CHECK(symlinkat("vault", root.get(), "alias") == 0);
   CHECK(local::checkFile(root.get(), "alias") == Presence::Unsafe);
+  priorSyncMarkerTest(temp.path());
   accountLinkTest(temp.path());
 }

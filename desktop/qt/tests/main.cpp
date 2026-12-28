@@ -356,6 +356,42 @@ inline bool linkPolicyWindowTest(const QString &root) {
   return true;
 }
 #undef LINK_CHECK
+#define PRIOR_CHECK(expr) do { if (!(expr)) { qCritical() << "Prior marker check failed at" << __LINE__ << #expr; return false; } } while(false)
+inline bool priorMarkerWindowTest(const QString &root) {
+  const auto data=root+"/prior-marker-window";
+  PRIOR_CHECK(QDir().mkdir(data) && chmod(QFile::encodeName(data).constData(),0700)==0);
+  PRIOR_CHECK(qputenv("XDG_DATA_HOME",QFile::encodeName(data)));
+  const auto vaultRoot=data+"/mypass", personal=vaultRoot+"/personal";
+  PRIOR_CHECK(QDir().mkdir(vaultRoot) && chmod(QFile::encodeName(vaultRoot).constData(),0700)==0);
+  PRIOR_CHECK(QDir().mkdir(personal) && chmod(QFile::encodeName(personal).constData(),0700)==0);
+  const QByteArray marker=QByteArray(16,'x')+QByteArray(64,'a');
+  { QFile file(personal+"/centeral"); PRIOR_CHECK(file.open(QIODevice::WriteOnly|QIODevice::NewOnly));
+    PRIOR_CHECK(file.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner));
+    PRIOR_CHECK(file.write(marker)==marker.size()); }
+  auto unchanged=[&] { QFile file(personal+"/centeral"); return file.open(QIODevice::ReadOnly)&&file.readAll()==marker&&
+    !QFile::exists(personal+"/vault.mypass")&&!QFile::exists(personal+"/origin")&&!QFile::exists(personal+"/desktop-owner.lock"); };
+  auto wait = [](auto predicate) {
+    QElapsedTimer timer; timer.start();
+    do { QCoreApplication::processEvents(); QThread::msleep(3); }
+    while (!predicate() && timer.elapsed()<20000);
+    return predicate();
+  };
+  VaultShell shell; shell.resize(900,520);shell.show();
+  PRIOR_CHECK(wait([&]{return shell.fixtureReady();}));
+  PRIOR_CHECK(shell.fixtureCatalogState().vaults.isEmpty());
+  PRIOR_CHECK(!shell.fixtureWindow());
+  auto *banner=shell.findChild<QLabel *>("vaultRegistryStatus");
+  auto *create=shell.findChild<QPushButton *>("createVault");
+  PRIOR_CHECK(banner && banner->isVisible() && banner->text().contains("Restore"));
+  PRIOR_CHECK(create && create->isVisible() && create->isEnabled() && create->text().contains("another"));
+  PRIOR_CHECK(unchanged());
+  create->click();
+  PRIOR_CHECK(shell.fixtureWindow() && shell.fixtureSlot().startsWith("vault-") && shell.fixtureWindow()->isCreating());
+  PRIOR_CHECK(VaultDir(shell.fixtureSlot()).inspect()==Presence::Absent && unchanged());
+  std::fprintf(stderr,"PASS actual empty registry prior marker recovery gate and explicit alternate form\n");
+  return true;
+}
+#undef PRIOR_CHECK
 }
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
@@ -369,6 +405,11 @@ int main(int argc, char **argv) {
     const bool ui=mp::productPathTest(temp.path());
     std::fprintf(stderr,"MYPASS browser chooser linked UI: %s\n",ui?"PASS":"FAIL");
     return ui?0:1;
+  }
+  if (app.arguments().contains("--prior-marker")) {
+    const bool prior=mp::priorMarkerWindowTest(temp.path());
+    std::fprintf(stderr,"MYPASS prior marker: %s\n",prior?"PASS":"FAIL");
+    return prior?0:1;
   }
   if (app.arguments().contains("--link-policy")) {
     const bool linked=mp::linkPolicyWindowTest(temp.path());
@@ -397,5 +438,7 @@ int main(int argc, char **argv) {
   std::fprintf(stderr, "MYPASS linked authenticator: %s\n", totp ? "PASS" : "FAIL");
   const bool linkPolicy=mp::linkPolicyWindowTest(temp.path());
   std::fprintf(stderr,"MYPASS link policy: %s\n",linkPolicy?"PASS":"FAIL");
-  return core && ui && identity && onboarding && seedOverflow && codeReceipt && codeClipboard && totp && linkPolicy ? 0 : 1;
+  const bool prior=mp::priorMarkerWindowTest(temp.path());
+  std::fprintf(stderr,"MYPASS prior marker: %s\n",prior?"PASS":"FAIL");
+  return core && ui && identity && onboarding && seedOverflow && codeReceipt && codeClipboard && totp && linkPolicy && prior ? 0 : 1;
 }

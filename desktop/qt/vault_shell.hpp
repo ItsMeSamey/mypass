@@ -61,7 +61,7 @@ class VaultShell final : public QWidget {
   Catalog catalog;
   Window *current = nullptr;
   bool ready = false, overflow = false, closing = false;
-  bool selecting = false, choosing = false;
+  bool selecting = false, choosing = false, personalUnavailable = false;
   static QString title(const QByteArray &name) {
     if (name == "personal") return "Personal vault";
     if (name == "work") return "Work vault";
@@ -84,7 +84,8 @@ class VaultShell final : public QWidget {
     selector.setEnabled(change);
     switchVault.setVisible(current && current->canSwitch() && catalog.vaults.size() > 1 && !choosing);
     switchVault.setEnabled(change);
-    create.setText(catalog.vaults.isEmpty() ? "Create a vault" : "Create another vault");
+    create.setText(catalog.vaults.isEmpty() && !catalog.unavailable && !personalUnavailable
+                       ? "Create a vault" : "Create another vault");
     const bool creating = current && current->isCreating();
     create.setVisible(!current || choosing);
     create.setDefault(!current);
@@ -138,7 +139,7 @@ class VaultShell final : public QWidget {
   void startCreate() {
     if (!ready || (current && !current->canSwitch())) return;
     QByteArray name = "personal";
-    if (!catalog.vaults.isEmpty() || catalog.unavailable ||
+    if (!catalog.vaults.isEmpty() || catalog.unavailable || personalUnavailable ||
         VaultDir(name).inspect() != Presence::Absent)
       name = "vault-" + hexId(token());
     open(name, {}, true);
@@ -160,6 +161,11 @@ class VaultShell final : public QWidget {
   void apply(Catalog next, bool selectedByAuth) {
     catalog = std::move(next);
     ready = true;
+    // An empty locator catalog does not prove a previously occupied Personal
+    // slot is absent. Keep registry wire semantics; independently inspect
+    // the default slot as the creation gate already does.
+    personalUnavailable = catalog.vaults.isEmpty() && catalog.selected.isEmpty() &&
+        !catalog.unavailable && VaultDir("personal").inspect() != Presence::Absent;
     {
       QSignalBlocker block(&selector);
       selector.clear();
@@ -169,6 +175,8 @@ class VaultShell final : public QWidget {
     }
     if (catalog.unavailable) {
       banner.setText("The remembered vault is unavailable. Choose an existing vault or create a new one explicitly.");
+    } else if (personalUnavailable) {
+      banner.setText("Personal vault is unavailable. Restore it or create another vault explicitly.");
     } else if (selectedByAuth) {
       banner.setText(catalog.selected == slot ? QString() : "Vault unlocked, but selection was not remembered.");
     } else banner.clear();
@@ -181,7 +189,7 @@ class VaultShell final : public QWidget {
         return;
       }
     }
-    if (!selectedByAuth && !current && !catalog.unavailable) {
+    if (!selectedByAuth && !current && !catalog.unavailable && !personalUnavailable) {
       if (const auto *known = choice(catalog.selected)) open(known->slot, known->origin, false);
       else if (catalog.vaults.size() == 1) {
         const auto &only = catalog.vaults.first();
@@ -191,9 +199,11 @@ class VaultShell final : public QWidget {
         open("personal", {}, true);
       }
     }
-    welcome.setText(catalog.vaults.isEmpty() ? "Welcome to MyPass" : "Choose a vault");
-    intro.setText(catalog.vaults.isEmpty() ? "Store passwords in an encrypted vault."
-                                         : "Select a local vault.");
+    const bool recovery = catalog.unavailable || personalUnavailable;
+    welcome.setText(catalog.vaults.isEmpty() ? (recovery ? "Vault unavailable" : "Welcome to MyPass")
+                                            : "Choose a vault");
+    intro.setText(catalog.vaults.isEmpty() ? (recovery ? QString() : QStringLiteral("Store passwords in an encrypted vault."))
+                                         : QStringLiteral("Select a local vault."));
   }
 public:
   explicit VaultShell() {

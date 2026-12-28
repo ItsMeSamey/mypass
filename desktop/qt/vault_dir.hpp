@@ -267,7 +267,8 @@ public:
         local::checkFile(fd.get(), "pending") == Presence::Unsafe)
       return Presence::Unsafe;
     if (vault == Presence::Absent &&
-        local::checkFile(fd.get(), "pending") != Presence::Absent)
+        (local::checkFile(fd.get(), "pending") != Presence::Absent ||
+         local::checkFile(fd.get(), "centeral") != Presence::Absent))
       return Presence::Unsafe;
     return vault;
   }
@@ -275,11 +276,17 @@ public:
     local::Fd fd;
     return walk(fd, false) == Presence::Existing && same(fd.get()) &&
            guardMatches() && local::checkFile(fd.get(), file) ==
-               (creating ? Presence::Absent : Presence::Existing);
+               (creating ? Presence::Absent : Presence::Existing) &&
+           (!creating || local::checkFile(fd.get(), "centeral") == Presence::Absent);
   }
   bool prepare(bool creating, Id &origin, PendingWrite &pending) {
     local::Fd fd;
     if (walk(fd, creating) != Presence::Existing)
+      return false;
+    // A prior local sync marker is recovery evidence even if its vault and
+    // origin are missing. Never open/read/remove it or create an empty vault
+    // at this slot; fail before creating a coordinator or origin sidecar.
+    if (creating && local::checkFile(fd.get(), "centeral") != Presence::Absent)
       return false;
     if (pinned.get() < 0) {
       // Core owns the slot-directory flock for its storage transactions.
