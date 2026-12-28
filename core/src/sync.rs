@@ -44,7 +44,10 @@ fn read<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
 }
 fn device(r: &mut impl Read) -> Result<String> {
     let id = read::<64>(r)?;
-    if !id.iter().all(u8::is_ascii_hexdigit) {
+    // The provider emits canonical lowercase hex. IDs are compared as exact
+    // authenticated text, so alternate-case aliases must never become peers
+    // of the same raw writer or bypass the local vault identity check.
+    if !id.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
         return Err(Error::Invalid);
     }
     String::from_utf8(id.to_vec()).map_err(|_| Error::Invalid)
@@ -196,6 +199,78 @@ mod tests {
         }
         out.extend([0; 4]);
         out
+    }
+    fn snapshot_for(session:&Session,account:&str,writer:&str,engine:&Engine)->Vec<u8> {
+        let snap=Snapshot {account:account.into(),device:writer.into(),vault:engine.id(),logins:engine.history().logins().unwrap()};
+        let mut plain=Zeroizing::new(serde_json::to_vec(&snap).unwrap());
+        session.seal(&mut plain).unwrap()
+    }
+    fn stat(path:&std::path::Path)->(u64,i64,i64) {
+        use std::os::unix::fs::MetadataExt;
+        let m=std::fs::metadata(path).unwrap();(m.ino(),m.mtime(),m.mtime_nsec())
+    }
+    fn assert_same(path:&std::path::Path,engine:&Engine,before:&std::sync::Arc<Vec<u8>>,metadata:(u64,i64,i64)) {
+        assert!(std::sync::Arc::ptr_eq(before,&engine.snapshot()));
+        assert_eq!(std::fs::read(path).unwrap().as_slice(),before.as_slice());
+        assert_eq!(stat(path),metadata);
+    }
+    fn alias_case(owner:&str,source:&str) {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("owned-current");let foreign=dir.path().join("owned-other");
+        let pass=b"synthetic authenticated writer alias fixture";
+        let account="c".repeat(64);
+        let mut engine=Engine::create(&path,pass,[1;16],||Ok(())).unwrap();
+        engine.change(&path,[2;16],Change::Insert(login("synthetic-original")),||Ok(())).unwrap();
+        let mut other=Engine::create(&foreign,pass,[3;16],||Ok(())).unwrap();
+        other.change(&foreign,[4;16],Change::Insert(login("synthetic-other")),||Ok(())).unwrap();
+        assert_ne!(engine.id(),other.id());
+        assert_eq!(owner.to_ascii_lowercase(),source.to_ascii_lowercase());assert_ne!(owner,source);
+        let session=key(&account,pass).unwrap();
+        let envelope=snapshot_for(&session,&account,source,&other);
+        let before=engine.snapshot();let metadata=stat(&path);
+        let result=exchange_open(&path,&account,&session,&mut engine,&mut frame(owner,&[(source,&envelope)]).as_slice());
+        if result.is_ok() {
+            eprintln!("alternate-case same raw owner accepted; history count now {}, persisted bytes changed: {}",
+                engine.history().count(),std::fs::read(&path).unwrap().as_slice()!=before.as_slice());
+        }
+        assert!(result.is_err());
+        assert_same(&path,&engine,&before,metadata);
+    }
+    #[test]
+    fn canonical_writer_rejects_uppercase_source_alias_of_local_owner() {
+        alias_case(&"a".repeat(64),&"A".repeat(64));
+    }
+    #[test]
+    fn canonical_writer_rejects_uppercase_owner_alias_of_lowercase_source() {
+        alias_case(&"A".repeat(64),&"a".repeat(64));
+    }
+    #[test]
+    fn canonical_writer_preserves_distinct_lower_peer_own_vault_check_and_replay() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("owned-current");let foreign=dir.path().join("owned-other");
+        let pass=b"synthetic canonical writer fixture";
+        let account="c".repeat(64);let owner="a".repeat(64);let peer="b".repeat(64);
+        let mut engine=Engine::create(&path,pass,[1;16],||Ok(())).unwrap();
+        engine.change(&path,[2;16],Change::Insert(login("synthetic-own")),||Ok(())).unwrap();
+        let mut other=Engine::create(&foreign,pass,[3;16],||Ok(())).unwrap();
+        other.change(&foreign,[4;16],Change::Insert(login("synthetic-peer")),||Ok(())).unwrap();
+        let session=key(&account,pass).unwrap();
+        let wrong=snapshot_for(&session,&account,&owner,&other);
+        let before=engine.snapshot();let metadata=stat(&path);
+        assert!(matches!(exchange_open(&path,&account,&session,&mut engine,&mut frame(&owner,&[(&owner,&wrong)]).as_slice()),Err(Error::Conflict)));
+        assert_same(&path,&engine,&before,metadata);
+        let distinct=snapshot_for(&session,&account,&peer,&other);
+        let own=exchange_open(&path,&account,&session,&mut engine,&mut frame(&owner,&[(&peer,&distinct)]).as_slice()).unwrap();
+        assert_eq!(engine.history().count(),2);
+        let before=engine.snapshot();let metadata=stat(&path);
+        let replay=exchange_open(&path,&account,&session,&mut engine,&mut frame(&owner,&[(&peer,&distinct),(&owner,&own)]).as_slice()).unwrap();
+        assert_eq!(replay,own);assert_same(&path,&engine,&before,metadata);
+        // A duplicate raw peer represented as uppercase is not a second
+        // device. Even an authenticated second envelope must not be admitted.
+        let upper=peer.to_ascii_uppercase();
+        let alias=snapshot_for(&session,&account,&upper,&other);
+        assert!(exchange_open(&path,&account,&session,&mut engine,&mut frame(&owner,&[(&peer,&distinct),(&upper,&alias)]).as_slice()).is_err());
+        assert_same(&path,&engine,&before,metadata);
     }
     #[test]
     fn two_vaults_keep_forks_and_reject_bad_envelopes() {
