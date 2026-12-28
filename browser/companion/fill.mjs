@@ -10,7 +10,7 @@ export function site(url) {
 }
 
 // Runs only in the isolated world of the main frame. Never return field values.
-export function login(url, credentials) {
+export function login(url, credentials, bounds = null) {
   if (window !== top || location.href !== url || location.protocol !== 'https:' ||
       document.visibilityState !== 'visible' || document.prerendering) return false
   const passwords = document.querySelectorAll('input[type=password]')
@@ -41,6 +41,15 @@ export function login(url, credentials) {
   if (!document.hasFocus() || location.origin !== credentials.origin ||
       (name.maxLength >= 0 && name.maxLength < credentials.username.length) ||
       (secret.maxLength >= 0 && secret.maxLength < credentials.password.length)) return false
+  // This isolated renderer task may run long after executeScript was queued.
+  // High Resolution Time timeOrigin + now translates the worker's monotonic
+  // deadline across contexts. Require both current clocks and both bounds;
+  // malformed or rolled-back/expired samples fail before touching either field.
+  const {wallFloor,wallDeadline,monoFloor,monoDeadline} = bounds ?? {}
+  const wall = Date.now(), mono = performance.timeOrigin + performance.now()
+  if (![wallFloor,wallDeadline,monoFloor,monoDeadline,wall,mono].every(Number.isFinite) ||
+      wallFloor < 0 || monoFloor < 0 || wall < wallFloor || wall >= wallDeadline ||
+      mono < monoFloor || mono >= monoDeadline) return false
   name.value = credentials.username
   secret.value = credentials.password
   for (const field of [name, secret]) field.dispatchEvent(new Event('input', {bubbles:true}))
@@ -66,11 +75,13 @@ function approve(api, query) {
 // An observed rollback of either clock retires this one approval.
 function clockNow() {
   const elapsed = performance.now()
-  return {wall:Date.now(),elapsed}
+  return {wall:Date.now(),elapsed,origin:performance.timeOrigin}
 }
 function validClock(value) {
   return Number.isFinite(value?.wall) && value.wall >= 0 &&
-    Number.isFinite(value.elapsed) && value.elapsed >= 0
+    Number.isFinite(value.elapsed) && value.elapsed >= 0 &&
+    Number.isFinite(value.origin) && value.origin >= 0 &&
+    Number.isFinite(value.origin+value.elapsed)
 }
 function remainingSince(start, now, limit) {
   if (!validClock(start) || !validClock(now) || now.wall < start.wall || now.elapsed < start.elapsed) return 0
@@ -86,7 +97,8 @@ export async function fill(api, target, readClock = clockNow) {
   let previous = start
   function sampleClock() {
     const now = readClock()
-    if (!validClock(now) || now.wall < previous.wall || now.elapsed < previous.elapsed) return null
+    if (!validClock(now) || now.origin !== start.origin ||
+        now.wall < previous.wall || now.elapsed < previous.elapsed) return null
     previous = now
     return now
   }
@@ -123,9 +135,15 @@ export async function fill(api, target, readClock = clockNow) {
     const left = remaining()
     if (active.url !== initial.url || left <= 0) return false
     if (active.focused) {
+      const bounds = {
+        wallFloor:previous.wall,
+        wallDeadline:Math.min(start.wall+75000,receipt.wall+10000),
+        monoFloor:previous.origin+previous.elapsed,
+        monoDeadline:Math.min(start.origin+start.elapsed+75000,receipt.origin+receipt.elapsed+10000)
+      }
       const [done] = await api.scripting.executeScript({
         target:{tabId,documentIds:[probe.documentId]}, world:'ISOLATED', func:login,
-        args:[initial.url,{origin,username:result.username,password:result.password}]
+        args:[initial.url,{origin,username:result.username,password:result.password},bounds]
       })
       return done?.frameId === 0 && done.documentId === probe.documentId && done.result === true
     }

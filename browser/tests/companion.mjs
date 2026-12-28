@@ -116,7 +116,7 @@ test('wall-clock rollback during desktop approval never delivers a stale credent
 
 test('original approval deadline is bounded by wall and monotonic elapsed time',async()=>{
   for(const advance of [clock=>{clock.elapsed+=75_000},clock=>{clock.wall+=75_000}]) {
-    const clock={wall:1_800_000_000_000,elapsed:500}
+    const clock={wall:1_800_000_000_000,elapsed:500,origin:1_799_999_999_500}
     const f=fixture(()=>advance(clock))
     assert.equal(await fill(f.api,target,()=>({...clock})),false)
     assert.equal(f.messages.length,1)
@@ -127,7 +127,7 @@ test('original approval deadline is bounded by wall and monotonic elapsed time',
 test('post-approval tab recheck cannot renew or outlive the exact receipt',async()=>{
   for(const advance of [clock=>{clock.elapsed+=10_000},clock=>{clock.wall+=10_000},
                          clock=>{clock.wall-=50},clock=>{clock.elapsed-=1}]) {
-    const clock={wall:1_800_000_000_000,elapsed:500}
+    const clock={wall:1_800_000_000_000,elapsed:500,origin:1_799_999_999_500}
     const f=fixture(({api})=>{
       clock.wall+=100;clock.elapsed+=100
       const original=api.tabs.get
@@ -140,7 +140,7 @@ test('post-approval tab recheck cannot renew or outlive the exact receipt',async
 })
 
 test('fresh approval retains the original same-document fill path',async()=>{
-  const clock={wall:1_800_000_000_000,elapsed:500}
+  const clock={wall:1_800_000_000_000,elapsed:500,origin:1_799_999_999_500}
   const f=fixture(()=>{clock.wall+=100;clock.elapsed+=100})
   assert.equal(await fill(f.api,target,()=>({...clock})),true)
   assert.equal(f.messages.length,1)
@@ -152,7 +152,7 @@ test('fresh approval retains the original same-document fill path',async()=>{
 test('delayed initial document probe never launches a stale native approval',async()=>{
   for(const advance of [clock=>{clock.elapsed+=75_000},clock=>{clock.wall+=75_000},
                          clock=>{clock.wall-=100},clock=>{clock.elapsed-=1}]) {
-    const clock={wall:1_800_000_000_000,elapsed:500}
+    const clock={wall:1_800_000_000_000,elapsed:500,origin:1_799_999_999_500}
     const f=fixture()
     const probe=f.api.scripting.executeScript
     f.api.scripting.executeScript=async params=>{
@@ -169,7 +169,7 @@ test('delayed initial document probe never launches a stale native approval',asy
 test('initial tab/window validation expiry or rollback stops before document probing',async()=>{
   for(const advance of [clock=>{clock.wall+=75_000},clock=>{clock.elapsed+=75_000},
                          clock=>{clock.wall-=1},clock=>{clock.elapsed-=1}]) {
-    const clock={wall:1_800_000_000_000,elapsed:500}
+    const clock={wall:1_800_000_000_000,elapsed:500,origin:1_799_999_999_500}
     const f=fixture()
     const window=f.api.windows.get
     f.api.windows.get=async id=>{const result=await window(id);advance(clock);return result}
@@ -177,4 +177,33 @@ test('initial tab/window validation expiry or rollback stops before document pro
     assert.equal(f.messages.length,0)
     assert.equal(f.calls.length,0)
   }
+})
+
+
+test('renderer receives exact final wall and cross-context monotonic floors and deadlines',async()=>{
+  const clock={wall:1_800_000_000_000,elapsed:500,origin:1_799_999_999_500}
+  const f=fixture(({api})=>{
+    clock.wall+=100; clock.elapsed+=100
+    const original=api.tabs.get
+    api.tabs.get=async(...args)=>{clock.wall+=73; clock.elapsed+=73; return original(...args)}
+  })
+  assert.equal(await fill(f.api,target,()=>({...clock})),true)
+  assert.deepEqual(f.calls[1].args[2],{
+    wallFloor:1_800_000_000_173,wallDeadline:1_800_000_010_100,
+    monoFloor:1_800_000_000_173,monoDeadline:1_800_000_010_100
+  })
+  assert.deepEqual(Object.keys(f.messages[0]).sort(),['origin','request','v'])
+  assert.deepEqual(f.calls[1].target,{tabId:6,documentIds:['same']})
+})
+
+test('invalid or changing worker monotonic origin cannot launch or deliver approval',async()=>{
+  for(const originValue of [undefined,NaN,-1,Infinity]) {
+    const f=fixture()
+    assert.equal(await fill(f.api,target,()=>({wall:1_800_000_000_000,elapsed:500,origin:originValue})),false)
+    assert.equal(f.messages.length,0)
+  }
+  const clock={wall:1_800_000_000_000,elapsed:500,origin:1_799_999_999_500}
+  const f=fixture(()=>{clock.origin+=1})
+  assert.equal(await fill(f.api,target,()=>({...clock})),false)
+  assert.equal(f.calls.length,1)
 })
