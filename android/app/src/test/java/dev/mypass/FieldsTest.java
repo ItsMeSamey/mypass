@@ -107,7 +107,7 @@ public class FieldsTest {
             a.getSharedPreferences("biometric",0).edit().putString("personal.unlock","A===").commit();
             assertTrue(unlock.getEnabled());
             var done = new java.util.concurrent.atomic.AtomicBoolean();
-            unlock.authenticate(secret -> {
+            unlock.authenticate(() -> true,secret -> {
                 assertNull(secret);
                 done.set(true);
                 return kotlin.Unit.INSTANCE;

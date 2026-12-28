@@ -67,10 +67,37 @@ internal object PasswordEnvelope {
 internal object BiometricEnrollment {
     @Synchronized fun <T> preferences(read: () -> T): T = read()
 
+    enum class Delivery { Issued, Denied, Retired }
+
+    private fun matches(captured: String?, current: () -> String?, automatic: () -> Boolean,
+                        ownerCurrent: () -> Boolean): Boolean = runCatching {
+        captured != null && automatic() && current() == captured && ownerCurrent()
+    }.getOrDefault(false)
+
+    @Synchronized fun allows(captured: String?, current: () -> String?, automatic: () -> Boolean,
+                             ownerCurrent: () -> Boolean, serialCurrent: () -> Boolean): Boolean =
+        serialCurrent() && matches(captured,current,automatic,ownerCurrent)
+
+    /** Consume just the current prompt at the short preference/owner boundary.
+     * No UI or crypto callbacks here. Retired signals cannot consume a successor. */
+    @Synchronized fun deliver(captured: String?, current: () -> String?, automatic: () -> Boolean,
+                              ownerCurrent: () -> Boolean, serialCurrent: () -> Boolean,
+                              consume: () -> Unit, pass: CharArray): Delivery {
+        if (!serialCurrent()) {
+            pass.fill('\u0000')
+            return Delivery.Retired
+        }
+        val allowed = matches(captured,current,automatic,ownerCurrent)
+        consume()
+        if (!allowed) pass.fill('\u0000')
+        return if (allowed) Delivery.Issued else Delivery.Denied
+    }
+
     @Synchronized fun retireCaptured(captured: String?, keyMissing: Boolean, failure: Exception?,
-                                     current: () -> String?, retire: () -> Unit): Boolean {
+                                     current: () -> String?, ownerCurrent: () -> Boolean = { true },
+                                     retire: () -> Unit): Boolean {
         if (captured == null || (!keyMissing && failure !is KeyPermanentlyInvalidatedException) ||
-            current() != captured) return false
+            current() != captured || !runCatching(ownerCurrent).getOrDefault(false)) return false
         retire()
         return true
     }
@@ -126,8 +153,8 @@ internal class BiometricUnlock(private val activity: Activity) {
         signal?.cancel()
     }
 
-    fun authenticate(done: (CharArray?) -> Unit) {
-        if (!enabled || prompting) return done(null)
+    fun authenticate(ownerCurrent: () -> Boolean, done: (CharArray?) -> Unit) {
+        if (!enabled || prompting || !runCatching(ownerCurrent).getOrDefault(false)) return done(null)
         val signal = CancellationSignal()
         pending = signal
         failed = false
@@ -137,6 +164,20 @@ internal class BiometricUnlock(private val activity: Activity) {
             pending = null
             done(value)
         }
+        fun current() = prefs.getString(alias, null)
+        fun serialCurrent() = pending === signal
+        fun validOwner() = !signal.isCanceled && ownerCurrent()
+        fun allows() = BiometricEnrollment.allows(captured,::current,{ automatic },::validOwner,::serialCurrent)
+        fun deliver(pass: CharArray) {
+            val result = BiometricEnrollment.deliver(captured,::current,{ automatic },::validOwner,
+                ::serialCurrent,{ pending = null },pass)
+            // The preference monitor is no longer held when invoking application UI.
+            when (result) {
+                BiometricEnrollment.Delivery.Issued -> done(pass)
+                BiometricEnrollment.Delivery.Denied -> { failed = true; done(null) }
+                BiometricEnrollment.Delivery.Retired -> Unit
+            }
+        }
         fun failure(error: Exception? = null, keyMissing: Boolean = false) {
             if (pending !== signal) return
             failed = true
@@ -145,16 +186,18 @@ internal class BiometricUnlock(private val activity: Activity) {
             // Unknown provider/cipher/metadata faults preserve enrollment.
             runCatching {
                 BiometricEnrollment.retireCaptured(captured, keyMissing, error,
-                    { prefs.getString(alias, null) }, { prefs.edit().remove(alias).apply() })
+                    ::current, ::validOwner, { prefs.edit().remove(alias).apply() })
             }
             finish(null)
         }
         try {
             captured = BiometricEnrollment.preferences { prefs.getString(alias, null) }
             val data = Base64.decode(requireNotNull(captured), Base64.NO_WRAP)
+            if (!allows()) { failure(); return }
             val key = store().getKey(alias, null)
             if (key == null) { failure(keyMissing = true); return }
             val cipher = PasswordEnvelope.decryptor(key as PrivateKey)
+            if (!allows()) { failure(); return }
             val prompt = BiometricPrompt.Builder(activity)
                 .setTitle("Unlock MyPass")
                 .setAllowedAuthenticators(BIOMETRIC_STRONG)
@@ -166,6 +209,7 @@ internal class BiometricUnlock(private val activity: Activity) {
 
                     override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                         if (pending !== signal) return
+                        if (!allows()) { failure(); return }
                         val pass = try {
                             check(result.cryptoObject?.cipher === cipher)
                             PasswordEnvelope.open(cipher, data)
@@ -173,7 +217,7 @@ internal class BiometricUnlock(private val activity: Activity) {
                             failure(error)
                             return
                         }
-                        finish(pass)
+                        deliver(pass)
                     }
                 })
         } catch (error: Exception) {

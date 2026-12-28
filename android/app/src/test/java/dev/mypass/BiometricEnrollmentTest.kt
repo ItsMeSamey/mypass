@@ -67,13 +67,74 @@ class BiometricEnrollmentTest {
             val authenticating = BiometricUnlock(activity)
             assertTrue(authenticating.enabled)
             var calls = 0
-            authenticating.authenticate { secret -> calls++; assertNull(secret) }
+            authenticating.authenticate({ true }) { secret -> calls++; assertNull(secret) }
             assertEquals(1, calls)
             assertFalse(authenticating.prompting)
             assertTrue(authenticating.failed)
             assertTrue(authenticating.enabled)
             assertEquals("A===", owned.getString("personal.unlock", null))
         }
+    }
+
+    @Test fun exactCurrentPromptIssuesOnlyOnceAndKeepsAuthorizedChars() {
+        set("current synthetic envelope")
+        var serial = true
+        var consumed = 0
+        val pass = "synthetic".toCharArray()
+        val original = pass.copyOf()
+        fun deliver(value: CharArray) = BiometricEnrollment.deliver(current(),::current,{ true },
+            { true },{ serial },{ serial=false; consumed++ },value)
+        assertEquals(BiometricEnrollment.Delivery.Issued,deliver(pass))
+        assertArrayEquals(original,pass)
+        val duplicate = "late synthetic".toCharArray()
+        assertEquals(BiometricEnrollment.Delivery.Retired,deliver(duplicate))
+        assertTrue(duplicate.all { it=='\u0000' })
+        assertEquals(1,consumed)
+        original.fill('\u0000'); pass.fill('\u0000')
+    }
+
+    @Test fun oldSuccessAfterOffReplacementOrOwnerRetirementWipesAndConsumesOnlyOwnPrompt() {
+        for (reason in listOf("off","replacement","owner")) {
+            set("original synthetic envelope")
+            val captured = current()
+            var serial=true
+            var consumed=0
+            var automatic=true
+            var owner=true
+            assertTrue(BiometricEnrollment.allows(captured,::current,{ automatic },{ owner },{ serial }))
+            when(reason) {
+                "off" -> automatic=false
+                "replacement" -> set("successor synthetic envelope")
+                "owner" -> owner=false
+            }
+            assertFalse(BiometricEnrollment.allows(captured,::current,{ automatic },{ owner },{ serial }))
+            val pass = "late synthetic".toCharArray()
+            assertEquals(BiometricEnrollment.Delivery.Denied,
+                BiometricEnrollment.deliver(captured,::current,{ automatic },{ owner },{ serial },
+                    { serial=false; consumed++ },pass))
+            assertTrue(pass.all { it=='\u0000' })
+            assertEquals(1,consumed)
+            assertEquals(if(reason=="replacement") "successor synthetic envelope" else captured,current())
+        }
+    }
+
+    @Test fun retiredOwnerCannotClearStillCurrentPreferenceAfterLateKeyFailure() {
+        set("current synthetic envelope")
+        assertFalse(BiometricEnrollment.retireCaptured(current(),true,null,::current,{ false }) {
+            fail("retired owner reached retirement")
+        })
+        assertEquals("current synthetic envelope",current())
+    }
+
+    @Test fun retiredSignalCannotConsumeCurrentSuccessor() {
+        set("current synthetic envelope")
+        var newSerial=true
+        val pass="old synthetic".toCharArray()
+        assertEquals(BiometricEnrollment.Delivery.Retired,
+            BiometricEnrollment.deliver(current(),::current,{ true },{ true },{ false },
+                { newSerial=false },pass))
+        assertTrue(newSerial)
+        assertTrue(pass.all { it=='\u0000' })
     }
 
     @Test fun oldPromptCannotRetireNewEnrollment() {

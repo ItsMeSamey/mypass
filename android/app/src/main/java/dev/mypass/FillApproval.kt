@@ -139,7 +139,9 @@ class FillApproval : Activity() {
             if (!biometric.prompting) submit(CharArray(field.length()) { field.text[it] })
         }
         if (!error && biometric.enabled && biometric.available) field.post {
-            if (valid(g) && master === field) biometric.authenticate { pass ->
+            if (valid(g) && master === field) biometric.authenticate({
+                !isFinishing && !isDestroyed && master === field && GrantSlot.active(g)
+            }) { pass ->
                 if (pass != null) submit(pass)
             }
         }

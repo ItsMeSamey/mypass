@@ -648,7 +648,14 @@ class MainActivity : Activity() {
                 hide()
                 password.text.clear()
                 busy = true
-                biometrics.authenticate { pass ->
+                val ownerEpoch = epoch
+                val ownerPage = page
+                // A system biometric prompt may temporarily pause this Activity.
+                // Stop/retirement cancels the prompt; a different form or epoch
+                // must never receive its result.
+                fun ownerCurrent() = epoch == ownerEpoch && page === ownerPage && !isFinishing && !isDestroyed
+                biometrics.authenticate(::ownerCurrent) { pass ->
+                    if (!ownerCurrent()) { pass?.fill('\u0000'); return@authenticate }
                     busy = false
                     if (pass != null) unlock(pass, false)
                     else if (!biometrics.enabled) gate(false, "Use your master password.")
