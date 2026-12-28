@@ -365,6 +365,11 @@ int main(int argc, char **argv) {
   QTemporaryDir temp(QDir::tempPath() + "/mypass-qt-XXXXXX");
   if (!temp.isValid())
     return 2;
+  if (app.arguments().contains("--browser-chooser")) {
+    const bool ui=mp::productPathTest(temp.path());
+    std::fprintf(stderr,"MYPASS browser chooser linked UI: %s\n",ui?"PASS":"FAIL");
+    return ui?0:1;
+  }
   if (app.arguments().contains("--link-policy")) {
     const bool linked=mp::linkPolicyWindowTest(temp.path());
     std::fprintf(stderr,"MYPASS link policy: %s\n",linked?"PASS":"FAIL");

@@ -389,12 +389,15 @@ inline bool uiTest(Window &w) {
     };
     QApplication::setActiveWindow(&w);
     CHECK(w.offerBrowser("https://other.invalid",receive));
+    CHECK(!tree->currentItem() && !fill->isEnabled());
     tree->setCurrentItem(find(first));
     CHECK(!fill->isEnabled() && !responses);
     cancel->click();
     CHECK(responses==1 && !approved && !fill->isVisible());
     CHECK(w.offerBrowser(origin,receive));
     CHECK(!w.offerBrowser(origin,receive));
+    // Two eligible accounts: never preselect an arbitrary first login.
+    CHECK(!tree->currentItem() && tree->selectedItems().isEmpty() && !fill->isEnabled());
     tree->setCurrentItem(find(second));
     CHECK(fill->isEnabled() && responses==1);
     fill->click();
@@ -713,6 +716,39 @@ inline bool uiTest(Window &w) {
         QStringLiteral("synthetic-two · https://example.invalid"));
   CHECK(find(other)->data(0,Qt::AccessibleDescriptionRole).toString() ==
         find(other)->data(0,smallthingz::SummaryDelegate::Subtitle).toString());
+  {
+    QString blank;
+    CHECK(addLogin("", "test-only-blank-password", blank, QStringLiteral("https://other.invalid")));
+    CHECK(ids().size()==7 && find(blank) && find(blank)->text(2).isEmpty());
+    auto fill=button("browserFill");
+    int responses=0;
+    bool approved=false;
+    auto receive=[&](const LoginData *entry){
+      ++responses;
+      approved=entry && entry->username=="synthetic-one" && entry->password=="test-only-password-three";
+    };
+    QApplication::setActiveWindow(&w);
+    QCoreApplication::processEvents();
+    CHECK(w.isActiveWindow());
+    CHECK(w.offerBrowser("https://other.invalid",receive));
+    // Exactly one eligible account despite another same-origin entry with
+    // no username; the latter is never authorized for browser fill.
+    CHECK(tree->currentItem()==find(other) && fill->isEnabled() && !responses);
+    tree->setCurrentItem(find(blank));
+    CHECK(!fill->isEnabled() && !responses);
+    tree->setCurrentItem(find(other));
+    CHECK(fill->isEnabled());
+    fill->click();
+    CHECK(wait() && responses==1 && approved && !fill->isVisible());
+    tree->setCurrentItem(find(blank));
+    button("move")->click();
+    CHECK(wait() && ids().size()==6 && !ids().contains(blank));
+    tabs->setCurrentIndex(1);
+    CHECK(wait() && !w.offerBrowser("https://other.invalid",receive));
+    tabs->setCurrentIndex(0);
+    CHECK(wait() && ids().size()==6);
+    std::fprintf(stderr,"PASS browser explicit multiple, unique eligible, blank username and trash refusal\n");
+  }
   // The existing private clipboard test explicitly activates w after
   // modal closure; do the same here without weakening Copy's real predicate.
   QApplication::setActiveWindow(&w);

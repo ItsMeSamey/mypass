@@ -663,11 +663,14 @@ class Window final : public QWidget {
   QPushButton fillLogin{"Fill login"};
   QString requestedSite;
   std::function<void(const LoginData *)> browserReply;
+  static bool browserEligible(const Row &row,const QString &site) {
+    return row.kind==1 && !row.trashed && !row.conflict && !row.username.isEmpty() &&
+           websiteMatches(row.origin,site);
+  }
   bool fillable() const {
     const int i = index();
     return browserReply && i>=0 && i<rows.size() && selectedRef(rows[i].ref) &&
-           rows[i].kind==1 && !rows[i].trashed && !rows[i].username.isEmpty() &&
-           websiteMatches(rows[i].origin, requestedSite);
+           browserEligible(rows[i],requestedSite);
   }
   ReadIntent intent = ReadIntent::Edit;
   smallthingz::Panel gatePanel{smallthingz::Surface::Content};
@@ -2220,15 +2223,19 @@ public:
     hideReveal();
     kinds.setCurrentIndex(0);
     search.clear();
+    tree.clearSelection();
     tree.setCurrentItem(nullptr);
+    // Only a unique eligible account can be preselected. With multiple
+    // app/site logins the user must choose the exact row before Fill.
+    QTreeWidgetItem *only=nullptr;
     for (int n=0; n<tree.topLevelItemCount(); ++n) {
       auto item=tree.topLevelItem(n);
-      auto &r=rows.at(item->data(0,Qt::UserRole).toInt());
-      if (r.kind==1 && !r.trashed && !r.conflict && websiteMatches(r.origin,origin)) {
-        tree.setCurrentItem(item);
-        break;
-      }
+      const auto &r=rows.at(item->data(0,Qt::UserRole).toInt());
+      if (item->isHidden() || !browserEligible(r,origin)) continue;
+      if (only) { only=nullptr; break; }
+      only=item;
     }
+    if (only) tree.setCurrentItem(only);
     controls();
     return true;
   }
