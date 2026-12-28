@@ -99,6 +99,7 @@ class MainActivity : Activity() {
     private var visibleEye: View? = null
     private var remask: (() -> Unit)? = null
     private val hideLater = Runnable { hide() }
+    private val clipboardTimeout = Runnable { scheduleClipboardExpiry() }
     private var back: (() -> Unit)? = null
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
 
@@ -131,6 +132,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         foreground = true
+        scheduleClipboardExpiry()
         val visit = syncVisit.begin()
         PasswordsChanged.wakes.retire(wakeOwner)
         if (!unlocked && busy) {
@@ -205,6 +207,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         foreground = false
+        timer.removeCallbacks(clipboardTimeout)
         syncVisit.pause()
         PasswordsChanged.wakes.retire(wakeOwner)
         root.visibility = View.INVISIBLE
@@ -230,11 +233,15 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) hide()
+        if (!hasFocus) {
+            timer.removeCallbacks(clipboardTimeout)
+            hide()
+        } else scheduleClipboardExpiry()
     }
 
     override fun onDestroy() {
         unregisterReceiver(screenOff)
+        timer.removeCallbacks(clipboardTimeout)
         retire(preserve = preserveSavedSession())
         motion.cancel()
         worker.shutdown()
@@ -1322,24 +1329,29 @@ class MainActivity : Activity() {
             }
         }
     }
+    private fun scheduleClipboardExpiry() {
+        timer.removeCallbacks(clipboardTimeout)
+        val delay = ClipboardExpiry.process.tick(foreground && hasWindowFocus() && !isFinishing && !isDestroyed,
+            System.currentTimeMillis(), SystemClock.elapsedRealtime()) {
+            getSystemService(ClipboardManager::class.java)!!
+        }
+        if (delay != null) timer.postDelayed(clipboardTimeout, delay)
+    }
+
     private fun copySecret(data: CharArray, codeWindow: VerificationWindow? = null) {
         val clipboard = getSystemService(ClipboardManager::class.java)!!
         val tag = java.util.UUID.randomUUID().toString()
+        val elapsed = SystemClock.elapsedRealtime()
+        val lifetime = if (codeWindow == null) 30_000L
+        else codeWindow.remaining(System.currentTimeMillis(), elapsed)?.coerceAtMost(30_000L)
+            ?: run { notice = "Code changed. Try again."; return }
         val clip = ClipData.newPlainText("MyPass", String(data))
         clip.description.extras = PersistableBundle().apply {
             putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-            putString("dev.mypass.tag", tag)
+            putString(ClipboardExpiry.TAG, tag)
         }
-        val lifetime = if (codeWindow == null) 30_000L
-        else codeWindow.remaining(System.currentTimeMillis(), SystemClock.elapsedRealtime())?.coerceAtMost(30_000L)
-            ?: run { notice = "Code changed. Try again."; return }
         clipboard.setPrimaryClip(clip)
-        timer.postDelayed({
-            try {
-                if (hasWindowFocus() &&
-                    clipboard.primaryClipDescription?.extras?.getString("dev.mypass.tag") == tag)
-                    clipboard.clearPrimaryClip()
-            } catch (_: SecurityException) { /* Focus may have changed. */ }
-        }, lifetime)
+        ClipboardExpiry.process.record(tag, elapsed, lifetime, codeWindow)
+        scheduleClipboardExpiry()
     }
 }
