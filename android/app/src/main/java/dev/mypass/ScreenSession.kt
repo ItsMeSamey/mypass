@@ -32,6 +32,14 @@ internal object SessionWindow {
     }
 }
 
+/** A saved deadline is not a generation: all until-lock sessions have
+ * Long.MAX_VALUE. Capture the exact immutable preference envelope, including
+ * mode and pending setup state, before any provider or Keystore calls. */
+internal data class ScreenSessionEnvelope(val encoded: String, val deadline: Long,
+    val enabled: Boolean?, val setup: Boolean?) {
+    val untilLock get() = enabled == true
+}
+
 /** The provider's volatile secret and the device-unlocked Keystore key are both required. */
 internal class ScreenSession private constructor(private val context: Context, private val session: LoginSession,
     diagnostic: Boolean) {
@@ -39,7 +47,10 @@ internal class ScreenSession private constructor(private val context: Context, p
     private val prefs = context.getSharedPreferences(if (diagnostic) "probe-screen" else "screen-session", Context.MODE_PRIVATE)
     private val alias = if (diagnostic) "probe.screen" else "personal.screen"
 
+    private val preferenceOwner = if (diagnostic) probePreferences else personalPreferences
     companion object {
+        private val personalPreferences = Any()
+        private val probePreferences = Any()
         fun fixture(context: Context, session: LoginSession) = ScreenSession(context,session,true)
     }
     private val keyguard = context.getSystemService(KeyguardManager::class.java)
@@ -50,11 +61,46 @@ internal class ScreenSession private constructor(private val context: Context, p
     val pendingSetup get() = prefs.getBoolean("setup", false)
     private var retirementUnconfirmed = false
     private var disablePending = false
-    fun arm() {
+    fun arm() = synchronized(preferenceOwner) {
         // A fresh explicit opt-in supersedes an earlier requested disable.
         disablePending = false
         prefs.edit().putBoolean("setup", true).apply()
     }
+
+    private fun captureLocked(): ScreenSessionEnvelope? {
+        val facts = prefs.all
+        val encoded = facts[alias] as? String ?: return null
+        val deadline = facts["deadline"] as? Long ?: return null
+        if (facts.containsKey("enabled") && facts["enabled"] !is Boolean) return null
+        if (facts.containsKey("setup") && facts["setup"] !is Boolean) return null
+        return ScreenSessionEnvelope(encoded, deadline, facts["enabled"] as? Boolean,
+            facts["setup"] as? Boolean)
+    }
+    fun capture(): ScreenSessionEnvelope? = synchronized(preferenceOwner) { captureLocked() }
+    fun owns(expected: ScreenSessionEnvelope): Boolean = synchronized(preferenceOwner) {
+        captureLocked() == expected
+    }
+
+    /** Successful automatic retirement requires durable removal of exactly
+     * this reference. Never delete the deterministic key on behalf of an
+     * asynchronous old owner: another Activity may already have generated
+     * a successor key, and key identity is not a preference identity. */
+    fun clearCaptured(expected: ScreenSessionEnvelope): SessionRetirement? = synchronized(preferenceOwner) {
+        if (captureLocked() != expected) return@synchronized null
+        val stored = prefs.edit().remove(alias).remove("deadline").commit()
+        retirementResult(stored,false,false).also { retirementUnconfirmed = !it.referenceGone }
+    }
+
+    /** Only after the real decrypt succeeds. No callback, provider or
+     * Keystore operation under this monitor, and the temporary plaintext is
+     * wiped even if the original envelope has been replaced. */
+    internal fun deliverRestored(expected: ScreenSessionEnvelope, data: ByteArray,
+        isInteractive: Boolean, now: Long): CharArray = try {
+        synchronized(preferenceOwner) {
+            check(isInteractive && expected.deadline > now && captureLocked() == expected)
+            CharArray(data.size / 2).also { ByteBuffer.wrap(data).asCharBuffer().get(it) }
+        }
+    } finally { data.fill(0) }
     val saved get() = prefs.contains(alias)
     fun available() = interactive && runCatching { session.deviceSecret().fill(0) }.isSuccess
 
@@ -69,10 +115,12 @@ internal class ScreenSession private constructor(private val context: Context, p
             clear(force = true)
             return false
         }
-        val edit = prefs.edit().putLong("deadline",expires)
-        if (expires == Long.MAX_VALUE) edit.remove("setup").putBoolean("enabled", true)
-        else if (disablePending) edit.remove("enabled").remove("setup")
-        val stored = edit.putString(alias, Base64.encodeToString(blob, Base64.NO_WRAP)).commit()
+        val stored = synchronized(preferenceOwner) {
+            val edit = prefs.edit().putLong("deadline",expires)
+            if (expires == Long.MAX_VALUE) edit.remove("setup").putBoolean("enabled", true)
+            else if (disablePending) edit.remove("enabled").remove("setup")
+            edit.putString(alias, Base64.encodeToString(blob, Base64.NO_WRAP)).commit()
+        }
         if (!stored) clear(force = true)
         else { retirementUnconfirmed = false; disablePending = false }
         return stored
@@ -83,9 +131,11 @@ internal class ScreenSession private constructor(private val context: Context, p
         if (!saved && !disablePending && !retirementUnconfirmed && !force)
             return SessionRetirement(true,true)
         val disabling = disablePending
-        val stored = prefs.edit().remove(alias).remove("deadline").apply {
-            if (disabling) remove("enabled").remove("setup")
-        }.commit()
+        val stored = synchronized(preferenceOwner) {
+            prefs.edit().remove(alias).remove("deadline").apply {
+                if (disabling) remove("enabled").remove("setup")
+            }.commit()
+        }
         val keyAbsent = verifiedKeyRetirement {
             val store = keyStore()
             store.deleteEntry(alias)
@@ -135,17 +185,17 @@ internal class ScreenSession private constructor(private val context: Context, p
         } finally { data.fill(0) }
     }
 
-    fun restore(): CharArray {
-        check(saved)
-        val expires = deadline
-        val aad = binding(expires,enabled)
+    fun restore(): CharArray = restore(checkNotNull(capture()))
+
+    fun restore(expected: ScreenSessionEnvelope): CharArray {
+        check(owns(expected))
+        val aad = binding(expected.deadline,expected.untilLock)
         val key = volatileKey()
-        val blob = Base64.decode(prefs.getString(alias, null), Base64.NO_WRAP)
+        val blob = Base64.decode(expected.encoded, Base64.NO_WRAP)
         val inner = crypt(blob, keyStore().getKey(alias, null) as SecretKey, false,aad)
         val data = crypt(inner, key, false,aad)
         return try {
-            check(interactive && expires == deadline && expires > SystemClock.elapsedRealtime())
-            CharArray(data.size / 2).also { ByteBuffer.wrap(data).asCharBuffer().get(it) }
+            deliverRestored(expected,data,interactive,SystemClock.elapsedRealtime())
         } finally { data.fill(0) }
     }
 }

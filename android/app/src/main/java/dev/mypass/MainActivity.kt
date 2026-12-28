@@ -52,13 +52,15 @@ class MainActivity : Activity() {
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_OFF && (unlocked || busy || screenSession.saved)) {
-                retire()
+                retire(global = true)
                 if (foreground) gate(false)
             }
         }
     }
     private var stayUnlocked = false
     private var resumeAdmitted = false
+    private var admittedEnvelope: ScreenSessionEnvelope? = null
+    private var restoringEnvelope: ScreenSessionEnvelope? = null
     private var suppressResume = false
     private var retirementWarning = ""
     private var syncing = false
@@ -73,7 +75,7 @@ class MainActivity : Activity() {
     private val syncVisit = SyncWakeVisit()
     private var listWake: (() -> Unit)? = null
     private var expires = 0L
-    private val timeout = Runnable { if (foreground) lockNow() else retire() }
+    private val timeout = Runnable { if (foreground) lockOwnSession() else retire() }
     @Volatile private var epoch = 0L
     private var busy = false
     private var unlocked = false
@@ -141,11 +143,13 @@ class MainActivity : Activity() {
         }
         if (unlocked && resumeAdmitted) {
             val token = epoch
+            val expected = admittedEnvelope
             worker.execute {
-                val valid = runCatching { screenSession.restore().fill('\u0000') }.isSuccess
+                val valid = expected != null && runCatching { screenSession.restore(expected).fill('\u0000') }.isSuccess
                 timer.post {
-                    if (token != epoch || !foreground || !syncVisit.isCurrent(visit)) return@post
-                    if (!valid || !screenSession.interactive || SystemClock.elapsedRealtime() >= expires) lockNow()
+                    if (token != epoch || !foreground || !syncVisit.isCurrent(visit) || admittedEnvelope != expected) return@post
+                    if (!valid || expected == null || !screenSession.owns(expected) ||
+                        !screenSession.interactive || SystemClock.elapsedRealtime() >= expires) lockOwnSession(expected)
                     else {
                         admitSyncWake(visit)
                         if (syncPrefs.getBoolean("pending", false)) wakeOwnSync()
@@ -186,9 +190,12 @@ class MainActivity : Activity() {
 
     private fun resetTimeout() {
         val now = SystemClock.elapsedRealtime()
-        val admitted = resumeAdmitted && screenSession.saved
-        if (!admitted || screenSession.deadline != Long.MAX_VALUE) stayUnlocked = false
-        expires = SessionWindow.activeDeadline(now, admitted, stayUnlocked, screenSession.deadline)
+        val expected = admittedEnvelope
+        val admitted = resumeAdmitted && expected != null && screenSession.owns(expected)
+        if (!admitted || expected?.deadline != Long.MAX_VALUE) stayUnlocked = false
+        // Never extend a previously admitted but now replaced envelope.
+        expires = if (resumeAdmitted && !admitted) now
+            else SessionWindow.activeDeadline(now, admitted, stayUnlocked, expected?.deadline ?: 0L)
         timer.removeCallbacks(timeout)
         if (!stayUnlocked) timer.postDelayed(timeout, (expires - now).coerceAtLeast(0L))
     }
@@ -196,7 +203,7 @@ class MainActivity : Activity() {
     override fun onUserInteraction() {
         super.onUserInteraction()
         if (foreground && unlocked && !stayUnlocked) {
-            if (SystemClock.elapsedRealtime() >= expires) lockNow() else if (!resumeAdmitted) resetTimeout()
+            if (SystemClock.elapsedRealtime() >= expires) lockOwnSession() else if (!resumeAdmitted) resetTimeout()
         }
     }
 
@@ -245,16 +252,32 @@ class MainActivity : Activity() {
     private fun retireSaved(disable: Boolean = false, force: Boolean = false) {
         suppressResume = true
         resumeAdmitted = false
+        admittedEnvelope = null
+        restoringEnvelope = null
         retirementWarning = screenSession.clear(disable,force).warning()
     }
 
-    private fun retire(preserve: Boolean = false) {
+    private fun retireCapturedSaved(expected: ScreenSessionEnvelope?) {
+        suppressResume = true
+        resumeAdmitted = false
+        admittedEnvelope = null
+        restoringEnvelope = null
+        // An old asynchronous failure is not permission to clear a newer
+        // saved reference (even if both have the same until-lock deadline).
+        expected?.let { screenSession.clearCaptured(it) }?.let { retirementWarning = it.warning() }
+    }
+
+    private fun retire(preserve: Boolean = false, global: Boolean = false) {
         // A retired in-flight exchange has an unknown outcome. The next
         // authenticated session may catch up, but a disconnected account may not.
         if (syncing) sessionAccount?.let(::recordSyncPending)
         suspendSyncWake()
-        if (!preserve) retireSaved()
+        if (!preserve) {
+            if (global) retireSaved() else retireCapturedSaved(admittedEnvelope ?: restoringEnvelope)
+        }
         resumeAdmitted = false
+        admittedEnvelope = null
+        restoringEnvelope = null
         stayUnlocked = false
         syncing = false
         currentRows = emptyList()
@@ -271,7 +294,14 @@ class MainActivity : Activity() {
 
     private fun lockNow() {
         offerBiometric = false
-        retire()
+        retire(global = true)
+        checkVault()
+    }
+
+    private fun lockOwnSession(expected: ScreenSessionEnvelope? = admittedEnvelope ?: restoringEnvelope) {
+        offerBiometric = false
+        retireCapturedSaved(expected)
+        retire(preserve = true)
         checkVault()
     }
 
@@ -523,27 +553,38 @@ class MainActivity : Activity() {
         // newly discovered providers are linked only by the regular unlock.
         val account = pairedAccount()
         val restoring = !suppressResume && screenSession.saved
+        val expected = if (restoring) screenSession.capture() else null
+        restoringEnvelope = expected
         val token = epoch
         runTask("Cannot open vault storage. Reopen MyPass.", job = {
             val exists = session.exists()
-            val rows = if (exists && restoring && screenSession.saved) runCatching {
-                useCurrentSecret(screenSession.restore(),token,{ epoch }) { pass ->
+            val rows = if (exists && expected != null) runCatching {
+                useCurrentSecret(screenSession.restore(expected),token,{ epoch }) { pass ->
+                    check(screenSession.owns(expected))
                     session.unlock(pass, false, account)
                 }
             }.getOrNull() else null
             exists to rows
         }, failed = ::storageUnavailable) { (exists, rows) ->
-            if (rows == null || !screenSession.interactive || screenSession.deadline <= SystemClock.elapsedRealtime()) {
-                if (restoring || rows != null) { session.lock(); retireSaved() }
+            if (rows == null || expected == null || !screenSession.owns(expected) ||
+                !screenSession.interactive || expected.deadline <= SystemClock.elapsedRealtime()) {
+                val replaced = screenSession.saved && (expected == null || !screenSession.owns(expected))
+                if (restoring || rows != null) { session.lock(); retireCapturedSaved(expected) }
+                restoringEnvelope = null
                 resumeAdmitted = false
                 stayUnlocked = false
+                // Do not let stale absence create a form that would clear
+                // a successor's saved state. A fresh storage observation is required.
+                if (!exists && replaced) { storageUnavailable(); return@runTask }
                 gate(!exists)
             } else {
                 unlocked = true
                 resumeAdmitted = true
+                admittedEnvelope = expected
+                restoringEnvelope = null
                 suppressResume = false
                 retirementWarning = ""
-                stayUnlocked = screenSession.enabled
+                stayUnlocked = expected.untilLock
                 resetTimeout()
                 sessionAccount = account
                 admitSyncWake(syncVisit.current())
@@ -616,19 +657,25 @@ class MainActivity : Activity() {
                 val (blob, deadline) = envelope
                 if (blob != null && !screenSession.interactive) { lockNow(); return@runTask }
                 val saved = blob != null && screenSession.save(blob,deadline)
-                if (saved) {
+                val accepted = if (saved && blob != null) screenSession.capture()?.takeIf {
+                    it.encoded == android.util.Base64.encodeToString(blob,android.util.Base64.NO_WRAP) &&
+                        it.deadline == deadline && it.untilLock == untilLock
+                } else null
+                if (accepted != null) {
                     resumeAdmitted = true
+                    admittedEnvelope = accepted
                     suppressResume = false
                     retirementWarning = ""
-                } else retireSaved(force = blob == null)
+                } else if (saved) retireCapturedSaved(null)
+                else retireSaved(force = blob == null)
                 unlocked = true
-                stayUnlocked = saved && untilLock
+                stayUnlocked = accepted != null && untilLock
                 resetTimeout()
                 sessionAccount = selected
                 admitSyncWake(syncVisit.current())
                 afterChange(rows)
                 if (retirementWarning.isNotEmpty()) notice = retirementWarning
-                else if (untilLock && !saved) notice = "Open Centeral to keep MyPass unlocked."
+                else if (untilLock && accepted == null) notice = "Open Centeral to keep MyPass unlocked."
             }
         }
         fun submit() {
