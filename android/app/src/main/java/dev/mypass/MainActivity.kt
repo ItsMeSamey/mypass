@@ -402,6 +402,9 @@ class MainActivity : Activity() {
                         currentRows = failure.rows
                         showRows(currentRows, failure.trash)
                         notice = "Entry changed. Open it again."
+                    } else if (unlocked && failure is StaleCodeRows && session.active()) {
+                        showCodes(failure.rows, failure.trash)
+                        notice = "Code changed. Open it again."
                     } else if (unlocked) {
                         retire()
                         gate(false, error)

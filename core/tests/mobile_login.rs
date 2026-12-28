@@ -171,3 +171,83 @@ fn same_actor_remote_update_never_creates_stale_trash_branch_or_discloses_old_lo
     assert_eq!(left.request(json!({"op":"authenticators"})),codes);
     left.close(); right.close();
 }
+
+#[test]
+fn same_actor_stale_authenticator_receipt_preserves_vault_and_allows_current_code() {
+    let d=tempfile::tempdir().unwrap();
+    let path=d.path().join("personal.mypass");
+    let mut helper=create(d.path(), &"c".repeat(64));
+    let login=helper.request(save("","synthetic-password"));
+    let wrong=item(&login,false);
+    let live=helper.request(json!({"op":"enroll","title":"Fixture code","issuer":"Fixture",
+        "user":"test","seed":"AAAAAAAAAAAAAAAA","period":300}));
+    let original=item(&live,false);
+    let tomb=helper.request(json!({"op":"trashCode","id":original}));
+    let deleted=item(&tomb,true);
+    let before=fingerprint(&path);
+    let stale=json!([{"error":"stale_code"}]);
+    for command in [
+        json!({"op":"code","id":original}),json!({"op":"code","id":deleted}),
+        json!({"op":"trashCode","id":original}),json!({"op":"trashCode","id":deleted}),
+        json!({"op":"restoreCode","id":original}),json!({"op":"code","id":wrong}),
+        json!({"op":"trashCode","id":wrong}),json!({"op":"restoreCode","id":wrong}),
+        json!({"op":"code","id":"e".repeat(64)}),
+    ] {
+        assert_eq!(helper.request(command),stale);
+        assert_eq!(fingerprint(&path),before);
+        assert_eq!(helper.request(json!({"op":"authenticators"})),tomb);
+        assert_eq!(helper.request(json!({"op":"logins"})),login);
+    }
+    let restored=helper.request(json!({"op":"restoreCode","id":deleted}));
+    let current=item(&restored,false);
+    assert_ne!(current,original);
+    let before=fingerprint(&path);
+    assert_eq!(helper.request(json!({"op":"restoreCode","id":deleted})),stale);
+    assert_eq!(helper.request(json!({"op":"restoreCode","id":current})),stale);
+    // Avoid racing the deliberate clock-window terminal guard at a period edge.
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    if now % 300 == 299 { std::thread::sleep(std::time::Duration::from_millis(1100)); }
+    let response=helper.request(json!({"op":"code","id":current}));
+    assert_eq!(response.as_array().unwrap().len(),1);
+    let code=response[0]["code"].as_str().unwrap();
+    assert!(code.len()==6 && code.bytes().all(|c|c.is_ascii_digit()));
+    let start=response[0]["start"].as_u64().unwrap();
+    let end=response[0]["end"].as_u64().unwrap();
+    assert_eq!(end-start,300);
+    assert!((1..=300).contains(&response[0]["remaining"].as_u64().unwrap()));
+    assert_eq!(fingerprint(&path),before);
+    helper.close();
+}
+
+#[test]
+fn code_bad_ref_and_different_disk_snapshot_still_terminate() {
+    let d=tempfile::tempdir().unwrap();
+    let path=d.path().join("personal.mypass");
+    let mut helper=create(d.path(), &"c".repeat(64));
+    let live=helper.request(json!({"op":"enroll","title":"Fixture code","issuer":"Fixture",
+        "user":"test","seed":"AAAAAAAAAAAAAAAA"}));
+    let original=item(&live,false);
+    helper.close();
+    let before=fingerprint(&path);
+    for bad in ["not-a-reference".to_owned(),"0".repeat(64),"A".repeat(64)] {
+        let mut h=Mobile::open(d.path());
+        assert_eq!(h.request(json!({"op":"unlock","password":PASS})),json!([]));
+        h.send(json!({"op":"code","id":bad}));
+        let mut line=String::new();
+        assert_eq!(h.output.read_line(&mut line).unwrap(),0);
+        assert!(!h.child.wait().unwrap().success());
+        assert_eq!(fingerprint(&path),before);
+    }
+    let mut stale=Mobile::open(d.path());
+    stale.request(json!({"op":"unlock","password":PASS}));
+    let mut other=Mobile::open(d.path());
+    other.request(json!({"op":"unlock","password":PASS}));
+    other.request(json!({"op":"trashCode","id":original}));
+    let current=fingerprint(&path);
+    stale.send(json!({"op":"code","id":original}));
+    let mut line=String::new();
+    assert_eq!(stale.output.read_line(&mut line).unwrap(),0);
+    assert!(!stale.child.wait().unwrap().success());
+    assert_eq!(fingerprint(&path),current);
+    other.close();
+}

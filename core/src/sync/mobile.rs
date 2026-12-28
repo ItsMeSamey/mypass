@@ -200,10 +200,7 @@ fn authenticators(engine: &Engine, out: &mut impl Write) -> Result<()> {
 /// login head of the requested view. Generic history still permits deliberate
 /// offline sibling branches; a stale UI reference is not such an edit.
 fn current_login(engine: &Engine, reference: ItemRef, view: View) -> Option<&Item> {
-    engine.history().preview_heads(view).into_iter().find_map(|(summary,item)| {
-        (summary.item == reference && !summary.conflict && matches!(item,Item::Login { .. }))
-            .then_some(item)
-    })
+    engine.history().current_head(reference, view).filter(|item| matches!(item, Item::Login { .. }))
 }
 
 fn stale_login(engine: &Engine, path: &std::path::Path, out: &mut impl Write) -> Result<()> {
@@ -212,6 +209,24 @@ fn stale_login(engine: &Engine, path: &std::path::Path, out: &mut impl Write) ->
     // can ask the caller to refresh; send no item or secret here.
     storage::confirm(path,&engine.snapshot())?;
     send(out,&[json!({"error":"stale_login"})])
+}
+
+// Code rows are also exact references, not historical seed access.
+fn code_reference(key: &str) -> Result<ItemRef> {
+    let item = reference(key)?;
+    if item.id == [0;16] || item.revision == [0;16] { return Err(Error::Invalid); }
+    Ok(item)
+}
+
+fn current_code(engine: &Engine, reference: ItemRef, view: View) -> Option<&Item> {
+    engine.history().current_head(reference, view).filter(|item| matches!(item, Item::Totp { .. }))
+}
+
+fn stale_code(engine: &Engine, path: &std::path::Path, out: &mut impl Write) -> Result<()> {
+    // Storage/engine advancement is not a recoverable row change. Re-admit
+    // the exact current snapshot before emitting this metadata-only receipt.
+    storage::confirm(path,&engine.snapshot())?;
+    send(out,&[json!({"error":"stale_code"})])
 }
 
 fn session() -> Result<()> {
@@ -278,8 +293,11 @@ fn session() -> Result<()> {
                 "logins" => break, // Read-only refresh through the checked outer list.
                 "code" => {
                     storage::confirm(&path, &engine.snapshot())?;
-                    let (digits, window) =
-                        crate::totp::current(engine.history().totp_item(reference(&cmd.id)?)?)?;
+                    let Some(item) = current_code(&engine,code_reference(&cmd.id)?,View::Live) else {
+                        stale_code(&engine,&path,&mut out)?;
+                        continue;
+                    };
+                    let (digits, window) = crate::totp::current(item)?;
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_err(|_| Error::Clock)?
@@ -303,13 +321,12 @@ fn session() -> Result<()> {
                         }
                         engine.change_totp(&path, token()?, Change::Insert(item), || Ok(()))?;
                     } else if cmd.op != "authenticators" {
-                        let id = reference(&cmd.id)?;
+                        let id = code_reference(&cmd.id)?;
                         let restore = cmd.op == "restoreCode";
                         let view = if restore { View::Trash } else { View::Live };
-                        if !engine.history().preview_heads(view).iter().any(|(s, i)| {
-                            s.item == id && !s.conflict && matches!(i, Item::Totp { .. })
-                        }) {
-                            return Err(Error::Invalid);
+                        if current_code(&engine,id,view).is_none() {
+                            stale_code(&engine,&path,&mut out)?;
+                            continue;
                         }
                         let mutation = if restore {
                             Change::Restore(id)

@@ -686,6 +686,45 @@ mod tests {
     }
 
     #[test]
+    fn current_head_matches_previews_for_live_trash_history_and_mixed_siblings() {
+        fn prove(h: &History) {
+            h.validate().unwrap();
+            for view in [View::Live, View::Trash] {
+                let all = h.preview_heads(view);
+                for r in &h.revisions {
+                    let reference = r.reference();
+                    let expected = all.iter().find_map(|(row,item)|
+                        (row.item == reference && !row.conflict).then_some(*item));
+                    let actual = h.current_head(reference,view);
+                    assert!(match (expected,actual) {
+                        (None,None) => true,
+                        (Some(a),Some(b)) => std::ptr::eq(a,b),
+                        _ => false,
+                    });
+                    if view == View::Live {
+                        let code = matches!(expected,Some(Item::Totp {..}));
+                        assert_eq!(h.totp_item(reference).is_ok(),code);
+                    }
+                }
+            }
+        }
+        let (mut h, _) = initial();
+        let initial = h.apply_totp([31;16],Change::Insert(seed())).unwrap();
+        prove(&h);
+        let replacement = h.apply_totp([32;16],Change::Replace(initial.item,seed())).unwrap();
+        prove(&h);
+        let tomb = h.apply([33;16],Change::Delete(replacement.item)).unwrap();
+        prove(&h);
+        let restored = h.apply([34;16],Change::Restore(tomb.item)).unwrap();
+        prove(&h);
+        let mut sibling = h.clone();
+        h.apply_totp([35;16],Change::Replace(restored.item,seed())).unwrap();
+        sibling.apply([36;16],Change::Delete(restored.item)).unwrap();
+        h.merge(&sibling).unwrap();
+        prove(&h);
+    }
+
+    #[test]
     fn stored_only_gate_covers_replay_merge_and_validation() {
         let imported = History::import_v1(vec![
             Record { id: [9; 16], deleted: None, item: seed() },

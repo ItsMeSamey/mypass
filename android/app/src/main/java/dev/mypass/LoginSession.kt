@@ -22,6 +22,21 @@ internal class StaleLoginRows(val rows: List<LoginRow>, val trash: Boolean) :
 internal class Authenticator(val id: String, val title: String, val issuer: String, val account: String,
                              val deleted: Boolean, val conflict: Boolean)
 
+/** Exact same actor rejected a stale authenticator selection; no digits or
+ * mutation from the refused operation. Preserve the original list view. */
+internal class StaleCodeRows(val rows: List<Authenticator>, val trash: Boolean) :
+    Exception("Code changed. Open it again.")
+
+internal fun isStaleCodeReply(command: JSONObject, result: JSONArray): Boolean {
+    val op = command.opt("op") as? String ?: return false
+    val ref = command.opt("id") as? String ?: return false
+    val marker = result.optJSONObject(0) ?: return false
+    return op in setOf("code","trashCode","restoreCode") &&
+        ref.length == 64 && ref.all { it in '0'..'9' || it in 'a'..'f' } &&
+        ref.take(32).any { it != '0' } && ref.drop(32).any { it != '0' } &&
+        result.length() == 1 && marker.length() == 1 && marker.opt("error") == "stale_code"
+}
+
 /** Calls run on one worker. lock() may be called from the UI thread. */
 internal class LoginSession private constructor(context: Context, private val probe: File?) {
     constructor(context: Context) : this(context, null)
@@ -149,16 +164,40 @@ internal class LoginSession private constructor(context: Context, private val pr
     private fun authenticators(command: JSONObject): List<Authenticator>? {
         val items = request(command)
         if (items.optJSONObject(0)?.has("error") == true) return null
-        return List(items.length()) { i ->
+        return parseAuthenticators(items)
+    }
+
+    private fun parseAuthenticators(items: JSONArray): List<Authenticator> =
+        List(items.length()) { i ->
             val item = items.getJSONObject(i)
             Authenticator(item.getString("id"), item.getString("title"), item.getString("issuer"),
                 item.getString("account"), item.getBoolean("deleted"), item.getBoolean("conflict"))
         }
+
+    private fun <T> codeRequest(command: JSONObject, decode: (JSONArray) -> T): T {
+        val owner = checkNotNull(resources.current())
+        try {
+            val result = request(command)
+            if (result.optJSONObject(0)?.has("error") == true) {
+                check(isStaleCodeReply(command,result))
+                check(resources.current() === owner)
+                val refreshed = parseAuthenticators(request(JSONObject().put("op","authenticators")))
+                check(resources.current() === owner)
+                throw StaleCodeRows(refreshed,command.getString("op") == "restoreCode")
+            }
+            check(resources.current() === owner)
+            return decode(result)
+        } catch (e: StaleCodeRows) {
+            throw e
+        } catch (e: Exception) {
+            retire(owner)
+            throw e
+        }
     }
 
     fun codes() = checkNotNull(authenticators(JSONObject().put("op", "authenticators")))
-    fun moveCode(item: Authenticator) = checkNotNull(authenticators(JSONObject()
-        .put("op", if (item.deleted) "restoreCode" else "trashCode").put("id", item.id)))
+    fun moveCode(item: Authenticator) = codeRequest(JSONObject()
+        .put("op", if (item.deleted) "restoreCode" else "trashCode").put("id", item.id), ::parseAuthenticators)
 
     fun enroll(issuer: String, user: String, seed: CharArray, settings: TotpEnrollment) = try {
         authenticators(JSONObject().put("op", "enroll").put("issuer", issuer).put("title", issuer)
@@ -166,17 +205,19 @@ internal class LoginSession private constructor(context: Context, private val pr
             .put("algorithm", settings.algorithm).put("digits", settings.digits).put("period", settings.period))
     } finally { seed.fill('\u0000') }
 
-    fun code(item: Authenticator): VerificationCode {
-        val data = request(JSONObject().put("op", "code").put("id", item.id)).getJSONObject(0)
-        fun seconds(key: String): Long = when (val value = data.get(key)) {
-            is Int -> value.toLong()
-            is Long -> value
-            else -> error("Invalid code window")
+    fun code(item: Authenticator): VerificationCode =
+        codeRequest(JSONObject().put("op", "code").put("id", item.id)) { result ->
+            check(result.length() == 1)
+            val data = result.getJSONObject(0)
+            fun seconds(key: String): Long = when (val value = data.get(key)) {
+                is Int -> value.toLong()
+                is Long -> value
+                else -> error("Invalid code window")
+            }
+            val window = VerificationWindow.received(
+                seconds("start"), seconds("end"), System.currentTimeMillis(), SystemClock.elapsedRealtime())
+            VerificationCode(data.get("code") as? String ?: error("Invalid verification code"), window)
         }
-        val window = VerificationWindow.received(
-            seconds("start"), seconds("end"), System.currentTimeMillis(), SystemClock.elapsedRealtime())
-        return VerificationCode(data.get("code") as? String ?: error("Invalid verification code"), window)
-    }
 
     private fun verifyProvider() {
         val pm = app.packageManager
