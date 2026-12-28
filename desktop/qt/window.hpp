@@ -870,6 +870,18 @@ class Window final : public QWidget {
   }
   void showRows() {
     tree.clear();
+    // Keep the existing username-first list for multiple logins at one
+    // site. When title and username collide across sites, put the visible
+    // distinguishing origin first. Build the collision set once per list.
+    QHash<QPair<QString,QString>,QString> firstOrigins;
+    QSet<QPair<QString,QString>> originFirst;
+    for (const auto &r : rows) {
+      if (r.kind != 1 || r.conflict || r.username.isEmpty() || r.origin.isEmpty()) continue;
+      const auto key = qMakePair(r.title.isEmpty() ? kindName(r.kind) : r.title, r.username);
+      const auto previous = firstOrigins.constFind(key);
+      if (previous == firstOrigins.cend()) firstOrigins.insert(key, r.origin);
+      else if (previous.value() != r.origin) originFirst.insert(key);
+    }
     for (int i = 0; i < rows.size(); ++i) {
       const auto &r = rows.at(i);
       auto hex = reference(r.ref).left(16).toHex();
@@ -878,9 +890,15 @@ class Window final : public QWidget {
                   r.conflict ? "Conflict" : kindName(r.kind), r.username});
       item->setData(0, Qt::UserRole, i);
       item->setIcon(0,glyph(typeSymbol(r.kind)));
-      item->setData(0,smallthingz::SummaryDelegate::Subtitle,
-                    r.conflict ? QString("Conflict") : !r.username.isEmpty() ? r.username :
-                    !r.origin.isEmpty() ? r.origin : kindName(r.kind));
+      QString subtitle = r.conflict ? QString("Conflict") : !r.username.isEmpty() ? r.username :
+                         !r.origin.isEmpty() ? r.origin : kindName(r.kind);
+      if (r.kind == 1 && !r.conflict && !r.username.isEmpty() && !r.origin.isEmpty()) {
+        const auto key = qMakePair(item->text(0), r.username);
+        subtitle = originFirst.contains(key) ? r.origin + QStringLiteral(" · ") + r.username
+                                            : r.username + QStringLiteral(" · ") + r.origin;
+      }
+      item->setData(0, smallthingz::SummaryDelegate::Subtitle, subtitle);
+      item->setData(0, Qt::AccessibleDescriptionRole, subtitle);
       item->setData(0, Qt::UserRole + 1, QString::fromLatin1(hex));
     }
     tree.header()->setSectionResizeMode(0, QHeaderView::Stretch);

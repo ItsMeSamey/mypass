@@ -255,7 +255,8 @@ inline bool uiTest(Window &w) {
   CHECK(button("newLogin") && button("newLogin")->isEnabled());
   QString first, second;
   bool revealed = true, inactiveDenied = true;
-  auto addLogin = [&](const QString &name, const QString &secret, QString &id) {
+  auto addLogin = [&](const QString &name, const QString &secret, QString &id,
+                      const QString &website = QStringLiteral("https://example.invalid")) {
     const auto before = ids();
     bool filled = false;
     QTimer waiter;
@@ -281,7 +282,7 @@ inline bool uiTest(Window &w) {
         return;
       }
       title->setText("Synthetic login");
-      site->setText("https://example.invalid");
+      site->setText(website);
       user->setText(name);
       auto generate = dialog->findChild<QPushButton *>("generatePassword");
       if (!generate) { dialog->reject(); return; }
@@ -330,6 +331,10 @@ inline bool uiTest(Window &w) {
         !initial.contains(second) && ids().size() == 3);
   CHECK(find(first)->text(0) == "Synthetic login" && find(second)->text(0) == "Synthetic login");
   CHECK(find(first)->text(2) == "synthetic-one" && find(second)->text(2) == "synthetic-two");
+  CHECK(find(first)->data(0,smallthingz::SummaryDelegate::Subtitle).toString() ==
+        QStringLiteral("synthetic-one · https://example.invalid"));
+  CHECK(find(second)->data(0,smallthingz::SummaryDelegate::Subtitle).toString() ==
+        QStringLiteral("synthetic-two · https://example.invalid"));
   auto search = w.findChild<QLineEdit *>("searchVault");
   auto types = w.findChild<QComboBox *>("types");
   CHECK(search && types);
@@ -670,6 +675,32 @@ inline bool uiTest(Window &w) {
   pw->setText("synthetic-view-only-passphrase");
   button("enter")->click();
   CHECK(wait() && ids().size() == 5 && ids().contains(cardId) && ids().contains(identityId));
+  QString other;
+  CHECK(addLogin("synthetic-one", "test-only-password-three", other,
+                 QStringLiteral("https://other.invalid")));
+  CHECK(other != first && ids().size() == 6);
+  CHECK(find(first)->data(0,smallthingz::SummaryDelegate::Subtitle).toString() ==
+        QStringLiteral("https://example.invalid · synthetic-one"));
+  CHECK(find(other)->data(0,smallthingz::SummaryDelegate::Subtitle).toString() ==
+        QStringLiteral("https://other.invalid · synthetic-one"));
+  CHECK(find(second)->data(0,smallthingz::SummaryDelegate::Subtitle).toString() ==
+        QStringLiteral("synthetic-two · https://example.invalid"));
+  CHECK(find(other)->data(0,Qt::AccessibleDescriptionRole).toString() ==
+        find(other)->data(0,smallthingz::SummaryDelegate::Subtitle).toString());
+  // The existing private clipboard test explicitly activates w after
+  // modal closure; do the same here without weakening Copy's real predicate.
+  QApplication::setActiveWindow(&w);
+  QCoreApplication::processEvents();
+  CHECK(w.isActiveWindow());
+  tree->setCurrentItem(find(other));
+  CHECK(tree->currentItem() == find(other) && button("copyPassword")->isEnabled());
+  button("copyPassword")->click();
+  CHECK(wait() && clipboard->text(QClipboard::Clipboard)=="test-only-password-three");
+  tree->setCurrentItem(find(first));
+  CHECK(w.isActiveWindow() && tree->currentItem() == find(first) && button("copyPassword")->isEnabled());
+  button("copyPassword")->click();
+  CHECK(wait() && clipboard->text(QClipboard::Clipboard)=="test-only-password-updated");
+  clipboard->clear(QClipboard::Clipboard);
   button("lock")->click();
   CHECK(wait() && w.message().isEmpty() && pw->isVisible() && pw->text().isEmpty() && tree->topLevelItemCount() == 0);
   qInfo() << "PASS offscreen Qt create, add, edit, trash, lock, unlock, "
@@ -708,9 +739,9 @@ inline bool productPathTest(const QString &root) {
   const auto list = s.call(MYPASS_LIVE);
   QList<Row> rows;
   CHECK(list.status == MYPASS_OK && parseList(list.payload.bytes, false, rows) &&
-        rows.size() == 5);
+        rows.size() == 6);
   int matchingNote = 0, matchingCards = 0, matchingIdentities = 0;
-  QSet<QString> matchingLogins;
+  QSet<QPair<QString,QString>> matchingLogins;
   for (const auto &row : rows) {
     auto item = s.call(MYPASS_READ_LOCAL, reference(row.ref));
     CHECK(item.status == MYPASS_OK);
@@ -718,13 +749,18 @@ inline bool productPathTest(const QString &root) {
       const auto obj = QJsonDocument::fromJson(item.payload.bytes).object();
       const auto login = obj.value("login").toObject();
       if (!login.isEmpty()) {
-        CHECK(login.value("origin").toString() == "https://example.invalid");
+        const auto site = login.value("origin").toString();
         const auto name = login.value("username").toString();
         const auto secret = login.value("password").toString();
-        CHECK(!matchingLogins.contains(name));
-        CHECK((name == "synthetic-one" && secret == "test-only-password-updated") ||
-              (name == "synthetic-two" && secret == "test-only-password-two"));
-        matchingLogins.insert(name);
+        const auto key = qMakePair(site, name);
+        CHECK(!matchingLogins.contains(key));
+        CHECK((site == "https://example.invalid" && name == "synthetic-one" &&
+               secret == "test-only-password-updated") ||
+              (site == "https://example.invalid" && name == "synthetic-two" &&
+               secret == "test-only-password-two") ||
+              (site == "https://other.invalid" && name == "synthetic-one" &&
+               secret == "test-only-password-three"));
+        matchingLogins.insert(key);
       } else if (obj.contains("card")) {
         const auto card = obj.value("card").toObject();
         CHECK(card.value("title").toString() == "Synthetic card" &&
@@ -748,7 +784,7 @@ inline bool productPathTest(const QString &root) {
     }
     wipe(item.payload.bytes);
   }
-  CHECK(matchingNote == 1 && matchingLogins.size() == 2 && matchingCards == 1 && matchingIdentities == 1);
+  CHECK(matchingNote == 1 && matchingLogins.size() == 3 && matchingCards == 1 && matchingIdentities == 1);
   PendingWrite rejected{};
   s.beforeWrite = [&](int op, Id id, Id target) {
     rejected = {op, id, target};
@@ -767,7 +803,7 @@ inline bool productPathTest(const QString &root) {
         sameOrigin == origin && none.id == Id{});
   const auto after = s.call(MYPASS_LIVE);
   CHECK(after.status == MYPASS_OK && parseList(after.payload.bytes, false, rows) &&
-        rows.size() == 5);
+        rows.size() == 6);
   CHECK(s.lock() == MYPASS_OK && s.close() == MYPASS_OK);
   qInfo() << "PASS product VaultDir create, lock/reopen, origin, exclusive UI "
              "coordinator, actual rejected submit and intact history";
