@@ -65,8 +65,16 @@ class NativeFillTest {
         assertNull(context.resolveNative(app.component))
     }
 
+    private fun prepared(signal: CancellationSignal = CancellationSignal()): OwnedFillSender {
+        val ticket = checkNotNull(GrantSlot.begin(signal))
+        return FillGrant(app,Form(username,password),ticket).sender(context)
+    }
+    private fun offer(): FillGrant = prepared().also {
+        assertTrue(GrantSlot.publish(it.grant.attempt,it))
+    }.grant
+    private fun canceled(value: OwnedFillSender) = shadowOf(value.sender).isCanceled
+
     @Test fun exactOneShotAndCancellation() {
-        fun offer() = FillGrant(app,Form(username,password),CancellationSignal()).also { GrantSlot.replace(it) }
         val first = offer()
         assertNull(GrantSlot.claim("wrong"))
         assertSame(first,GrantSlot.claim(first.token))
@@ -83,6 +91,65 @@ class NativeFillTest {
         val expired = offer()
         SystemClock.sleep(91000)
         assertNull(GrantSlot.claim(expired.token))
+    }
+
+    @Test fun preCanceledActualOfferDoesNotReplaceClaimedOriginal() {
+        val original = prepared()
+        assertTrue(GrantSlot.publish(original.grant.attempt,original))
+        assertSame(original.grant,GrantSlot.claim(original.grant.token))
+        val preCanceled = CancellationSignal().apply { cancel() }
+        val request = android.service.autofill.FillRequest::class.java.getConstructor(
+            Int::class.javaPrimitiveType, List::class.java, List::class.java,
+            android.os.Bundle::class.java, Int::class.javaPrimitiveType,
+            android.view.inputmethod.InlineSuggestionsRequest::class.java, android.content.IntentSender::class.java
+        ).newInstance(37,emptyList<android.service.autofill.FillContext>(),emptyList<String>(),
+            android.os.Bundle(),0,null,null)
+        assertNull(context.offerFill(request,preCanceled))
+        assertNull(GrantSlot.begin(preCanceled))
+        assertTrue(GrantSlot.active(original.grant)); assertFalse(canceled(original))
+        GrantSlot.discard(original.grant)
+        assertTrue(canceled(original))
+    }
+
+    @Test fun delayedOldPublicationAndCleanupCannotRetireNewSenderOrDuplicateAlias() {
+        val old = prepared()
+        val current = prepared()
+        assertNotEquals(old.grant.token,current.grant.token)
+        assertNotEquals(old.sender,current.sender)
+        assertFalse(GrantSlot.publish(current.grant.attempt,old)) // wrong attempt even before current publishes
+        assertTrue(GrantSlot.publish(current.grant.attempt,current))
+        assertFalse(GrantSlot.publish(old.grant.attempt,old))
+        GrantSlot.abandon(old.grant.attempt)
+        GrantSlot.cancelUnissued(old)
+        GrantSlot.discard(old.grant)
+        assertTrue(canceled(old)); assertFalse(canceled(current)); assertTrue(GrantSlot.offered(current.grant))
+        // Android may return a different wrapper for the same immutable
+        // action/sender. A duplicate cleanup may never cancel that identity.
+        val same = current.grant.sender(context)
+        assertEquals(current.sender,same.sender)
+        assertFalse(GrantSlot.publish(current.grant.attempt,same))
+        GrantSlot.cancelUnissued(same)
+        assertFalse(canceled(current)); assertTrue(GrantSlot.offered(current.grant))
+        assertSame(current.grant,GrantSlot.claim(current.grant.token))
+        assertNull(GrantSlot.claim(current.grant.token)); GrantSlot.discard(current.grant)
+        assertTrue(canceled(current))
+    }
+
+    @Test fun canceledOrAbandonedAfterAdmissionNeverPublishes() {
+        val original = prepared()
+        assertTrue(GrantSlot.publish(original.grant.attempt,original))
+        val signal = CancellationSignal()
+        val arriving = prepared(signal)
+        // A genuinely admitted new request retires the old security context.
+        assertTrue(canceled(original)); assertFalse(GrantSlot.offered(original.grant))
+        signal.cancel()
+        assertFalse(GrantSlot.publish(arriving.grant.attempt,arriving))
+        GrantSlot.abandon(arriving.grant.attempt); GrantSlot.cancelUnissued(arriving)
+        assertTrue(canceled(arriving)); assertNull(GrantSlot.claim(arriving.grant.token))
+        val abandoned = prepared()
+        GrantSlot.abandon(abandoned.grant.attempt)
+        assertFalse(GrantSlot.publish(abandoned.grant.attempt,abandoned))
+        GrantSlot.cancelUnissued(abandoned); assertTrue(canceled(abandoned))
     }
 
     @Test fun approvalWithForgedLaunchReturnsNothing() {

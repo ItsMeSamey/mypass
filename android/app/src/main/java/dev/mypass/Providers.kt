@@ -47,8 +47,17 @@ class MyPassAutofillService : AutofillService() {
         callback: FillCallback
     ) {
         requests.respond(cancellationSignal) {
-            val response = runCatching { offerFill(request,cancellationSignal) }.getOrNull()
-            if (!cancellationSignal.isCanceled) callback.onSuccess(response)
+            val offer = runCatching { offerFill(request,cancellationSignal) }.getOrNull()
+            val response = offer?.takeIf { GrantSlot.offered(it.grant) }?.response
+            if (cancellationSignal.isCanceled) offer?.let { GrantSlot.discard(it.grant) }
+            else {
+                if (response == null) offer?.let { GrantSlot.discard(it.grant) }
+                try { callback.onSuccess(response) }
+                catch (failure: Exception) {
+                    offer?.let { GrantSlot.discard(it.grant) }
+                    throw failure
+                }
+            }
         }
     }
 

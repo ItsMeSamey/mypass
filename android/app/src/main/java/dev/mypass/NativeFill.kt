@@ -93,53 +93,124 @@ private fun form(structure: AssistStructure): Form {
     return scan.finish()
 }
 
-internal class FillGrant(val app: AppIdentity, val form: Form, val signal: CancellationSignal) {
+internal class FillAttempt internal constructor(val signal: CancellationSignal) {
     val token = UUID.randomUUID().toString()
+}
+internal class FillGrant(val app: AppIdentity, val form: Form, val attempt: FillAttempt) {
+    val token get() = attempt.token
+    val signal get() = attempt.signal
     val expires = SystemClock.elapsedRealtime()+90_000
     fun valid() = !signal.isCanceled && SystemClock.elapsedRealtime() < expires
+    fun sender(context: Context): OwnedFillSender = OwnedFillSender.create(context,this)
 }
+internal class OwnedFillSender private constructor(val grant: FillGrant, val sender: PendingIntent) {
+    companion object {
+        fun create(context: Context, grant: FillGrant): OwnedFillSender {
+            val prompt = Intent(context,FillApproval::class.java).setAction(grant.token)
+            val sender = PendingIntent.getActivity(context,0,prompt,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
+            return OwnedFillSender(grant,sender)
+        }
+    }
+}
+internal data class IssuedFill(val grant: FillGrant, val response: FillResponse)
 
-// Only the current request can open the private activity, once. No vault data.
+// Only the current request can open the private activity, once. A request
+// validating outside this monitor owns an exact ticket; neither an already
+// canceled request nor a delayed older publication may replace another.
 internal object GrantSlot {
-    private var current: FillGrant? = null
+    private var pending: FillAttempt? = null
+    private var current: OwnedFillSender? = null
     private var claimed = false
-    @Synchronized fun replace(value: FillGrant?) { current = value; claimed = false }
+    private fun cancel(sender: PendingIntent?) { sender?.let { runCatching { it.cancel() } } }
+
+    fun begin(signal: CancellationSignal): FillAttempt? {
+        val (ticket, displaced) = synchronized(this) {
+            if (signal.isCanceled) return null
+            // Preserve the original security boundary: a genuine new
+            // request retires the last offer even if validation later fails.
+            val ticket = FillAttempt(signal)
+            val displaced = current?.sender
+            pending = ticket
+            current = null
+            claimed = false
+            ticket to displaced
+        }
+        cancel(displaced) // Android call outside the ownership monitor.
+        return ticket
+    }
+    @Synchronized fun abandon(ticket: FillAttempt) {
+        if (pending === ticket) pending = null
+    }
+    @Synchronized fun publish(ticket: FillAttempt, owned: OwnedFillSender): Boolean {
+        if (pending !== ticket || owned.grant.attempt !== ticket || !owned.grant.valid()) return false
+        pending = null
+        current = owned
+        claimed = false
+        return true
+    }
+    fun cancelUnissued(owned: OwnedFillSender) {
+        // Equality here is Android's sender identity, not a wrapper object.
+        // An accidental retry of an issued sender must never cancel it. A
+        // distinct ticket always has a distinct immutable token/action.
+        val retired = synchronized(this) {
+            if (pending === owned.grant.attempt) pending = null
+            owned.sender.takeIf { current?.sender != it }
+        }
+        cancel(retired)
+    }
+    @Synchronized fun offered(value: FillGrant) = current?.grant === value && !claimed && value.valid()
     @Synchronized fun claim(token: String?): FillGrant? {
-        val grant = current ?: return null
+        val grant = current?.grant ?: return null
         if (claimed || grant.token != token || !grant.valid()) return null
         claimed = true
         return grant
     }
-    @Synchronized fun active(value: FillGrant) = current === value && claimed && value.valid()
+    @Synchronized fun active(value: FillGrant) = current?.grant === value && claimed && value.valid()
     @Synchronized fun consume(value: FillGrant): Boolean {
         if (!active(value)) return false
-        current = null
+        current = null // The claimant already consumed its one-shot sender.
         return true
     }
-    @Synchronized fun discard(value: FillGrant) { if (current === value) current = null }
+    fun discard(value: FillGrant) {
+        val retired = synchronized(this) {
+            if (current?.grant !== value) return
+            current?.sender.also { current = null }
+        }
+        cancel(retired)
+    }
 }
 
 internal fun Context.selectedForFill() =
     getSystemService(AutofillManager::class.java)?.hasEnabledAutofillServices() == true
 
 @Suppress("DEPRECATION")
-internal fun Context.offerFill(request: FillRequest, signal: CancellationSignal): FillResponse? {
-    GrantSlot.replace(null)
-    if (signal.isCanceled || !selectedForFill() || !LoginSession(this).exists() ||
-        request.flags and FillRequest.FLAG_COMPATIBILITY_MODE_REQUEST != 0) return null
-    val structure = request.fillContexts.singleOrNull()?.structure ?: return null
-    val app = resolveNative(structure.activityComponent) ?: return null
-    val form = form(structure)
-    val grant = FillGrant(app,form,signal)
-    val prompt = Intent(this,FillApproval::class.java).setAction(grant.token)
-    val auth = PendingIntent.getActivity(this,0,prompt,PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
-    val label = RemoteViews(packageName,android.R.layout.simple_list_item_1)
-    label.setTextViewText(android.R.id.text1,"Unlock MyPass")
-    val offer = Dataset.Builder(label).setValue(form.username,null).setValue(form.password,null)
-        .setAuthentication(auth.intentSender).build()
-    val response = FillResponse.Builder().addDataset(offer).build()
-    GrantSlot.replace(grant)
-    return response
+internal fun Context.offerFill(request: FillRequest, signal: CancellationSignal): IssuedFill? {
+    val ticket = GrantSlot.begin(signal) ?: return null
+    var sender: OwnedFillSender? = null
+    var published = false
+    try {
+        if (signal.isCanceled || !selectedForFill() || !LoginSession(this).exists() ||
+            request.flags and FillRequest.FLAG_COMPATIBILITY_MODE_REQUEST != 0) return null
+        val structure = request.fillContexts.singleOrNull()?.structure ?: return null
+        val app = resolveNative(structure.activityComponent) ?: return null
+        val form = form(structure)
+        val grant = FillGrant(app,form,ticket)
+        val auth = grant.sender(this)
+        sender = auth
+        val label = RemoteViews(packageName,android.R.layout.simple_list_item_1)
+        label.setTextViewText(android.R.id.text1,"Unlock MyPass")
+        val offer = Dataset.Builder(label).setValue(form.username,null).setValue(form.password,null)
+            .setAuthentication(auth.sender.intentSender).build()
+        val response = FillResponse.Builder().addDataset(offer).build()
+        published = GrantSlot.publish(ticket,auth)
+        return if (published) IssuedFill(grant,response) else null
+    } finally {
+        if (!published) {
+            GrantSlot.abandon(ticket)
+            sender?.let(GrantSlot::cancelUnissued)
+        }
+    }
 }
 
 internal fun LoginRow.nativeLogin() = origin.isEmpty() && !deleted && !conflict &&
