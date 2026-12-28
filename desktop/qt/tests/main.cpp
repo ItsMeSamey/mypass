@@ -141,8 +141,33 @@ inline bool onboardingTest(const QString &root) {
       ONBOARD_CHECK(enter(w,false));
       ONBOARD_CHECK(wait([&]{return w->settled() && checked.size() == 2;}) &&
                     w->message().contains("Sync pending"));
-      ONBOARD_CHECK(signal.open(QIODevice::Append) && signal.write("x") == 1);
-      signal.close();
+      // A provider hint while a real modal editor owns the vault is parked,
+      // then admitted once on cancellation. Do not poll the open editor.
+      auto *noteButton = w->findChild<QPushButton *>("new");
+      ONBOARD_CHECK(noteButton && noteButton->isEnabled());
+      bool parked = false;
+      QTimer modal;
+      QObject::connect(&modal, &QTimer::timeout, w, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog || dialog->windowTitle() != "New secure note") return;
+        modal.stop();
+        if (!signal.open(QIODevice::Append) || signal.write("x") != 1) {
+          signal.close();
+          dialog->reject();
+          return;
+        }
+        signal.close();
+        if (wait([&]{return w->fixtureSyncDeferred();})) {
+          QElapsedTimer quiet; quiet.start();
+          parked = wait([&]{return quiet.elapsed() >= 750;}) &&
+                   w->fixtureSyncDeferred() && checked.size() == 2;
+        }
+        dialog->reject();
+      });
+      modal.start(5);
+      noteButton->click();
+      modal.stop();
+      ONBOARD_CHECK(parked);
       ONBOARD_CHECK(wait([&]{return w->settled() && checked.size() == 4;}));
       w->deactivate();
       ONBOARD_CHECK(wait([&]{return w->canSwitch();}));

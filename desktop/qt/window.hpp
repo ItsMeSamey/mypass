@@ -834,6 +834,7 @@ class Window final : public QWidget {
     move.setEnabled(ready && selected);
     resolve.setVisible(recoveryOnly && recovering());
     resolve.setEnabled(recoveryOnly && !busy && !failed && recovering());
+    armPendingSync();
     if (switchState) switchState(canSwitch());
     if (createAfterLock && canSwitch()) {
       createAfterLock = false;
@@ -971,7 +972,7 @@ class Window final : public QWidget {
     const int selected = index();
     const auto epoch = generation;
     QDialog dialog(this);
-    editor = &dialog;
+    setVaultEditor(&dialog);
     dialog.setWindowTitle(fresh ? "New secure note" : "Edit secure note");
     QFormLayout layout(&dialog);
     QLineEdit name(title);
@@ -995,7 +996,7 @@ class Window final : public QWidget {
     QTimer::singleShot(30000, &dialog, &QDialog::reject);
     dialog.resize(420, 300);
     bool ok = dialog.exec() == QDialog::Accepted;
-    editor = nullptr;
+    setVaultEditor(nullptr);
     auto nextTitle = unchangedField(name.text(), displayedTitle, title);
     auto nextBody = unchangedField(editablePlainText(text), displayedBody, body);
     wipeText(displayedTitle);
@@ -1033,7 +1034,7 @@ class Window final : public QWidget {
              (fresh || selectedRef(expected));
     };
     QDialog dialog(this);
-    editor = &dialog;
+    setVaultEditor(&dialog);
     dialog.setWindowTitle(fresh ? "New login" : "Edit login");
     dialog.setObjectName("loginEditor");
     QFormLayout layout(&dialog);
@@ -1158,7 +1159,7 @@ class Window final : public QWidget {
     mask();
     for (auto *field : {&title, &origin, &user, static_cast<QLineEdit *>(&secret)})
       field->setText({});
-    editor = nullptr;
+    setVaultEditor(nullptr);
     if (!ok || !current() || !accepted.valid() ||
         (!fresh && accepted.same(original)))
       return;
@@ -1178,7 +1179,7 @@ class Window final : public QWidget {
              (fresh || selectedRef(expected));
     };
     QDialog dialog(this);
-    editor = &dialog;
+    setVaultEditor(&dialog);
     const bool card = original.card();
     dialog.setWindowTitle(card ? (fresh ? "New card" : "Edit card")
                                : (fresh ? "New identity" : "Edit identity"));
@@ -1332,7 +1333,7 @@ class Window final : public QWidget {
                         static_cast<QLineEdit *>(&number), static_cast<QLineEdit *>(&cvv)})
       field->setText({});
     address.clear();
-    editor = nullptr;
+    setVaultEditor(nullptr);
     if (!ok || !current() || !accepted.valid() || (!fresh && accepted.same(original)))
       return;
     auto data = accepted.encoded();
@@ -1346,7 +1347,7 @@ class Window final : public QWidget {
     const auto epoch=generation;
     auto current=[&]{return active && !busy && !recovering() && !failed && !stop &&
         generation==epoch && tabs.currentIndex()==0 && (fresh || selectedRef(expected));};
-    QDialog dialog(this); editor=&dialog;
+    QDialog dialog(this); setVaultEditor(&dialog);
     dialog.setObjectName("authenticatorEditor");
     dialog.setWindowTitle(fresh ? "New authenticator" : "Replace authenticator");
     QFormLayout layout(&dialog);
@@ -1436,7 +1437,7 @@ class Window final : public QWidget {
     dialog.resize(480,340);
     const bool ok=dialog.exec()==QDialog::Accepted;
     dialog.removeEventFilter(&guard);
-    clearSeed();editor=nullptr;
+    clearSeed();setVaultEditor(nullptr);
     if(!ok || !current() || accepted.bytes.isEmpty()) return;
     request(fresh?MYPASS_INSERT_TOTP:MYPASS_REPLACE_TOTP,std::move(accepted.bytes));
   }
@@ -1651,10 +1652,26 @@ class Window final : public QWidget {
     if (!old.isEmpty()) changes.removePaths(old);
     if (changes.addPath(target) && target == file && active) scheduleExchange();
   }
+  // Park pending demand while its actor or editor owns the window. The
+  // worker's controls() transition and the editor owner boundary rearm it;
+  // a timer must never poll a busy actor or an open dialog.
+  void armPendingSync(bool restart = false) {
+    const bool ready = pendingSync && active && !stop && !failed &&
+                       !linked.isEmpty() && !recovering() && !busy && !editor;
+    if (!ready) {
+      if (syncWake.isActive()) syncWake.stop();
+      return;
+    }
+    if (restart || !syncWake.isActive()) syncWake.start(250);
+  }
+  void setVaultEditor(QDialog *next) {
+    editor = next;
+    armPendingSync();
+  }
   void scheduleExchange() {
     if (linked.isEmpty() || !active || stop) return;
     pendingSync = true;
-    syncWake.start(250);
+    armPendingSync(true);
   }
   void exchange() {
     if (!active || stop || failed || linked.isEmpty() || recovering()) return;
@@ -1752,9 +1769,9 @@ class Window final : public QWidget {
             "Lock and link logins and Trash to this account?\n"+account,QMessageBox::Cancel|QMessageBox::Yes,this);
         box->setAttribute(Qt::WA_DeleteOnClose);
         box->setDefaultButton(QMessageBox::Cancel);
-        editor=box;
+        setVaultEditor(box);
         connect(box,&QDialog::finished,this,[this,epoch,account](int result){
-          editor=nullptr;
+          setVaultEditor(nullptr);
           if (epoch!=generation || !active || result!=QMessageBox::Yes) return;
           if (directory->setAccount(expectedOrigin,account.toLatin1())) {
             linked=account.toLatin1();
@@ -2517,6 +2534,7 @@ public:
     return eventFilter(window(), &foreground) && !active && !idle.isActive();
   }
   void fixtureHelperDir(const QString &dir) { helperDir = dir; }
+  bool fixtureSyncDeferred() const { return pendingSync && !syncWake.isActive(); }
   Ref fixtureSelected() const {
     const auto i = index();
     return i >= 0 && i < rows.size() ? rows.at(i).ref : Ref{};
