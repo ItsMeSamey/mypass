@@ -21,7 +21,7 @@ enum Error {
     Invalid = -1, Authentication = -2, Unavailable = -3, Io = -4,
     TooLarge = -5, Conflict = -6, Uncertain = -7, Random = -8,
     Locked = -9, Missing = -10, Clock = -11, Resource = -12,
-    Canceled = -13, Busy = -14, Closed = -15, TooLate = -16,
+    Canceled = -13, Busy = -14, Closed = -15, TooLate = -16, StaleItem = -17,
 }
 
 fn token() -> Result<Id> {

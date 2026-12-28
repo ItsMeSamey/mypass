@@ -556,6 +556,7 @@ class Window final : public QWidget {
   QFileSystemWatcher changes;
   QByteArray linked, incoming;
   bool pendingSync = false;
+  bool staleItemRefresh = false;
   QString syncWarning, sessionWarning;
   bool saveResumePolicy(bool resumeOn, bool stayOn) {
     QSettings preferences("ItsMeSamey","MyPass");
@@ -971,6 +972,7 @@ class Window final : public QWidget {
     idle.stop();
     syncWake.stop();
     pendingSync = false;
+    staleItemRefresh = false;
     syncWarning.clear();
     busy = true;
     controls();
@@ -1507,6 +1509,16 @@ class Window final : public QWidget {
       wipe(a.payload.bytes);busy=false;hideReveal();controls();
       status.setText("Code expired. Show or copy a new code.");return;
     }
+    if (a.status == MYPASS_STALE_ITEM && a.definitelyNotCommitted &&
+        itemTargetOperation(op) && active && !recovering()) {
+      wipe(a.payload.bytes);
+      if (op == MYPASS_READ_LOCAL && intent == ReadIntent::Browser)
+        finishBrowser(nullptr);
+      busy = false;
+      hideReveal();
+      staleItemRefresh = true;
+      return reload(false);
+    }
     // Never transiently re-enable the previous session on an error.
     if (a.status != MYPASS_OK && a.status != MYPASS_COMMITTED) {
       if (op == MYPASS_CREATE && directory &&
@@ -1571,6 +1583,8 @@ class Window final : public QWidget {
         return;
       }
       showRows();
+      if (std::exchange(staleItemRefresh,false))
+        status.setText(withRetirementWarning("Entry changed. Open it again.",sessionWarning));
       return;
     case MYPASS_TOTP_CODE: {
       const Ref expected{a.readItem,a.readRevision};
@@ -2616,6 +2630,13 @@ public:
     a.payload.bytes.append(digits);
     wipe(digits);
     receive(MYPASS_TOTP_CODE,a);
+  }
+  // Feed an old owned UI reference into the actual normal native request
+  // path; the purpose is to test its terminal refresh, not bypass it in UI.
+  void fixtureOldItem(int op,const Ref &old) {
+    if (op != MYPASS_READ_LOCAL && op != MYPASS_DELETE) return;
+    if (op == MYPASS_READ_LOCAL) intent=ReadIntent::Copy;
+    request(op,reference(old));
   }
   void fixtureReplace(const Ref &expected, QByteArray data) {
     if (!selectedRef(expected)) {

@@ -64,6 +64,11 @@ struct Buffer {
   }
   ~Buffer() { wipe(bytes); }
 };
+inline bool itemTargetOperation(int op) {
+  return op == MYPASS_READ_LOCAL || op == MYPASS_TOTP_CODE ||
+         op == MYPASS_REPLACE || op == MYPASS_DELETE ||
+         op == MYPASS_RESTORE || op == MYPASS_REPLACE_TOTP;
+}
 struct Answer {
   int status = MYPASS_INVALID;
   // Only an unadmitted request or an exact completed prepublication denial.
@@ -403,14 +408,15 @@ public:
     auto code = qFromLittleEndian<qint32>(b + 16);
     const auto next = readId(b + 20);
     if (code < 0) {
-      if (l.length != 36 || next != Id{})
+      if (l.length != 36 || next != Id{} ||
+          (code == MYPASS_STALE_ITEM && !itemTargetOperation(op)))
         return a;
       a.status = code;
       // Current core reports TooLarge only before publication; a completed
       // Canceled is emitted only before publication or at the precommit fence.
       // Only an exact copied terminal error reaches this branch, even if late.
       a.definitelyNotCommitted =
-          code == MYPASS_TOO_LARGE || code == MYPASS_CANCELED;
+          code == MYPASS_TOO_LARGE || code == MYPASS_CANCELED || code == MYPASS_STALE_ITEM;
       return a;
     }
     if (op == MYPASS_EXCHANGE && l.length != 36) return a;

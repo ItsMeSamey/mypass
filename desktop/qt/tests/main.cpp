@@ -266,6 +266,10 @@ int main(int argc, char **argv) {
   std::fprintf(stderr, "MYPASS linked core: %s\n", core ? "PASS" : "FAIL");
   const bool ui = mp::productPathTest(temp.path());
   std::fprintf(stderr, "MYPASS linked product UI: %s\n", ui ? "PASS" : "FAIL");
+  // Focused real stale selection qualification; the default linked suite
+  // still executes every independent fixture.
+  if (app.arguments().contains("--stale-selection"))
+    return core && ui ? 0 : 1;
   const bool identity = mp::boundIdentityTest(temp.path());
   std::fprintf(stderr, "MYPASS linked identity: %s\n", identity ? "PASS" : "FAIL");
   const bool onboarding = mp::onboardingTest(temp.path());

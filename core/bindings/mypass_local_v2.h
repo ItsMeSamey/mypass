@@ -29,7 +29,7 @@ enum mypass_local_status {
     MYPASS_UNCERTAIN = -7, MYPASS_RANDOM = -8, MYPASS_LOCKED = -9,
     MYPASS_MISSING = -10, MYPASS_CLOCK = -11, MYPASS_RESOURCE = -12,
     MYPASS_CANCELED = -13, MYPASS_BUSY = -14, MYPASS_CLOSED = -15,
-    MYPASS_TOO_LATE = -16
+    MYPASS_TOO_LATE = -16, MYPASS_STALE_ITEM = -17
 };
 
 #ifdef __cplusplus
@@ -64,6 +64,11 @@ extern "C" {
  * operation ID before deciding whether to retry. At the admission limit,
  * lock_exact first to renew the challenge. A rejected submit is not an
  * operation reply. It does not change session state.
+ * STALE_ITEM is a completed normal targeted read/edit/code response from
+ * the current authenticated storage after a stale/wrong-view/conflicted
+ * selection. It carries no payload, does not publish or lock the session;
+ * refresh the row metadata rather than retrying the old reference. It does
+ * not replace storage Conflict/Io/Uncertain or durable receipt recovery.
  * Revoked leases are free-only. Last 32 revoked IDs are free-only. Older IDs return MYPASS_MISSING. */
 int32_t mypass_local_v2_open(const uint8_t *path, size_t len,
                              uint8_t *out_client16, uint8_t *out_session16);

@@ -183,6 +183,13 @@ impl Engine {
         Ok(receipt)
     }
 
+    // Known replay/collision is adjudicated by the original mutation path,
+    // even if the base is now stale. Never mask a durable ID conflict.
+    pub(crate) fn known_request(&self, request: Id) -> bool {
+        request == self.document.created_by || Some(request) == self.document.migrated_by ||
+            self.history().receipt(request).is_some()
+    }
+
     pub fn receipt(&self, path: &Path, request: Id) -> Result<Option<Receipt>> {
         storage::confirm(path, self.committed.as_slice())?;
         if request == self.document.created_by || Some(request) == self.document.migrated_by { return Ok(None); }

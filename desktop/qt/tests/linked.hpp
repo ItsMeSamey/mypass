@@ -50,6 +50,14 @@ inline bool coreTest(QByteArray path) {
   CHECK(edit.status == MYPASS_COMMITTED && list(false, 1));
   auto v2 = rows.first().ref;
   CHECK(v2.id == v1.id && v2.revision != v1.revision);
+  const auto currentSession=s.current();
+  const auto staleRead=s.call(MYPASS_READ_LOCAL,reference(v1));
+  CHECK(staleRead.status==MYPASS_STALE_ITEM && staleRead.definitelyNotCommitted &&
+        staleRead.payload.bytes.isEmpty() && s.current()==currentSession);
+  const auto staleDelete=s.call(MYPASS_DELETE,reference(v1));
+  CHECK(staleDelete.status==MYPASS_STALE_ITEM && staleDelete.definitelyNotCommitted &&
+        staleDelete.durable!=Id{} && staleDelete.payload.bytes.isEmpty() && s.current()==currentSession);
+  CHECK(list(false,1) && rows.first().ref.revision==v2.revision && list(true,0));
   auto read = s.call(MYPASS_READ_LOCAL, reference(v2));
   CHECK(read.status == MYPASS_OK);
   CHECK(QJsonDocument::fromJson(read.payload.bytes)
@@ -189,6 +197,8 @@ inline bool uiTest(Window &w) {
   button("new")->click();
   CHECK(wait() && tree->topLevelItemCount() == 1);
   tree->setCurrentItem(tree->topLevelItem(0));
+  const auto oldNote=w.fixtureSelected();
+  CHECK(oldNote.id!=Id{});
   // The editor opens only after the explicit read reply has arrived.
   QTimer watcher;
   QObject::connect(&watcher, &QTimer::timeout, &w, [&] {
@@ -201,6 +211,22 @@ inline bool uiTest(Window &w) {
   button("edit")->click();
   CHECK(wait() && edited && tree->topLevelItemCount() == 1);
   tree->setCurrentItem(tree->topLevelItem(0));
+  const auto editedNote=w.fixtureSelected();
+  CHECK(editedNote.id==oldNote.id && editedNote.revision!=oldNote.revision);
+  auto *staleClipboard=QApplication::clipboard();
+  staleClipboard->setText("owned stale selection sentinel",QClipboard::Clipboard);
+  const auto priorWarning=w.message();
+  const auto staleMessage=withRetirementWarning("Entry changed. Open it again.",priorWarning);
+  for (int op : { MYPASS_READ_LOCAL, MYPASS_DELETE }) {
+    w.fixtureOldItem(op,oldNote);
+    CHECK(wait() && w.message()==staleMessage &&
+          tree->topLevelItemCount()==1 && button("new")->isEnabled() &&
+          !button("resolve")->isVisible() && !pw->isVisible() &&
+          staleClipboard->text(QClipboard::Clipboard)=="owned stale selection sentinel");
+    tree->setCurrentItem(tree->topLevelItem(0));
+    CHECK(w.fixtureSelected().revision==editedNote.revision);
+  }
+  staleClipboard->clear(QClipboard::Clipboard);
   button("move")->click();
   CHECK(wait() && tree->topLevelItemCount() == 0);
   tabs->setCurrentIndex(1);

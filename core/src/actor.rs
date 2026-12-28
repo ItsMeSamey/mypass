@@ -251,6 +251,29 @@ struct Worker<'a> {
     sync: Option<(String,crate::crypto::Session)>,
 }
 
+// This is the normal local UI boundary, not a change to append-only
+// history/merge or the semantics of authenticated offline siblings.
+fn stale_item<T>(engine:&Engine,path:&Path) -> Result<T> {
+    // A different writer's advancement is a storage/authority failure,
+    // not a recoverable selection. No payload or publish for a stale row.
+    crate::storage::confirm(path,&engine.snapshot())?;
+    Err(Error::StaleItem)
+}
+fn current_change(engine:&Engine,change:&crate::history::Change,totp:bool) -> Result<bool> {
+    use crate::{history::{Change,View},Item};
+    Ok(match change {
+        Change::Insert(_) => true,
+        Change::Replace(item,next) => {
+            let Some(prior)=engine.history().current_head(*item,View::Live) else { return Ok(false); };
+            // Preserve the existing generic-versus-typed TOTP access denial.
+            if matches!(prior,Item::Totp{..})!=totp { return Err(Error::Unavailable); }
+            std::mem::discriminant(prior)==std::mem::discriminant(next)
+        }
+        Change::Delete(item) => engine.history().current_head(*item,View::Live).is_some(),
+        Change::Restore(item) => engine.history().current_head(*item,View::Trash).is_some(),
+    })
+}
+
 impl Worker<'_> {
     fn execute(&mut self, r: Request, fence: impl FnOnce() -> Result<()> + Send, _live: impl Fn() -> bool + Sync)
         -> Result<(Secret, Option<Id>, Option<crate::totp::Window>)> {
@@ -296,13 +319,31 @@ impl Worker<'_> {
                     Op::List(view) => wire::summaries(engine.history().summaries(view)),
                     Op::Preview(view, offset) => wire::previews(engine.history().preview_heads(view), offset)?,
                     Op::PreviewTotp(view, offset) => wire::previews_with_totp(engine.history().preview_heads(view), offset,true)?,
-                    Op::Read(item) => wire::local_copy(engine.history().reveal(item)?)?,
+                    Op::Read(item) => {
+                        if engine.history().current_head(item,crate::history::View::Live).is_none() {
+                            return stale_item(engine,self.path);
+                        }
+                        wire::local_copy(engine.history().reveal(item)?)?
+                    }
                     Op::TotpCode(item) => {
+                        if engine.history().current_head(item,crate::history::View::Live).is_none() {
+                            return stale_item(engine,self.path);
+                        }
                         let (code, window) = crate::totp::current(engine.history().totp_item(item)?)?;
                         return Ok((code,None,Some(window)));
                     }
-                    Op::Edit(change) => wire::receipt(Some(engine.change(self.path,r.durable,change,fence)?)),
-                    Op::EditTotp(change) => wire::receipt(Some(engine.change_totp(self.path,r.durable,change,fence)?)),
+                    Op::Edit(change) => {
+                        if !engine.known_request(r.durable) && !current_change(engine,&change,false)? {
+                            return stale_item(engine,self.path);
+                        }
+                        wire::receipt(Some(engine.change(self.path,r.durable,change,fence)?))
+                    }
+                    Op::EditTotp(change) => {
+                        if !engine.known_request(r.durable) && !current_change(engine,&change,true)? {
+                            return stale_item(engine,self.path);
+                        }
+                        wire::receipt(Some(engine.change_totp(self.path,r.durable,change,fence)?))
+                    }
                     Op::Receipt(id) => wire::receipt(engine.receipt(self.path,id)?),
                     Op::Backup(dest) => {
                         engine.backup(self.path,&dest,fence)?;
@@ -522,6 +563,154 @@ mod recovery_tests {
         let rows = call(&client,request(second,5,Op::List(View::Live)),0);
         assert_eq!(rows.len(),36+41);
         assert!(rows[36..68] == receipt[52..84]);
+        client.close().unwrap();
+    }
+}
+
+#[cfg(all(test,feature="centeral"))]
+mod normal_item_selection_tests {
+    use super::*;
+    use crate::{history::{Change,ItemRef,View}, Item};
+    use std::{os::unix::fs::MetadataExt,time::{Instant,Duration}};
+    const STALE: i32 = -17; // additive normal-item terminal status; baseline must fail closed before publication
+    const PASS: &[u8] = b"synthetic desktop selection fixture";
+    fn login(password:&str) -> Item {
+        Item::Login{title:"Fixture".into(),origin:"https://example.test".into(),username:"fixture".into(),password:password.into()}
+    }
+    fn reference(item:ItemRef) -> Vec<u8> {
+        [item.id,item.revision].concat()
+    }
+    fn request(session:Id,n:u8,opcode:u8,durable:Id,payload:&[u8])->Request {
+        let mut bytes=Zeroizing::new(Vec::new());
+        bytes.extend([2,0]); bytes.extend([n;16]); bytes.extend(session);
+        bytes.extend((wire::now()+120_000).to_le_bytes()); bytes.push(opcode);
+        bytes.extend(durable);bytes.extend_from_slice(payload);
+        Request::parse(&bytes).unwrap()
+    }
+    fn exec(w:&mut Worker<'_>, n:u8,op:u8,durable:Id,body:&[u8]) -> Result<Secret> {
+        w.execute(request([1;16],n,op,durable,body),||Ok(()),||true).map(|(bytes,_,_)|bytes)
+    }
+    fn call(c:&Client,r:Request,status:i32)->Secret {
+        let (token,id)=(r.expected,r.id);
+        c.submit(r).unwrap();
+        let start=Instant::now();
+        let (lease,len)=loop {
+            if let Some(reply)=c.poll(token,id,[id[0]+50;16]).unwrap(){break reply;}
+            assert!(start.elapsed()<Duration::from_secs(125));
+            thread::sleep(Duration::from_millis(1));
+        };
+        let mut reply=Zeroizing::new(vec![0u8;len]);
+        c.copy(lease,len,|bytes|reply.copy_from_slice(bytes)).unwrap();
+        c.release(lease).unwrap();
+        assert_eq!(i32::from_le_bytes(reply[16..20].try_into().unwrap()),status);
+        reply
+    }
+    fn unchanged(path:&Path, before:&[u8], inode:(u64,i64,i64)) {
+        assert_eq!(std::fs::read(path).unwrap().as_slice(),before);
+        let stat=std::fs::metadata(path).unwrap();
+        assert_eq!((stat.ino(),stat.mtime(),stat.mtime_nsec()),inode);
+    }
+    fn stat(path:&Path)->(u64,i64,i64) {
+        let s=std::fs::metadata(path).unwrap(); (s.ino(),s.mtime(),s.mtime_nsec())
+    }
+    fn worker(path:&Path,e:Engine)->Worker<'_> {
+        Worker{path,bound:Some(e.id()),engine:Some(e),#[cfg(target_os="linux")] sync:None}
+    }
+    #[test]
+    fn desktop_normal_read_of_conflicted_live_sibling_is_stale() {
+        let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("owned");
+        let mut e=Engine::create(&path,PASS,[2;16],||Ok(())).unwrap();
+        let root=e.change(&path,[3;16],Change::Insert(login("synthetic-root")),||Ok(())).unwrap().item;
+        let mut remote=e.history().clone();
+        let local=e.change(&path,[4;16],Change::Replace(root,login("synthetic-local")),||Ok(())).unwrap().item;
+        let tomb=remote.apply([5;16],Change::Delete(root)).unwrap().item;
+        e.accept_logins(&path,&remote,||Ok(())).unwrap();
+        let before=e.snapshot();let inode=stat(&path);
+        // The generic history still retains both branches. This is not a
+        // normal view/read of an unconflicted row.
+        assert!(e.history().reveal(local).is_ok());
+        assert!(e.history().summaries(View::Trash).iter().any(|s|s.item==tomb&&s.conflict));
+        let mut w=worker(&path,e);
+        let denied=exec(&mut w,10,5,[0;16],&reference(local));
+        assert_eq!(denied.err().map(|e|e as i32),Some(STALE));
+        assert!(Arc::ptr_eq(&before,&w.engine.as_ref().unwrap().snapshot()));
+        unchanged(&path,&before,inode);
+    }
+    #[test]
+    fn desktop_normal_stale_delete_after_remote_edit_never_appends_conflicting_branch() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("owned");
+        let mut e=Engine::create(&path,PASS,[2;16],||Ok(())).unwrap();
+        let root=e.change(&path,[3;16],Change::Insert(login("synthetic-root")),||Ok(())).unwrap().item;
+        let mut remote=e.history().clone();
+        let edit=remote.apply([4;16],Change::Replace(root,login("synthetic-remote"))).unwrap().item;
+        e.accept_logins(&path,&remote,||Ok(())).unwrap();
+        let before=e.snapshot();let inode=stat(&path);
+        let mut w=worker(&path,e);
+        let denied=exec(&mut w,10,8,[9;16],&reference(root));
+        assert_eq!(denied.err().map(|e|e as i32),Some(STALE));
+        assert!(Arc::ptr_eq(&before,&w.engine.as_ref().unwrap().snapshot()));
+        unchanged(&path,&before,inode);
+        assert_eq!(w.engine.as_ref().unwrap().history().summaries(View::Live)[0].item,edit);
+        assert!(w.engine.as_ref().unwrap().history().summaries(View::Trash).is_empty());
+    }
+    #[test]
+    fn desktop_stale_selection_does_not_mask_external_storage_advancement() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("owned");
+        let mut e=Engine::create(&path,PASS,[2;16],||Ok(())).unwrap();
+        let root=e.change(&path,[3;16],Change::Insert(login("synthetic-root")),||Ok(())).unwrap().item;
+        let latest=e.change(&path,[4;16],Change::Replace(root,login("synthetic-current")),||Ok(())).unwrap().item;
+        let mut external=Engine::unlock(&path,PASS,Some(e.id())).unwrap();
+        external.change(&path,[5;16],Change::Replace(latest,login("synthetic-external")),||Ok(())).unwrap();
+        let before=external.snapshot(); let inode=stat(&path);
+        let mut w=worker(&path,e);
+        let denied=exec(&mut w,10,5,[0;16],&reference(root));
+        assert_eq!(denied.err(),Some(Error::Conflict));
+        unchanged(&path,&before,inode);
+    }
+    #[test]
+    fn desktop_actor_terminal_stale_keeps_session_and_exact_valid_duplicate_receipt() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("owned");
+        let mut e=Engine::create(&path,PASS,[2;16],||Ok(())).unwrap();
+        let root=e.change(&path,[3;16],Change::Insert(login("synthetic-root")),||Ok(())).unwrap().item;
+        let mut peer=e.history().clone();
+        let latest=peer.apply([4;16],Change::Replace(root,login("synthetic-peer"))).unwrap().item;
+        e.accept_logins(&path,&peer,||Ok(())).unwrap();
+        drop(e);
+        let (client,locked)=Client::open(path.clone()).unwrap();
+        let auth=call(&client,request(locked,10,2,[0;16],PASS),0);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let before=std::fs::read(&path).unwrap();let inode=stat(&path);
+        // Real parse/submit/poll/copy/release actor terminal result. A stale
+        // mutation and stale disclosure have no payload or promoted token.
+        for (n,op,durable,body) in [(11,8,[9;16],reference(root)),(12,5,[0;16],reference(root)),(13,9,[10;16],reference(latest))] {
+            let denied=call(&client,request(session,n,op,durable,&body),STALE);
+            assert_eq!(denied.len(),36); assert!(denied[20..].iter().all(|&b|b==0));
+            unchanged(&path,&before,inode);
+        }
+        let mut wrong=reference(latest);
+        wrong.extend(br#"{"secure_note":{"title":"fixture","body":"synthetic wrong kind"}}"#);
+        let denied=call(&client,request(session,14,7,[11;16],&wrong),STALE);
+        assert_eq!(denied.len(),36);unchanged(&path,&before,inode);
+        let ok=call(&client,request(session,15,5,[0;16],&reference(latest)),0);
+        assert!(ok.len()>36);
+        let delete=call(&client,request(session,16,8,[12;16],&reference(latest)),2);
+        let tomb=ItemRef{id:delete[52..68].try_into().unwrap(),revision:delete[68..84].try_into().unwrap()};
+        let after=std::fs::read(&path).unwrap();let inode=stat(&path);
+        let duplicate=call(&client,request(session,17,8,[12;16],&reference(latest)),2);
+        assert_eq!(&delete[36..],&duplicate[36..]);unchanged(&path,&after,inode);
+        let denied=call(&client,request(session,18,5,[0;16],&reference(tomb)),STALE);
+        assert_eq!(denied.len(),36);unchanged(&path,&after,inode);
+        let restored=call(&client,request(session,19,9,[13;16],&reference(tomb)),2);
+        let revived=ItemRef{id:restored[52..68].try_into().unwrap(),revision:restored[68..84].try_into().unwrap()};
+        assert_eq!(tomb.id,revived.id); assert_ne!(tomb.revision,revived.revision);
+        let read=call(&client,request(session,20,5,[0;16],&reference(revived)),0);
+        assert!(read.len()>36);
+        let after=std::fs::read(&path).unwrap(); let inode=stat(&path);
+        // A known durable operation ID cannot be repurposed for a different
+        // reference. Preserve the old Conflict/locked/reconciliation contract.
+        let collision=call(&client,request(session,21,8,[12;16],&reference(revived)),Error::Conflict as i32);
+        assert_eq!(collision.len(),36); unchanged(&path,&after,inode);
+        assert_eq!(client.submit(request(session,22,3,[0;16],&[])),Err(Error::Locked));
         client.close().unwrap();
     }
 }

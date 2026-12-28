@@ -292,6 +292,18 @@ impl History {
         self.revisions.iter().find(|r| r.reference() == item).ok_or(Error::Missing)
     }
 
+    // Normal UI entries are not offline branch operations. Inspect only
+    // this item's parent set, rather than allocating all preview rows.
+    pub(crate) fn current_head(&self, item: ItemRef, view: View) -> Option<&Item> {
+        let selected = self.find(item).ok()?;
+        if selected.record.deleted.is_some() != (view == View::Trash) { return None; }
+        let parents: HashSet<_> = self.revisions.iter().filter(|r| r.record.id == item.id)
+            .filter_map(|r| r.parent).collect();
+        let mut heads = self.revisions.iter().filter(|r| r.record.id == item.id && !parents.contains(&r.revision));
+        if heads.next()?.reference() != item || heads.next().is_some() { return None; }
+        Some(&selected.record.item)
+    }
+
     pub(crate) fn reveal(&self, item: ItemRef) -> Result<&Item> {
         let rev = self.find(item)?;
         if rev.record.deleted.is_some() || self.revisions.iter().any(|r| r.parent == Some(item.revision)) {
