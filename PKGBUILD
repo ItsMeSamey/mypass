@@ -1,7 +1,7 @@
 # Maintainer: ItsMeSamey
 pkgname=itsmesamey.mypass
 pkgver=0.1.0
-pkgrel=8
+pkgrel=9
 pkgdesc='Local personal password manager with encrypted Rust vault and Qt desktop'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
