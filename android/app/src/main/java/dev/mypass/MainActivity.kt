@@ -54,6 +54,9 @@ class MainActivity : Activity() {
         }
     }
     private var stayUnlocked = false
+    private var resumeAdmitted = false
+    private var suppressResume = false
+    private var retirementWarning = ""
     private var syncing = false
     private var currentRows = emptyList<LoginRow>()
     private var updateList: ((List<LoginRow>) -> Unit)? = null
@@ -128,7 +131,7 @@ class MainActivity : Activity() {
             root.visibility = View.VISIBLE
             return
         }
-        if (unlocked && screenSession.saved) {
+        if (unlocked && resumeAdmitted) {
             val token = epoch
             worker.execute {
                 val valid = runCatching { screenSession.restore().fill('\u0000') }.isSuccess
@@ -151,15 +154,17 @@ class MainActivity : Activity() {
 
     private fun resetTimeout() {
         val now = SystemClock.elapsedRealtime()
-        expires = if (screenSession.saved) screenSession.deadline else now + SessionWindow.HOUR
+        val admitted = resumeAdmitted && screenSession.saved
+        if (!admitted || screenSession.deadline != Long.MAX_VALUE) stayUnlocked = false
+        expires = SessionWindow.activeDeadline(now, admitted, stayUnlocked, screenSession.deadline)
         timer.removeCallbacks(timeout)
-        if (!stayUnlocked) timer.postDelayed(timeout, expires - now)
+        if (!stayUnlocked) timer.postDelayed(timeout, (expires - now).coerceAtLeast(0L))
     }
 
     override fun onUserInteraction() {
         super.onUserInteraction()
         if (foreground && unlocked && !stayUnlocked) {
-            if (SystemClock.elapsedRealtime() >= expires) lockNow() else if (!screenSession.saved) resetTimeout()
+            if (SystemClock.elapsedRealtime() >= expires) lockNow() else if (!resumeAdmitted) resetTimeout()
         }
     }
 
@@ -168,7 +173,7 @@ class MainActivity : Activity() {
         root.visibility = View.INVISIBLE
         hide()
         if (isFinishing || (!unlocked && !biometrics.prompting) || (unlocked && screenSession.enabled && !stayUnlocked))
-            retire(preserve = screenSession.saved)
+            retire(preserve = preserveSavedSession())
         super.onPause()
     }
 
@@ -193,15 +198,28 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         unregisterReceiver(screenOff)
-        retire(preserve = true)
+        retire(preserve = preserveSavedSession())
         motion.cancel()
         worker.shutdown()
         identityWorker.shutdownNow()
         super.onDestroy()
     }
 
+    private fun preserveSavedSession() = screenSession.saved && !suppressResume &&
+        (!unlocked || resumeAdmitted)
+
+    private fun retireSaved(disable: Boolean = false, force: Boolean = false) {
+        suppressResume = true
+        resumeAdmitted = false
+        retirementWarning = screenSession.clear(disable,force).warning()
+    }
+
     private fun retire(preserve: Boolean = false) {
-        if (!preserve) screenSession.clear()
+        // A retired in-flight exchange has an unknown outcome. The next
+        // authenticated session may catch up, but a disconnected account may not.
+        if (syncing) sessionAccount?.let(::recordSyncPending)
+        if (!preserve) retireSaved()
+        resumeAdmitted = false
         stayUnlocked = false
         syncing = false
         currentRows = emptyList()
@@ -287,7 +305,8 @@ class MainActivity : Activity() {
         back = null
     }
 
-    private fun <T> runTask(error: String, secret: CharArray? = null, job: () -> T, done: (T) -> Unit) {
+    private fun <T> runTask(error: String, secret: CharArray? = null, job: () -> T,
+                           failed: (() -> Unit)? = null, done: (T) -> Unit) {
         val token = epoch
         busy = true
         hide()
@@ -309,7 +328,7 @@ class MainActivity : Activity() {
                     if (unlocked) {
                         retire()
                         gate(false, error)
-                    } else notice = error
+                    } else if (failed != null) failed() else notice = error
                 }
             }
         }
@@ -445,21 +464,30 @@ class MainActivity : Activity() {
 
     private fun checkVault() {
         screen(center = true)
-        val account = pairedAccount()
-        val restoring = screenSession.saved
+        // A resumed local session may reuse its configured account, but
+        // newly discovered providers are linked only by the regular unlock.
+        val account = if (syncPrefs.getBoolean("off", false)) null else syncPrefs.getString("account", null)
+        val restoring = !suppressResume && screenSession.saved
+        val token = epoch
         runTask("Cannot open vault storage. Reopen MyPass.", job = {
             val exists = session.exists()
-            val rows = if (exists && screenSession.saved) runCatching {
-                session.unlock(screenSession.restore(), false, account)
+            val rows = if (exists && restoring && screenSession.saved) runCatching {
+                useCurrentSecret(screenSession.restore(),token,{ epoch }) { pass ->
+                    session.unlock(pass, false, account)
+                }
             }.getOrNull() else null
             exists to rows
         }) { (exists, rows) ->
             if (rows == null || !screenSession.interactive || screenSession.deadline <= SystemClock.elapsedRealtime()) {
-                if (restoring || rows != null) { session.lock(); screenSession.clear() }
+                if (restoring || rows != null) { session.lock(); retireSaved() }
+                resumeAdmitted = false
                 stayUnlocked = false
                 gate(!exists)
             } else {
                 unlocked = true
+                resumeAdmitted = true
+                suppressResume = false
+                retirementWarning = ""
                 stayUnlocked = screenSession.enabled
                 resetTimeout()
                 sessionAccount = account
@@ -489,9 +517,10 @@ class MainActivity : Activity() {
         val confirm = if (create) field("Confirm master password", sensitive = true, panel = panel) else null
         if (create) {
             if (biometrics.enabled) biometrics.forget()
-            if (screenSession.enabled || screenSession.pendingSetup) screenSession.clear(disable = true)
+            if (screenSession.enabled || screenSession.pendingSetup || screenSession.saved)
+                retireSaved(disable = true)
         }
-        notice = message
+        notice = listOf(message,retirementWarning).filter { it.isNotEmpty() }.joinToString("\n")
 
         fun unlock(pass: CharArray, manual: Boolean) {
             val token = epoch
@@ -507,21 +536,34 @@ class MainActivity : Activity() {
                 }
                 val enroll = manual && biometrics.automatic && !biometrics.enabled
                 val rows = session.unlock(pass.copyOf(), create && selected == null, selected)
-                if (enroll && token == epoch) biometrics.enroll(pass)
+                // Retirement may race with the blocking authentication call.
+                // Do not enroll or seal anything for a retired generation.
+                check(epoch == token)
+                if (enroll) biometrics.enroll(pass)
+                check(epoch == token)
                 val deadline = SessionWindow.deadline(SystemClock.elapsedRealtime(),untilLock)
-                val blob = runCatching { screenSession.seal(pass,deadline) }.getOrNull()
+                val blob = runCatching {
+                    check(epoch == token)
+                    screenSession.seal(pass,deadline)
+                }.getOrNull()
                 Triple(rows, selected, blob to deadline)
-            }) { (rows, selected, envelope) ->
+            }, failed = if (create) ({ recoverCreate() }) else null) { (rows, selected, envelope) ->
                 val (blob, deadline) = envelope
                 if (blob != null && !screenSession.interactive) { lockNow(); return@runTask }
                 val saved = blob != null && screenSession.save(blob,deadline)
+                if (saved) {
+                    resumeAdmitted = true
+                    suppressResume = false
+                    retirementWarning = ""
+                } else retireSaved(force = blob == null)
                 unlocked = true
                 stayUnlocked = saved && untilLock
                 resetTimeout()
                 sessionAccount = selected
                 if (selected != null) syncPrefs.edit().putString("account", selected).apply()
                 afterChange(rows)
-                if (untilLock && !saved) notice = "Open Centeral to keep MyPass unlocked."
+                if (retirementWarning.isNotEmpty()) notice = retirementWarning
+                else if (untilLock && !saved) notice = "Open Centeral to keep MyPass unlocked."
             }
         }
         fun submit() {
@@ -556,6 +598,20 @@ class MainActivity : Activity() {
             setOnEditorActionListener { _, id, _ ->
                 (id == EditorInfo.IME_ACTION_DONE).also { if (it) submit() }
             }
+        }
+    }
+
+    // A local create can commit before the linked unlock fails. Never keep
+    // the onboarding create action on a vault that already exists; recheck
+    // on the worker and require manual authentication without deleting data.
+    private fun recoverCreate() {
+        offerBiometric = false
+        runTask("Check vault storage and reopen MyPass.", job = {
+            session.lock()
+            session.exists()
+        }) { exists ->
+            val recovery = creationRecovery(exists)
+            gate(recovery.create, recovery.message)
         }
     }
 
@@ -609,18 +665,22 @@ class MainActivity : Activity() {
                 val keep = screenSession.enabled || screenSession.pendingSetup
                 setting("Until screen lock", keep, available || keep, requireNotNull(getDrawable(R.drawable.mypass_lock))) { on ->
                     if (on) screenSession.arm() else {
-                        screenSession.clear(disable = true)
+                        retireSaved(disable = true)
                         stayUnlocked = false
                         resetTimeout()
                     }
-                    notice = if (on) "Enter your master password next time to finish setup." else ""
+                    notice = if (retirementWarning.isNotEmpty()) retirementWarning
+                        else if (on) "Enter your master password next time to finish setup." else ""
                 }
                 val linked = syncPrefs.getString("account", null)
                 val sync = !syncPrefs.getBoolean("off", false) &&
                     (if (verified == null) linked != null else linked == null || verified == linked)
                 section("Sync")
                 setting("Sync with Centeral", sync, verified != null || sync, mark(MaterialRoundedIcon.Devices), form()) { on ->
-                    if (on) syncPrefs.edit().remove("off").putString("account", verified).apply()
+                    if (on) syncPrefs.edit().remove("off").putString("account", verified).apply {
+                        // A demand from a different account must not transfer.
+                        if (linked != verified) remove("pending")
+                    }.apply()
                     else {
                         syncPrefs.edit().clear().putBoolean("off", true).apply()
                         sessionAccount = null
@@ -634,28 +694,60 @@ class MainActivity : Activity() {
     private fun afterChange(rows: List<LoginRow>, account: String? = sessionAccount) {
         currentRows = rows
         showRows(rows, retry = false)
-        if (account != null) exchange(account)
+        if (account != null) exchange(account, newDemand = true)
     }
 
-    private fun exchange(account: String) {
-        if (syncing || busy) return
+    private fun syncLink() = SyncLink(unlocked, sessionAccount,
+        syncPrefs.getString("account", null), syncPrefs.getBoolean("off", false))
+
+    private fun recordSyncPending(account: String) {
+        if (syncLink().permits(account)) syncPrefs.ensureDemand()
+    }
+
+    private fun exchange(account: String, newDemand: Boolean = false) {
+        val link = syncLink()
+        if (newDemand && link.permits(account)) syncPrefs.signalDemand()
+        when (syncAdmission(link, account, busy, syncing)) {
+            SyncAdmission.IGNORE -> return
+            SyncAdmission.DEFER -> { recordSyncPending(account); return }
+            SyncAdmission.START -> Unit
+        }
         val token = epoch
         syncing = true
-        syncPrefs.edit().remove("pending").apply()
+        val demand = syncPrefs.ensureDemand()
         worker.execute {
             if (token != epoch) return@execute
-            val merged = runCatching { session.exchange(account) }.getOrNull()
+            // Recheck persisted ownership before touching the provider. A
+            // settings disconnect may race with queued (not yet admitted) work.
+            val admitted = !syncPrefs.getBoolean("off", false) &&
+                syncPrefs.getString("account", null) == account
+            val merged = if (admitted) runCatching { session.exchange(account) }.getOrNull() else null
             timer.post {
                 if (token != epoch) return@post
                 syncing = false
                 if (merged != null) {
+                    // An already-admitted transaction may have committed
+                    // locally even if sync was disconnected in the meantime.
                     currentRows = merged
                     updateList?.invoke(merged)
-                    if (foreground && syncPrefs.getBoolean("pending", false)) PasswordsChanged.onChange?.invoke()
-                } else if (!session.active()) {
-                    retire()
-                    gate(false, "Unlock to retry.")
-                } else notice = "Open Centeral to sync."
+                    if (syncLink().permits(account)) {
+                        syncPrefs.completeDemand(demand)
+                        if (notice == SYNC_RETRY_MESSAGE) notice = ""
+                        if (foreground && syncPrefs.getBoolean("pending", false))
+                            PasswordsChanged.onChange?.invoke()
+                    }
+                } else when (syncFailure(syncLink(), account, admitted, session.active())) {
+                    SyncFailure.LOCK -> {
+                        recordSyncPending(account)
+                        retire()
+                        gate(false, "Unlock to retry.")
+                    }
+                    SyncFailure.RETRY -> {
+                        recordSyncPending(account)
+                        notice = SYNC_RETRY_MESSAGE
+                    }
+                    SyncFailure.IGNORE -> Unit
+                }
             }
         }
     }
@@ -798,7 +890,7 @@ class MainActivity : Activity() {
             page.addView(tools, -1, -2)
             action("Authenticator", group = tools) { openCodes() }
             action("Trash", group = tools) { showRows(currentRows, true) }.setLeadingIcon(mark(MaterialRoundedIcon.Delete))
-            if (linked != null) icon(tools, "Sync now", MaterialRoundedIcon.Loop) { exchange(linked) }
+            if (linked != null) icon(tools, "Sync now", MaterialRoundedIcon.Loop) { exchange(linked, newDemand = true) }
         }
         fun filter(q: String) {
             visible = available.filter { it.title.contains(q, true) || it.user.contains(q, true) || it.origin.contains(q, true) }

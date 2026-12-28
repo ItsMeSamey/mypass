@@ -4,6 +4,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SessionWindowTest {
+    @Test fun retirementRequiresDurableRemovalOrVerifiedMissingKey() {
+        assertEquals(SessionRetirement(true,true), retirementResult(true,false,true))
+        assertEquals(SessionRetirement(true,false), retirementResult(false,true,true))
+        assertEquals(SessionRetirement(false,false), retirementResult(false,false,true))
+        assertEquals(SessionRetirement(false,true), retirementResult(false,false,false))
+        assertEquals(SessionRetirement(true,true), retirementResult(false,true,false))
+        assertTrue(retirementResult(false,false,true).warning().contains("unconfirmed"))
+        assertTrue(retirementResult(false,true,true).warning().contains("settings"))
+        assertTrue(retirementResult(true,false,true).warning().isEmpty())
+    }
+
+    @Test fun staleEnvelopeCannotExtendCurrentLease() {
+        val now=100L
+        val hour=now+SessionWindow.HOUR
+        assertEquals(hour,SessionWindow.activeDeadline(now,false,false,Long.MAX_VALUE))
+        assertEquals(hour,SessionWindow.activeDeadline(now,true,false,Long.MAX_VALUE))
+        assertEquals(Long.MAX_VALUE,SessionWindow.activeDeadline(now,true,true,Long.MAX_VALUE))
+        assertEquals(300L,SessionWindow.activeDeadline(now,true,false,300L))
+        assertEquals(90L,SessionWindow.activeDeadline(now,true,false,90L))
+    }
+
     @Test fun restartNeverRenewsTheOriginalDeadline() {
         val expires = SessionWindow.deadline(500,false)
         assertEquals(3_600_500L,expires)

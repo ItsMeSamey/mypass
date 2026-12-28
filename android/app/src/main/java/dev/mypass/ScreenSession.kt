@@ -20,12 +20,27 @@ import javax.crypto.spec.SecretKeySpec
 internal object SessionWindow {
     const val HOUR = 3_600_000L
     fun deadline(now: Long, untilLock: Boolean) = if (untilLock) Long.MAX_VALUE else now + HOUR
+    // A persisted envelope alone is not authority for the current UI lease.
+    // An admitted expired lease stays expired; only an unadmitted session
+    // receives a fresh finite inactivity deadline.
+    fun activeDeadline(now: Long, admitted: Boolean, untilLock: Boolean, stored: Long): Long =
+        if (admitted && (stored == Long.MAX_VALUE) == untilLock) stored else deadline(now,false)
     fun aad(expires: Long, boot: Int, untilLock: Boolean, now: Long): ByteArray {
         check(boot >= 0 && now >= 0 && expires > now)
         check(if (untilLock) expires == Long.MAX_VALUE else expires - now <= HOUR)
         return ByteBuffer.allocate(12).putInt(boot).putLong(expires).array()
     }
 }
+
+internal data class SessionRetirement(val referenceGone: Boolean, val policyStored: Boolean) {
+    fun warning(): String = when {
+        !referenceGone -> "Saved session revocation unconfirmed. Lock your device."
+        !policyStored -> "Saved session removed, but settings could not be saved."
+        else -> ""
+    }
+}
+internal fun retirementResult(prefsCommitted: Boolean, keyAbsent: Boolean, disable: Boolean) =
+    SessionRetirement(prefsCommitted || keyAbsent, !disable || prefsCommitted)
 
 /** The provider's volatile secret and the device-unlocked Keystore key are both required. */
 internal class ScreenSession private constructor(private val context: Context, private val session: LoginSession,
@@ -43,7 +58,13 @@ internal class ScreenSession private constructor(private val context: Context, p
         !keyguard.isKeyguardLocked && power?.isInteractive == true
     val enabled get() = prefs.getBoolean("enabled", false)
     val pendingSetup get() = prefs.getBoolean("setup", false)
-    fun arm() { prefs.edit().putBoolean("setup", true).apply() }
+    private var retirementUnconfirmed = false
+    private var disablePending = false
+    fun arm() {
+        // A fresh explicit opt-in supersedes an earlier requested disable.
+        disablePending = false
+        prefs.edit().putBoolean("setup", true).apply()
+    }
     val saved get() = prefs.contains(alias)
     fun available() = interactive && runCatching { session.deviceSecret().fill(0) }.isSuccess
 
@@ -53,18 +74,37 @@ internal class ScreenSession private constructor(private val context: Context, p
         untilLock,SystemClock.elapsedRealtime())
 
     fun save(blob: ByteArray, expires: Long): Boolean {
-        if (!interactive || expires <= SystemClock.elapsedRealtime()) return false
+        if (!interactive || expires <= SystemClock.elapsedRealtime() ||
+            (expires == Long.MAX_VALUE && disablePending)) {
+            clear(force = true)
+            return false
+        }
         val edit = prefs.edit().putLong("deadline",expires)
         if (expires == Long.MAX_VALUE) edit.remove("setup").putBoolean("enabled", true)
+        else if (disablePending) edit.remove("enabled").remove("setup")
         val stored = edit.putString(alias, Base64.encodeToString(blob, Base64.NO_WRAP)).commit()
-        if (!stored) clear()
+        if (!stored) clear(force = true)
+        else { retirementUnconfirmed = false; disablePending = false }
         return stored
     }
 
-    fun clear(disable: Boolean = false) {
-        if (!saved && !disable) return
-        prefs.edit().remove(alias).remove("deadline").apply { if (disable) remove("enabled").remove("setup") }.commit()
-        runCatching { keyStore().deleteEntry(alias) }
+    fun clear(disable: Boolean = false, force: Boolean = false): SessionRetirement {
+        disablePending = disablePending || disable
+        if (!saved && !disablePending && !retirementUnconfirmed && !force)
+            return SessionRetirement(true,true)
+        val disabling = disablePending
+        val stored = prefs.edit().remove(alias).remove("deadline").apply {
+            if (disabling) remove("enabled").remove("setup")
+        }.commit()
+        val keyAbsent = runCatching {
+            val store = keyStore()
+            store.deleteEntry(alias)
+            !store.containsAlias(alias)
+        }.getOrDefault(false)
+        val result = retirementResult(stored,keyAbsent,disabling)
+        if (disabling && stored) disablePending = false
+        retirementUnconfirmed = !result.referenceGone
+        return result
     }
 
     private fun keyStore() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

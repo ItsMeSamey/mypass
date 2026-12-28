@@ -277,6 +277,11 @@ public class FieldsTest {
             lock.setAccessible(true);
             lock.invoke(a);
             assertFalse(session.getSaved());
+            var suppress=MainActivity.class.getDeclaredField("suppressResume");
+            var admitted=MainActivity.class.getDeclaredField("resumeAdmitted");
+            suppress.setAccessible(true);admitted.setAccessible(true);
+            assertTrue(suppress.getBoolean(a));
+            assertFalse(admitted.getBoolean(a));
             var offer=MainActivity.class.getDeclaredField("offerBiometric");
             offer.setAccessible(true);
             assertFalse(offer.getBoolean(a));
