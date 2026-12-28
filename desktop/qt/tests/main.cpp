@@ -214,6 +214,29 @@ inline bool onboardingTest(const QString &root) {
     ONBOARD_CHECK(shell.fixtureWindow()->findChild<QLineEdit *>("password")->text().isEmpty());
     ONBOARD_CHECK(!shell.findChild<QComboBox *>("vaultSelector")->isVisible());
     ONBOARD_CHECK(shell.findChild<QPushButton *>("switchVault")->isVisible());
+    // A catalog can become stale before an explicit create. The owned
+    // fixture's deliberately relative path is rejected before any filesystem
+    // access. Refusal retains the original locked vault and displays a
+    // visible error; selecting a valid location again clears only that error.
+    auto *status = shell.findChild<QLabel *>("vaultRegistryStatus");
+    auto *switcher = shell.findChild<QPushButton *>("switchVault");
+    auto *create = shell.findChild<QPushButton *>("createVault");
+    auto *previous = shell.fixtureWindow();
+    ONBOARD_CHECK(status && !status->isVisible() && create && switcher);
+    switcher->click();
+    ONBOARD_CHECK(create->isVisible() && create->isEnabled());
+    ONBOARD_CHECK(qputenv("XDG_DATA_HOME", "synthetic-relative-invalid-vault-root"));
+    create->click();
+    const bool restored = qputenv("XDG_DATA_HOME", xdg);
+    ONBOARD_CHECK(restored);
+    ONBOARD_CHECK(shell.fixtureWindow() == previous && shell.fixtureSlot() == second);
+    ONBOARD_CHECK(status->isVisible() && status->text().contains("unsafe"));
+    ONBOARD_CHECK(create->isVisible() && create->isEnabled());
+    create->click();
+    ONBOARD_CHECK(shell.fixtureWindow() && shell.fixtureSlot() != second &&
+          shell.fixtureSlot().startsWith("vault-") && shell.fixtureWindow()->isCreating());
+    ONBOARD_CHECK(!status->isVisible() && status->text().isEmpty());
+    ONBOARD_CHECK(VaultDir(shell.fixtureSlot()).inspect() == Presence::Absent);
   }
   const QString dir = QString::fromUtf8(xdg) + "/mypass";
   ONBOARD_CHECK(QDir(dir).rename(QString::fromLatin1(second),"synthetic-offline-slot"));

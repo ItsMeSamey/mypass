@@ -111,10 +111,12 @@ class VaultShell final : public QWidget {
     auto directory = std::make_unique<VaultDir>(name);
     if (directory->inspect() != (fresh ? Presence::Absent : Presence::Existing)) {
       banner.setText("Vault location changed or is unsafe. No vault was opened.");
+      controls();
       return;
     }
     const auto ownedName = name;
     discard();
+    banner.clear();
     slot = ownedName; origin = expected;
     current = new Window(std::move(directory), fresh, expected);
     current->setVaultName(title(slot));
@@ -223,6 +225,7 @@ public:
     bar->addStretch(1); bar->addWidget(&selector); bar->addWidget(&switchVault);
     bar->addWidget(&create); bar->addWidget(&refresh); bar->addStretch(1);
     layout->addWidget(&options, 0, Qt::AlignHCenter);
+    banner.setObjectName("vaultRegistryStatus");
     banner.setWordWrap(true); banner.setTextFormat(Qt::PlainText);
     banner.setAlignment(Qt::AlignCenter);
     layout->addWidget(&banner);
