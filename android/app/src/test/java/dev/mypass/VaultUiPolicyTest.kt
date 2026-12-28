@@ -58,4 +58,51 @@ class VaultUiPolicyTest {
         assertTrue(creationRecovery(true).message.contains("Unlock"))
         assertTrue(creationRecovery(false).create)
     }
+    @Test fun lateDiscoveryDoesNotConfigureOrCheckSync() {
+        val discovered = "a".repeat(64)
+        assertNull(configuredSyncAccount(null, false))
+        assertEquals(SyncToggleState(false, true), syncToggleState(null, discovered, false))
+        assertEquals(SyncToggleState(false, false), syncToggleState(null, null, false))
+        assertEquals(SyncToggleState(false, true), syncToggleState(discovered, discovered, true))
+    }
+
+    @Test fun existingExplicitAccountStaysCheckedOfflineButNotOnAnotherProvider() {
+        val linked = "a".repeat(64)
+        val different = "b".repeat(64)
+        assertEquals(linked, configuredSyncAccount(linked, false))
+        assertEquals(SyncToggleState(true, true), syncToggleState(linked, null, false))
+        assertEquals(SyncToggleState(true, true), syncToggleState(linked, linked, false))
+        assertEquals(SyncToggleState(false, true), syncToggleState(linked, different, false))
+        assertNull(configuredSyncAccount(linked, true))
+        assertNull(configuredSyncAccount("wrong", false))
+    }
+
+    @Test fun explicitOptInRequiresSameVerifiedAccountAndNeverUsesDiscoveryAlone() {
+        val expected = "a".repeat(64)
+        assertEquals(expected, confirmedSyncOptIn(expected, expected))
+        assertNull(confirmedSyncOptIn(expected, "b".repeat(64)))
+        assertNull(confirmedSyncOptIn(expected, null))
+        assertNull(confirmedSyncOptIn(null, expected))
+        assertNull(confirmedSyncOptIn("wrong", "wrong"))
+    }
+
+    @Test fun duplicateTitleAndUsernameAcrossSitesPutDistinctOriginsFirst() {
+        val items = sequenceOf(
+            Triple("Login", "same-user", "https://first.invalid"),
+            Triple("Login", "same-user", "https://second.invalid"),
+            Triple("Login", "different-user", "https://first.invalid"),
+            Triple("Other", "same-user", "https://first.invalid"),
+            Triple("Other", "same-user", "https://first.invalid"))
+        val keys = originFirstLoginKeys(items)
+        assertEquals(setOf("Login" to "same-user"), keys)
+        assertEquals("https://first.invalid · same-user",
+            loginIdentitySummary("same-user", "https://first.invalid", ("Login" to "same-user") in keys))
+        assertEquals("https://second.invalid · same-user",
+            loginIdentitySummary("same-user", "https://second.invalid", true))
+        assertEquals("different-user · https://first.invalid",
+            loginIdentitySummary("different-user", "https://first.invalid", false))
+        assertEquals("same-user", loginIdentitySummary("same-user", "", true))
+        assertEquals("https://first.invalid", loginIdentitySummary("", "https://first.invalid", false))
+    }
+
 }

@@ -33,7 +33,7 @@ internal class LoginSession private constructor(context: Context, private val pr
     private val uri = Uri.parse("content://$endpoint.passwords")
     private val accountId = Regex("[0-9a-f]{64}")
     private lateinit var reader: BufferedReader
-    fun exists() = File(probe ?: app.noBackupFilesDir, "personal.mypass").exists()
+    fun exists() = personalVaultExists((probe ?: app.noBackupFilesDir).toPath())
 
     fun lock() = retire()
 

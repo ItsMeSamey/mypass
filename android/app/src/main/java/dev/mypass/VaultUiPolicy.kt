@@ -1,6 +1,21 @@
 package dev.mypass
 
 internal const val SYNC_RETRY_MESSAGE = "Open Centeral to sync."
+private val syncAccountPattern = Regex("[0-9a-f]{64}")
+internal fun configuredSyncAccount(configured: String?, disabled: Boolean): String? =
+    configured?.takeIf { !disabled && syncAccountPattern.matches(it) }
+internal data class SyncToggleState(val checked: Boolean, val available: Boolean)
+internal fun syncToggleState(configured: String?, verified: String?, disabled: Boolean): SyncToggleState {
+    val linked = configuredSyncAccount(configured, disabled)
+    val candidate = verified?.takeIf(syncAccountPattern::matches)
+    val checked = linked != null && (candidate == null || candidate == linked)
+    return SyncToggleState(checked, candidate != null || checked)
+}
+// Discovery is only a candidate. Persist the user's exact explicit choice
+// only if the provider still reports that same verified account at opt-in.
+internal fun confirmedSyncOptIn(expected: String?, observed: String?): String? =
+    expected?.takeIf { syncAccountPattern.matches(it) && it == observed }
+
 internal data class SyncLink(val unlocked: Boolean, val active: String?,
                              val configured: String?, val disabled: Boolean) {
     fun permits(account: String) = unlocked && !disabled &&
@@ -32,6 +47,25 @@ internal data class CreationRecovery(val create: Boolean, val message: String)
 internal fun creationRecovery(exists: Boolean) =
     if (exists) CreationRecovery(false, "Vault exists. Unlock to continue.")
     else CreationRecovery(true, "Check storage and try again.")
+
+/** Use username first except where it cannot distinguish two sites.
+ * The caller computes this once from the current list, never per row. */
+internal fun originFirstLoginKeys(items: Sequence<Triple<String, String, String>>): Set<Pair<String, String>> {
+    val first = HashMap<Pair<String, String>, String>()
+    val ambiguous = HashSet<Pair<String, String>>()
+    for ((title, user, origin) in items) {
+        if (user.isBlank() || origin.isBlank()) continue
+        val key = title to user
+        val original = first.putIfAbsent(key, origin)
+        if (original != null && original != origin) ambiguous += key
+    }
+    return ambiguous
+}
+internal fun loginIdentitySummary(user: String, origin: String, originFirst: Boolean): String {
+    if (user.isBlank()) return origin
+    if (origin.isBlank()) return user
+    return if (originFirst) "$origin · $user" else "$user · $origin"
+}
 
 // The unsealed value is owned here until an admitted operation finishes.
 // Even if the generation has retired or the consumer fails, wipe it.

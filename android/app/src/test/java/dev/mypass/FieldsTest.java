@@ -316,20 +316,22 @@ public class FieldsTest {
         assertArrayEquals(pass,envelope.open(envelope.decryptor(pair.getPrivate()),blob));
     }
 
-    @Test public void pausedRestoreAndCachedIdentity() throws Exception {
+    @Test public void pausedRestoreAndExplicitIdentity() throws Exception {
         try(var ctrl=Robolectric.buildActivity(MainActivity.class).setup()) {
             var a=ctrl.get();
             var prefs=a.getSharedPreferences("screen-session",0);
             prefs.edit().putBoolean("enabled",true).putString("personal.screen","pending").commit();
             var pair=MainActivity.class.getDeclaredMethod("pairedAccount");
             pair.setAccessible(true);
-            var discovered=MainActivity.class.getDeclaredField("discoveredAccount");
-            discovered.setAccessible(true);
             var link=a.getSharedPreferences("centeral",0);
-            link.edit().putString("account","linked").commit();
-            discovered.set(a,"different");
-            assertEquals("linked", pair.invoke(a));
-            link.edit().clear().putBoolean("off",true).commit();
+            link.edit().clear().commit();
+            assertNull(pair.invoke(a));
+            link.edit().putString("account","invalid").commit();
+            assertNull(pair.invoke(a));
+            String configured="a".repeat(64);
+            link.edit().putString("account",configured).commit();
+            assertEquals(configured, pair.invoke(a));
+            link.edit().putBoolean("off",true).commit();
             assertNull(pair.invoke(a));
             ctrl.pause();
             assertTrue(prefs.contains("personal.screen"));

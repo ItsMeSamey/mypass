@@ -39,6 +39,7 @@ import smallthingz.ui.text.style.TextOverflow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
     private val session by lazy { LoginSession(applicationContext) }
@@ -63,7 +64,7 @@ class MainActivity : Activity() {
     private val biometrics by lazy { BiometricUnlock(this) }
     private var offerBiometric = true
     private val identityWorker = Executors.newSingleThreadExecutor()
-    @Volatile private var discoveredAccount: String? = null
+    private val identityDiscovery = AtomicBoolean(false)
     private var foreground = false
     private var expires = 0L
     private val timeout = Runnable { if (foreground) lockNow() else retire() }
@@ -99,8 +100,6 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         offerBiometric = savedInstanceState?.getBoolean("offer", true) ?: true
-        if (!syncPrefs.getBoolean("off", false) && !syncPrefs.contains("account"))
-            identityWorker.execute { discoveredAccount = runCatching { session.account() }.getOrNull() }
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setRecentsScreenshotEnabled(false)
         root = FrameLayout(this).apply {
@@ -127,6 +126,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         foreground = true
+        discoverSyncReview()
         if (!unlocked && busy) {
             root.visibility = View.VISIBLE
             return
@@ -462,11 +462,19 @@ class MainActivity : Activity() {
         text.clear()
     }
 
+    private fun storageUnavailable() {
+        // Do not leave a stale Create or Unlock form active after a
+        // failed storage observation. Retry must recheck the original path.
+        screen(center = true)
+        notice = "Cannot open vault storage."
+        action("Retry", true) { checkVault() }
+    }
+
     private fun checkVault() {
         screen(center = true)
         // A resumed local session may reuse its configured account, but
         // newly discovered providers are linked only by the regular unlock.
-        val account = if (syncPrefs.getBoolean("off", false)) null else syncPrefs.getString("account", null)
+        val account = pairedAccount()
         val restoring = !suppressResume && screenSession.saved
         val token = epoch
         runTask("Cannot open vault storage. Reopen MyPass.", job = {
@@ -477,7 +485,7 @@ class MainActivity : Activity() {
                 }
             }.getOrNull() else null
             exists to rows
-        }) { (exists, rows) ->
+        }, failed = ::storageUnavailable) { (exists, rows) ->
             if (rows == null || !screenSession.interactive || screenSession.deadline <= SystemClock.elapsedRealtime()) {
                 if (restoring || rows != null) { session.lock(); retireSaved() }
                 resumeAdmitted = false
@@ -496,9 +504,18 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun pairedAccount(): String? {
-        if (syncPrefs.getBoolean("off", false)) return null
-        return syncPrefs.getString("account", null) ?: discoveredAccount
+    private fun pairedAccount(): String? = configuredSyncAccount(
+        syncPrefs.getString("account", null), syncPrefs.getBoolean("off", false))
+
+    /** One asynchronous review discovery for an unconfigured foreground
+     * visit. Never store the discovered account or use it as a local link. */
+    private fun discoverSyncReview() {
+        if (syncPrefs.getBoolean("off", false) || pairedAccount() != null ||
+            !identityDiscovery.compareAndSet(false, true)) return
+        identityWorker.execute {
+            try { runCatching { session.account() } }
+            finally { identityDiscovery.set(false) }
+        }
     }
 
     private fun gate(create: Boolean, message: String = "") {
@@ -560,7 +577,6 @@ class MainActivity : Activity() {
                 stayUnlocked = saved && untilLock
                 resetTimeout()
                 sessionAccount = selected
-                if (selected != null) syncPrefs.edit().putString("account", selected).apply()
                 afterChange(rows)
                 if (retirementWarning.isNotEmpty()) notice = retirementWarning
                 else if (untilLock && !saved) notice = "Open Centeral to keep MyPass unlocked."
@@ -609,7 +625,7 @@ class MainActivity : Activity() {
         runTask("Check vault storage and reopen MyPass.", job = {
             session.lock()
             session.exists()
-        }) { exists ->
+        }, failed = ::storageUnavailable) { exists ->
             val recovery = creationRecovery(exists)
             gate(recovery.create, recovery.message)
         }
@@ -623,12 +639,15 @@ class MainActivity : Activity() {
         section("Security")
         val options = form()
         fun setting(title: String, checked: Boolean, available: Boolean, glyph: android.graphics.drawable.Drawable,
-                    panel: NativeGroupLayout = options, change: (Boolean) -> Unit) {
+                    panel: NativeGroupLayout = options, deferEnable: Boolean = false,
+                    change: (Boolean) -> Unit) {
             val state = ToggleState(title, checked, available)
             lateinit var row: ToggleRow
             row = ToggleRow(this, state, design.controls, { root }) { on ->
                 if (!busy && unlocked && available) {
-                    row.bind(state.copy(checked = on), design.controls)
+                    val waiting = deferEnable && on
+                    row.bind(state.copy(checked = if (waiting) false else on,
+                        enabled = if (waiting) false else available), design.controls)
                     change(on)
                 }
             }
@@ -673,19 +692,41 @@ class MainActivity : Activity() {
                         else if (on) "Enter your master password next time to finish setup." else ""
                 }
                 val linked = syncPrefs.getString("account", null)
-                val sync = !syncPrefs.getBoolean("off", false) &&
-                    (if (verified == null) linked != null else linked == null || verified == linked)
+                val disabled = syncPrefs.getBoolean("off", false)
+                val sync = syncToggleState(linked, verified, disabled)
                 section("Sync")
-                setting("Sync with Centeral", sync, verified != null || sync, mark(MaterialRoundedIcon.Devices), form()) { on ->
-                    if (on) syncPrefs.edit().remove("off").putString("account", verified).apply {
-                        // A demand from a different account must not transfer.
-                        if (linked != verified) remove("pending")
-                    }.apply()
-                    else {
+                setting("Sync with Centeral", sync.checked, sync.available, mark(MaterialRoundedIcon.Devices), form(),
+                    deferEnable = true) { on ->
+                    if (on) {
+                        // The displayed account is not an authorization to
+                        // link whichever account happens to be active later.
+                        busy = true
+                        progress.visibility = View.VISIBLE
+                        worker.execute {
+                            val observed = if (token == epoch) runCatching { session.account() }.getOrNull() else null
+                            timer.post applyOptIn@{
+                                if (token != epoch) return@applyOptIn
+                                busy = false
+                                if (current !== page || !unlocked) return@applyOptIn
+                                progress.visibility = View.GONE
+                                val selected = confirmedSyncOptIn(verified, observed)
+                                val unchanged = syncPrefs.getString("account", null) == linked &&
+                                    syncPrefs.getBoolean("off", false) == disabled
+                                if (selected != null && unchanged) {
+                                    syncPrefs.edit().remove("off").putString("account", selected).apply {
+                                        if (linked != selected) remove("pending")
+                                    }.apply()
+                                }
+                                settings(previous)
+                                notice = if (selected != null && unchanged) "Applies on next unlock."
+                                    else "Centeral account changed. Try again."
+                            }
+                        }
+                    } else {
                         syncPrefs.edit().clear().putBoolean("off", true).apply()
                         sessionAccount = null
+                        notice = ""
                     }
-                    notice = if (on) "Applies on next unlock." else ""
                 }
             }
         }
@@ -857,6 +898,9 @@ class MainActivity : Activity() {
             icon(searchRow, "New login", MaterialRoundedIcon.Add, run = add)
         }
         var available = rows.filter { it.deleted == trash }
+        fun originFirst(items: List<LoginRow>) = originFirstLoginKeys(items.asSequence()
+            .filterNot { it.conflict }.map { Triple(it.title, it.user, it.origin) })
+        var originFirstKeys = originFirst(available)
         var visible = available
         val adapter = object : BaseAdapter() {
             override fun getCount() = visible.size
@@ -866,7 +910,8 @@ class MainActivity : Activity() {
                 val row = getItem(position)
                 return (recycled as? VaultRow ?: VaultRow(true)).apply {
                     login = row.takeUnless { it.deleted || it.conflict }
-                    val summary = if (row.conflict) "Conflict" else row.user.ifBlank { row.origin }
+                    val summary = if (row.conflict) "Conflict" else loginIdentitySummary(
+                        row.user, row.origin, (row.title to row.user) in originFirstKeys)
                     bind(row.title, summary) {
                         val current = search.text.toString()
                         detail(row) { showRows(currentRows, trash, current) }
@@ -899,6 +944,7 @@ class MainActivity : Activity() {
         search.doAfterTextChanged { filter(it.toString()) }
         updateList = { latest ->
             available = latest.filter { it.deleted == trash }
+            originFirstKeys = originFirst(available)
             val empty = available.isEmpty() && search.text.isEmpty()
             center.visibility = if (empty && !trash) View.VISIBLE else View.GONE
             searchRow.visibility = if (empty) View.GONE else View.VISIBLE
