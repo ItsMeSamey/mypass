@@ -42,7 +42,6 @@ import smallthingz.ui.text.style.TextOverflow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
     private val session by lazy { LoginSession(applicationContext) }
@@ -68,8 +67,6 @@ class MainActivity : Activity() {
     private var updateList: ((List<LoginRow>) -> Unit)? = null
     private val biometrics by lazy { BiometricUnlock(this) }
     private var offerBiometric = true
-    private val identityWorker = Executors.newSingleThreadExecutor()
-    private val identityDiscovery = AtomicBoolean(false)
     private var foreground = false
     private val wakeOwner = Any()
     private val syncVisit = SyncWakeVisit()
@@ -136,7 +133,6 @@ class MainActivity : Activity() {
         foreground = true
         val visit = syncVisit.begin()
         PasswordsChanged.wakes.retire(wakeOwner)
-        discoverSyncReview()
         if (!unlocked && busy) {
             root.visibility = View.VISIBLE
             return
@@ -242,7 +238,6 @@ class MainActivity : Activity() {
         retire(preserve = preserveSavedSession())
         motion.cancel()
         worker.shutdown()
-        identityWorker.shutdownNow()
         super.onDestroy()
     }
 
@@ -600,16 +595,6 @@ class MainActivity : Activity() {
 
     private fun pairedAccount(): String? = configuredSyncAccount(
         syncPrefs.getString("account", null), syncPrefs.getBoolean("off", false))
-
-    /** One asynchronous review discovery for an unconfigured foreground
-     * visit. Never store the discovered account or use it as a local link. */
-    private fun discoverSyncReview() {
-        if (syncPolicyKnown() || !identityDiscovery.compareAndSet(false, true)) return
-        identityWorker.execute {
-            try { runCatching { session.account() } }
-            finally { identityDiscovery.set(false) }
-        }
-    }
 
     private fun syncPolicyKnown() = syncPrefs.run {
         contains("account") || contains("off") || contains("pending") || contains("pendingGeneration")
