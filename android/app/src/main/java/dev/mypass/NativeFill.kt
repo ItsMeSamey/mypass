@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.Looper
 import android.os.SystemClock
 import android.service.autofill.Dataset
 import android.service.autofill.FillRequest
@@ -114,6 +115,9 @@ internal class OwnedFillSender private constructor(val grant: FillGrant, val sen
     }
 }
 internal data class IssuedFill(val grant: FillGrant, val response: FillResponse)
+// Exact registered object identity, not a caller-supplied tuple, is authority.
+// The private approval UI creates this only on explicit Confirm and fill.
+internal class ConfirmedFill internal constructor(val grant: FillGrant, val row: LoginRow)
 
 // Only the current request can open the private activity, once. A request
 // validating outside this monitor owns an exact ticket; neither an already
@@ -122,6 +126,10 @@ internal object GrantSlot {
     private var pending: FillAttempt? = null
     private var current: OwnedFillSender? = null
     private var claimed = false
+    private enum class PinPhase { Confirmed, Writing, Pinned, Failed }
+    private var confirmation: ConfirmedFill? = null
+    private var pinPhase: PinPhase? = null
+    private fun clearConfirmation() { confirmation = null; pinPhase = null }
     private fun cancel(sender: PendingIntent?) { sender?.let { runCatching { it.cancel() } } }
 
     fun begin(signal: CancellationSignal): FillAttempt? {
@@ -134,6 +142,7 @@ internal object GrantSlot {
             pending = ticket
             current = null
             claimed = false
+            clearConfirmation()
             ticket to displaced
         }
         cancel(displaced) // Android call outside the ownership monitor.
@@ -167,15 +176,32 @@ internal object GrantSlot {
         return grant
     }
     @Synchronized fun active(value: FillGrant) = current?.grant === value && claimed && value.valid()
-    @Synchronized fun consume(value: FillGrant): Boolean {
-        if (!active(value)) return false
+    @Synchronized fun confirm(value: FillGrant, row: LoginRow): ConfirmedFill? {
+        if (!active(value) || confirmation != null || !row.nativeLogin()) return null
+        return ConfirmedFill(value,row).also { confirmation = it; pinPhase = PinPhase.Confirmed }
+    }
+    @Synchronized fun confirmed(own: ConfirmedFill) =
+        confirmation === own && pinPhase == PinPhase.Confirmed && active(own.grant)
+    @Synchronized fun startPin(own: ConfirmedFill): Boolean {
+        if (!confirmed(own)) return false
+        pinPhase = PinPhase.Writing
+        return true // Explicit user confirmation and still current at write admission.
+    }
+    @Synchronized fun finishPin(own: ConfirmedFill, stored: Boolean): Boolean {
+        if (confirmation !== own || pinPhase != PinPhase.Writing || !active(own.grant)) return false
+        pinPhase = if (stored) PinPhase.Pinned else PinPhase.Failed
+        return stored
+    }
+    @Synchronized fun consumePinned(own: ConfirmedFill): Boolean {
+        if (confirmation !== own || pinPhase != PinPhase.Pinned || !active(own.grant)) return false
         current = null // The claimant already consumed its one-shot sender.
+        clearConfirmation()
         return true
     }
     fun discard(value: FillGrant) {
         val retired = synchronized(this) {
             if (current?.grant !== value) return
-            current?.sender.also { current = null }
+            current?.sender.also { current = null; clearConfirmation() }
         }
         cancel(retired)
     }
@@ -220,15 +246,31 @@ internal fun LoginRow.nativeLogin() = origin.isEmpty() && !deleted && !conflict 
 // A password change updates the revision (last 16 bytes), not the item id.
 internal class NativePins(context: Context) {
     private val prefs = context.getSharedPreferences("native-login-pins",Context.MODE_PRIVATE)
-    fun allows(app: AppIdentity, row: LoginRow): Boolean {
-        if (!row.nativeLogin()) return false
-        val pin = prefs.getString("signer."+app.pkg,null)
-        val pkg = prefs.getString("item."+row.id.take(32),null)
-        return (pin == null || pin == app.signer) && (pkg == null || (pkg == app.pkg && pin != null))
+    private fun binding(app: AppIdentity, row: LoginRow): Pair<String?,String?>? {
+        if (!row.nativeLogin()) return null
+        return runCatching {
+            val pin = prefs.getString("signer."+app.pkg,null)
+            val pkg = prefs.getString("item."+row.id.take(32),null)
+            if ((pin == null || pin == app.signer) && (pkg == null || (pkg == app.pkg && pin != null))) pin to pkg
+            else null
+        }.getOrNull()
     }
-    fun pin(app: AppIdentity, row: LoginRow): Boolean {
-        if (!allows(app,row)) return false
-        return prefs.edit().putString("signer."+app.pkg,app.signer)
-            .putString("item."+row.id.take(32),app.pkg).commit()
+    fun allows(app: AppIdentity, row: LoginRow) = binding(app,row) != null
+    fun pin(own: ConfirmedFill): Boolean {
+        // The approval Activity is the sole production writer; all calls
+        // are on its main looper. No lock is held around preference I/O.
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val app = own.grant.app
+        val row = own.row
+        val before = binding(app,row) ?: return false
+        if (!GrantSlot.startPin(own)) return false
+        val stored = if (before.first == app.signer && before.second == app.pkg) true else runCatching {
+            prefs.edit().putString("signer."+app.pkg,app.signer)
+                .putString("item."+row.id.take(32),app.pkg).commit()
+        }.getOrDefault(false)
+        // The explicitly admitted own metadata commit may have completed
+        // even as a newer request cancelled delivery. Never release a
+        // credential for that obsolete receipt.
+        return GrantSlot.finishPin(own,stored)
     }
 }

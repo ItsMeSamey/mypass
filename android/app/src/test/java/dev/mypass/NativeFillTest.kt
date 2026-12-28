@@ -54,7 +54,11 @@ class NativeFillTest {
     @Test fun pinRequiresExactSignerPackageAndNativeLiveLogin() {
         val pins = NativePins(context)
         val row = LoginRow("1".repeat(64),"Synthetic","","fixture",false,false)
-        assertTrue(pins.pin(app,row))
+        val grant = offer()
+        assertSame(grant,GrantSlot.claim(grant.token))
+        val receipt = checkNotNull(GrantSlot.confirm(grant,row))
+        assertTrue(pins.pin(receipt))
+        assertTrue(GrantSlot.consumePinned(receipt))
         assertTrue(pins.allows(app,row.copy(id = "1".repeat(32)+"2".repeat(32))))
         assertFalse(pins.allows(app.copy(signer = "b".repeat(64)),row))
         assertFalse(pins.allows(app.copy(component = ComponentName("other.app","Login")),row))
@@ -75,19 +79,25 @@ class NativeFillTest {
     private fun canceled(value: OwnedFillSender) = shadowOf(value.sender).isCanceled
 
     @Test fun exactOneShotAndCancellation() {
+        val row = LoginRow("9".repeat(64),"Synthetic","","fixture",false,false)
         val first = offer()
         assertNull(GrantSlot.claim("wrong"))
         assertSame(first,GrantSlot.claim(first.token))
         assertNull(GrantSlot.claim(first.token))
+        val old = checkNotNull(GrantSlot.confirm(first,row))
         val second = offer()
-        assertFalse(GrantSlot.consume(first))
+        assertFalse(GrantSlot.consumePinned(old))
         assertSame(second,GrantSlot.claim(second.token))
+        val secondReceipt = checkNotNull(GrantSlot.confirm(second,row))
         second.signal.cancel()
-        assertFalse(GrantSlot.consume(second))
+        assertFalse(GrantSlot.consumePinned(secondReceipt))
         val third = offer()
         assertSame(third,GrantSlot.claim(third.token))
-        assertTrue(GrantSlot.consume(third))
-        assertFalse(GrantSlot.consume(third))
+        val receipt = checkNotNull(GrantSlot.confirm(third,row))
+        assertFalse(GrantSlot.consumePinned(receipt)) // No pin yet.
+        assertTrue(NativePins(context).pin(receipt))
+        assertTrue(GrantSlot.consumePinned(receipt))
+        assertFalse(GrantSlot.consumePinned(receipt))
         val expired = offer()
         SystemClock.sleep(91000)
         assertNull(GrantSlot.claim(expired.token))
@@ -150,6 +160,70 @@ class NativeFillTest {
         GrantSlot.abandon(abandoned.grant.attempt)
         assertFalse(GrantSlot.publish(abandoned.grant.attempt,abandoned))
         GrantSlot.cancelUnissued(abandoned); assertTrue(canceled(abandoned))
+    }
+
+    private val pinPrefs get() = context.getSharedPreferences("native-login-pins",android.content.Context.MODE_PRIVATE)
+    private fun approved(row: LoginRow): ConfirmedFill {
+        val grant = offer()
+        assertSame(grant,GrantSlot.claim(grant.token))
+        return checkNotNull(GrantSlot.confirm(grant,row))
+    }
+
+    @Test fun supersededCanceledOrForgedConfirmationCannotWritePins() {
+        val row = LoginRow("2".repeat(64),"Synthetic","","fixture",false,false)
+        val pins = NativePins(context)
+        val before = pinPrefs.all.toMap()
+        val old = approved(row)
+        val newer = offer()
+        assertFalse(pins.pin(old)); assertEquals(before,pinPrefs.all)
+        assertFalse(GrantSlot.consumePinned(old)); assertTrue(GrantSlot.offered(newer))
+        assertSame(newer,GrantSlot.claim(newer.token))
+        val current = checkNotNull(GrantSlot.confirm(newer,row))
+        assertNull(GrantSlot.confirm(newer,row))
+        val forged = ConfirmedFill(newer,row)
+        assertFalse(pins.pin(forged)); assertFalse(GrantSlot.consumePinned(forged))
+        assertEquals(before,pinPrefs.all)
+        newer.signal.cancel()
+        assertFalse(pins.pin(current)); assertFalse(GrantSlot.consumePinned(current))
+        assertEquals(before,pinPrefs.all)
+        GrantSlot.discard(newer)
+    }
+
+    @Test fun originalAdmittedPinCanCommitButSupersessionDuringCommitCannotDeliver() {
+        val row = LoginRow("3".repeat(64),"Synthetic","","fixture",false,false)
+        assertTrue(pinPrefs.edit().clear().commit())
+        val old = approved(row)
+        var successor: FillGrant? = null
+        val changed = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            if (successor == null) successor = offer()
+        }
+        pinPrefs.registerOnSharedPreferenceChangeListener(changed)
+        try {
+            // Real preference listener runs during commit of the already
+            // admitted own metadata. It creates a distinct newer request.
+            assertFalse(NativePins(context).pin(old))
+            val next = checkNotNull(successor)
+            assertTrue(GrantSlot.offered(next)); assertFalse(GrantSlot.consumePinned(old))
+            assertEquals(app.signer,pinPrefs.getString("signer."+app.pkg,null))
+            assertEquals(app.pkg,pinPrefs.getString("item."+row.id.take(32),null))
+            assertSame(next,GrantSlot.claim(next.token)); GrantSlot.discard(next)
+        } finally { pinPrefs.unregisterOnSharedPreferenceChangeListener(changed) }
+    }
+
+    @Test fun exactAlreadyPinnedRevisionDoesNotWriteAgainAndOnlyOwnReceiptIssues() {
+        val row = LoginRow("4".repeat(64),"Synthetic","","fixture",false,false)
+        val pins = NativePins(context)
+        val first = approved(row); assertTrue(pins.pin(first)); assertTrue(GrantSlot.consumePinned(first))
+        val before = pinPrefs.all.toMap()
+        var notifications=0
+        val changed = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> notifications++ }
+        pinPrefs.registerOnSharedPreferenceChangeListener(changed)
+        try {
+            val next = approved(row.copy(id="4".repeat(32)+"5".repeat(32)))
+            assertTrue(pins.pin(next)); assertEquals(before,pinPrefs.all); assertEquals(0,notifications)
+            assertFalse(GrantSlot.consumePinned(first)); assertTrue(GrantSlot.consumePinned(next))
+            assertFalse(GrantSlot.consumePinned(next))
+        } finally { pinPrefs.unregisterOnSharedPreferenceChangeListener(changed) }
     }
 
     @Test fun approvalWithForgedLaunchReturnsNothing() {

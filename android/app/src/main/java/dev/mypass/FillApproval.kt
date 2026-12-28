@@ -175,17 +175,18 @@ class FillApproval : Activity() {
 
     @Suppress("DEPRECATION")
     private fun release(g: FillGrant, row: LoginRow) {
-        if (!valid(g) || !pins.allows(g.app,row)) { finish(); return }
+        if (!valid(g) || !hasWindowFocus() || !pins.allows(g.app,row)) { finish(); return }
+        val confirmed = GrantSlot.confirm(g,row) ?: run { finish(); return }
         waitForVault()
         worker.execute {
             // Rust confirms the exact snapshot and item revision before revealing.
             val password = try {
-                if (GrantSlot.active(g)) runCatching { vault.reveal(row) }.getOrNull() else null
+                if (GrantSlot.confirmed(confirmed)) runCatching { vault.reveal(confirmed.row) }.getOrNull() else null
             } finally { vault.lock() }
             runOnUiThread {
                 try {
-                    if (password == null || !valid(g) || !hasWindowFocus() || !pins.pin(g.app,row) ||
-                        !GrantSlot.consume(g)) return@runOnUiThread
+                    if (password == null || !valid(g) || !hasWindowFocus() || !pins.pin(confirmed) ||
+                        !valid(g) || !hasWindowFocus() || !GrantSlot.consumePinned(confirmed)) return@runOnUiThread
                     val label = RemoteViews(packageName,android.R.layout.simple_list_item_1)
                     label.setTextViewText(android.R.id.text1,"MyPass")
                     val result = Dataset.Builder(label)
