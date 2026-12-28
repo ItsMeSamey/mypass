@@ -652,7 +652,10 @@ class MainActivity : Activity() {
                     busy = false
                     if (pass != null) unlock(pass, false)
                     else if (!biometrics.enabled) gate(false, "Use your master password.")
-                    else password.requestFocus()
+                    else {
+                        if (biometrics.failed) notice = "Use your master password."
+                        password.requestFocus()
+                    }
                 }
             }
             icon(password.parent as LinearLayout, "Use biometrics", null, R.drawable.mypass_biometric) { prompt() }

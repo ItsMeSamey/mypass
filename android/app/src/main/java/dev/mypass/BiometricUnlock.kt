@@ -7,6 +7,7 @@ import android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STR
 import android.hardware.biometrics.BiometricPrompt
 import android.os.CancellationSignal
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties.*
 import android.util.Base64
 import java.nio.ByteBuffer
@@ -60,6 +61,21 @@ internal object PasswordEnvelope {
     }
 }
 
+/** Only platform-confirmed absence/irreversible invalidation permits retiring
+ * the exact old encrypted enrollment. Service errors are not absence. All
+ * access here is short preference-only work, never a Keystore/prompt call. */
+internal object BiometricEnrollment {
+    @Synchronized fun <T> preferences(read: () -> T): T = read()
+
+    @Synchronized fun retireCaptured(captured: String?, keyMissing: Boolean, failure: Exception?,
+                                     current: () -> String?, retire: () -> Unit): Boolean {
+        if (captured == null || (!keyMissing && failure !is KeyPermanentlyInvalidatedException) ||
+            current() != captured) return false
+        retire()
+        return true
+    }
+}
+
 internal class BiometricUnlock(private val activity: Activity) {
     private val prefs = activity.getSharedPreferences("biometric", Context.MODE_PRIVATE)
     private val alias = "personal.unlock"
@@ -68,7 +84,7 @@ internal class BiometricUnlock(private val activity: Activity) {
     var automatic: Boolean
         get() = !prefs.getBoolean("off", false)
         set(value) {
-            prefs.edit().putBoolean("off", !value).apply()
+            BiometricEnrollment.preferences { prefs.edit().putBoolean("off", !value).apply() }
             if (!value) forget()
         }
     val enabled get() = automatic && prefs.contains(alias)
@@ -76,7 +92,7 @@ internal class BiometricUnlock(private val activity: Activity) {
         ?.canAuthenticate(BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
 
     fun forget() {
-        prefs.edit().remove(alias).apply()
+        BiometricEnrollment.preferences { prefs.edit().remove(alias).apply() }
         runCatching { store().deleteEntry(alias) }
     }
 
@@ -95,11 +111,15 @@ internal class BiometricUnlock(private val activity: Activity) {
             }
             val publicKey = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(pair.public.encoded))
             val sealed = PasswordEnvelope.seal(publicKey, pass)
-            if (automatic) prefs.edit().putString(alias, Base64.encodeToString(sealed, Base64.NO_WRAP)).apply()
+            BiometricEnrollment.preferences {
+                if (automatic) prefs.edit().putString(alias, Base64.encodeToString(sealed, Base64.NO_WRAP)).apply()
+            }
         }.onFailure { forget() }
     }
 
     private var pending: CancellationSignal? = null
+    var failed = false
+        private set
     fun cancel() {
         val signal = pending
         pending = null
@@ -110,14 +130,31 @@ internal class BiometricUnlock(private val activity: Activity) {
         if (!enabled || prompting) return done(null)
         val signal = CancellationSignal()
         pending = signal
+        failed = false
+        var captured: String? = null
         fun finish(value: CharArray?) {
-            if (pending !== signal) return
+            if (pending !== signal) { value?.fill('\u0000'); return }
             pending = null
             done(value)
         }
+        fun failure(error: Exception? = null, keyMissing: Boolean = false) {
+            if (pending !== signal) return
+            failed = true
+            // Never delete the deterministic key alias on an old async
+            // authentication failure: it may already belong to a successor.
+            // Unknown provider/cipher/metadata faults preserve enrollment.
+            runCatching {
+                BiometricEnrollment.retireCaptured(captured, keyMissing, error,
+                    { prefs.getString(alias, null) }, { prefs.edit().remove(alias).apply() })
+            }
+            finish(null)
+        }
         try {
-            val data = Base64.decode(prefs.getString(alias, null), Base64.NO_WRAP)
-            val cipher = PasswordEnvelope.decryptor(store().getKey(alias, null) as PrivateKey)
+            captured = BiometricEnrollment.preferences { prefs.getString(alias, null) }
+            val data = Base64.decode(requireNotNull(captured), Base64.NO_WRAP)
+            val key = store().getKey(alias, null)
+            if (key == null) { failure(keyMissing = true); return }
+            val cipher = PasswordEnvelope.decryptor(key as PrivateKey)
             val prompt = BiometricPrompt.Builder(activity)
                 .setTitle("Unlock MyPass")
                 .setAllowedAuthenticators(BIOMETRIC_STRONG)
@@ -132,16 +169,15 @@ internal class BiometricUnlock(private val activity: Activity) {
                         val pass = try {
                             check(result.cryptoObject?.cipher === cipher)
                             PasswordEnvelope.open(cipher, data)
-                        } catch (_: Exception) {
-                            forget()
-                            null
+                        } catch (error: Exception) {
+                            failure(error)
+                            return
                         }
                         finish(pass)
                     }
                 })
-        } catch (_: Exception) {
-            forget()
-            finish(null)
+        } catch (error: Exception) {
+            failure(error)
         }
     }
 }

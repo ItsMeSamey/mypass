@@ -99,12 +99,12 @@ public class FieldsTest {
             assertFalse(state.getBoolean(a));
         }
     }
-    @Test public void missingKeyFailsClosed() throws Exception {
+    @Test public void unclassifiedBiometricFailurePreservesEnrollment() throws Exception {
         try(var ctrl=Robolectric.buildActivity(MainActivity.class).setup()) {
             var a=ctrl.get();
             var unlock=new BiometricUnlock(a);
             assertFalse(unlock.getEnabled());
-            a.getSharedPreferences("biometric",0).edit().putString("personal.unlock","invalid").commit();
+            a.getSharedPreferences("biometric",0).edit().putString("personal.unlock","A===").commit();
             assertTrue(unlock.getEnabled());
             var done = new java.util.concurrent.atomic.AtomicBoolean();
             unlock.authenticate(secret -> {
@@ -113,7 +113,9 @@ public class FieldsTest {
                 return kotlin.Unit.INSTANCE;
             });
             assertTrue(done.get());
-            assertFalse(unlock.getEnabled());
+            assertTrue(unlock.getFailed());
+            assertTrue(unlock.getEnabled());
+            assertEquals("A===",a.getSharedPreferences("biometric",0).getString("personal.unlock",null));
         }
     }
     private int switches(View view) {
@@ -158,7 +160,7 @@ public class FieldsTest {
             capture(a,"locked");
             assertEquals(0, switches(decor));
             var prefs=a.getSharedPreferences("biometric",0);
-            prefs.edit().putString("personal.unlock","invalid").commit();
+            prefs.edit().putString("personal.unlock","A===").commit();
             var offer=MainActivity.class.getDeclaredField("offerBiometric");
             offer.setAccessible(true);
             offer.setBoolean(a,false);
@@ -172,7 +174,7 @@ public class FieldsTest {
             assertEquals(0, switches(decor));
             capture(a,"biometric");
             eyes.get(1).performClick();
-            assertFalse(prefs.contains("personal.unlock"));
+            assertEquals("A===",prefs.getString("personal.unlock",null));
             assertEquals(0, switches(decor));
             var settings=MainActivity.class.getDeclaredMethod("settings",kotlin.jvm.functions.Function0.class);
             settings.setAccessible(true);
