@@ -246,6 +246,7 @@ internal fun LoginRow.nativeLogin() = origin.isEmpty() && !deleted && !conflict 
 // A password change updates the revision (last 16 bytes), not the item id.
 internal class NativePins(context: Context) {
     private val prefs = context.getSharedPreferences("native-login-pins",Context.MODE_PRIVATE)
+    val knownVaultPolicy get() = prefs.all.keys.any { it.startsWith("signer.") || it.startsWith("item.") }
     private fun binding(app: AppIdentity, row: LoginRow): Pair<String?,String?>? {
         if (!row.nativeLogin()) return null
         return runCatching {

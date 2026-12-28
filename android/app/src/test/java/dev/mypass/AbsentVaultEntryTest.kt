@@ -19,7 +19,8 @@ import org.robolectric.annotation.Config
 class AbsentVaultEntryTest {
     private val app get() = RuntimeEnvironment.getApplication()
     private fun preferences(name: String) = app.getSharedPreferences(name,Context.MODE_PRIVATE)
-    private val names = listOf("biometric","screen-session","centeral","probe-screen")
+    private val names = listOf("biometric","screen-session","centeral","probe-screen",
+        "personal-vault-presence","native-login-pins")
     private fun snapshot() = names.associateWith { preferences(it).all.toMap() }
     private fun entry(activity: MainActivity, exists: Boolean): VaultEntry {
         val method = MainActivity::class.java.getDeclaredMethod("entryPolicy", Boolean::class.javaPrimitiveType)
@@ -40,6 +41,7 @@ class AbsentVaultEntryTest {
         assertEquals(before,snapshot())
         // Diagnostic probe state is not a personal enrollment.
         seed("probe-screen") { it.putString("probe.screen","synthetic diagnostic") }
+        seed("native-login-pins") { it.putString("unrelated","synthetic unrelated metadata") }
         assertEquals(VaultEntry.Create,entry(activity,false))
     }
 
@@ -55,7 +57,11 @@ class AbsentVaultEntryTest {
             "centeral" to { it.putInt("account",3) },
             "centeral" to { it.putBoolean("off",true) },
             "centeral" to { it.putBoolean("pending",true) },
-            "centeral" to { it.putLong("pendingGeneration",7) }
+            "centeral" to { it.putLong("pendingGeneration",7) },
+            "personal-vault-presence" to { it.putBoolean("authenticated",true) },
+            "personal-vault-presence" to { it.putString("authenticated","malformed synthetic marker") },
+            "native-login-pins" to { it.putString("signer.org.example.app","owned synthetic signer") },
+            "native-login-pins" to { it.putString("item."+"1".repeat(32),"org.example.app") }
         )
         val activity = Robolectric.buildActivity(MainActivity::class.java).get()
         for ((name,value) in cases) {
@@ -74,6 +80,29 @@ class AbsentVaultEntryTest {
         seed("centeral") { it.putString("account","b".repeat(64)) }
         val before = snapshot()
         assertEquals(VaultEntry.Recovery,entry(activity,false))
+        assertEquals(before,snapshot())
+    }
+
+    @Test fun priorPlainAuthenticatedVaultAloneBlocksFreshCreate() {
+        clearAll()
+        assertTrue(PersonalVaultReceipt.afterAuthenticatedOpen(app)) // owned synthetic receipt only
+        val before = snapshot()
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+        val activity = controller.get()
+        try {
+            assertEquals(VaultEntry.Recovery,entry(activity,false))
+            val gate = MainActivity::class.java.getDeclaredMethod("gate",Boolean::class.javaPrimitiveType,String::class.java)
+            gate.isAccessible = true
+            gate.invoke(activity,true,"")
+            val root = MainActivity::class.java.getDeclaredField("root").apply { isAccessible=true }.get(activity) as ViewGroup
+            fun fields(view: View): Int = when (view) {
+                is EditText -> 1
+                is ViewGroup -> (0 until view.childCount).sumOf { fields(view.getChildAt(it)) }
+                else -> 0
+            }
+            assertTrue(root.childCount > 0); assertEquals(0,fields(root))
+            assertEquals(before,snapshot())
+        } finally { controller.destroy() }
         assertEquals(before,snapshot())
     }
 

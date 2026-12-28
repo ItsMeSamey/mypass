@@ -91,11 +91,17 @@ internal class LoginSession private constructor(context: Context, private val pr
         }
     }
 
-    fun unlock(password: CharArray, create: Boolean, account: String? = null): List<LoginRow> = try {
-        reader = start().inputStream.bufferedReader()
-        rows(JSONObject().put("op", if (create) "create" else "unlock").put("password", String(password))
-            .put("account", account.orEmpty()))
-    } finally { password.fill('\u0000') }
+    fun unlock(password: CharArray, create: Boolean, account: String? = null): List<LoginRow> {
+        val result = try {
+            reader = start().inputStream.bufferedReader()
+            rows(JSONObject().put("op", if (create) "create" else "unlock").put("password", String(password))
+                .put("account", account.orEmpty()))
+        } finally { password.fill('\u0000') }
+        // Only an actual successful authenticated default personal-vault
+        // helper reply records prior existence; diagnostic vaults never do.
+        if (probe == null) PersonalVaultReceipt.afterAuthenticatedOpen(app)
+        return result
+    }
 
     private fun <T> loginRequest(command: JSONObject, decode: (JSONArray) -> T): T {
         val owner = checkNotNull(resources.current())

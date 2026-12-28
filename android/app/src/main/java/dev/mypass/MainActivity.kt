@@ -616,7 +616,8 @@ class MainActivity : Activity() {
     }
 
     private fun entryPolicy(exists: Boolean): VaultEntry = vaultEntry(exists, !exists && runCatching {
-        biometrics.knownVaultPolicy || screenSession.knownVaultPolicy || syncPolicyKnown()
+        PersonalVaultReceipt.known(applicationContext) || biometrics.knownVaultPolicy ||
+            screenSession.knownVaultPolicy || syncPolicyKnown() || NativePins(applicationContext).knownVaultPolicy
     }.getOrDefault(true))
 
     private fun recoveryRequired() {
