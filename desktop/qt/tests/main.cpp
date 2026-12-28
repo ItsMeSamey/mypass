@@ -272,9 +272,11 @@ int main(int argc, char **argv) {
   std::fprintf(stderr, "MYPASS linked onboarding: %s\n", onboarding ? "PASS" : "FAIL");
   const bool seedOverflow = mp::seedOverflowTest();
   std::fprintf(stderr, "MYPASS seed overflow: %s\n", seedOverflow ? "PASS" : "FAIL");
+  const bool codeReceipt = mp::totpReceiptWindowTest();
+  std::fprintf(stderr, "MYPASS code receipt: %s\n", codeReceipt ? "PASS" : "FAIL");
   const bool codeClipboard = mp::totpClipboardTimerTest();
   std::fprintf(stderr, "MYPASS code clipboard: %s\n", codeClipboard ? "PASS" : "FAIL");
   const bool totp = mp::totpProductTest(temp.path());
   std::fprintf(stderr, "MYPASS linked authenticator: %s\n", totp ? "PASS" : "FAIL");
-  return core && ui && identity && onboarding && seedOverflow && codeClipboard && totp ? 0 : 1;
+  return core && ui && identity && onboarding && seedOverflow && codeReceipt && codeClipboard && totp ? 0 : 1;
 }

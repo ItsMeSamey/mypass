@@ -1,5 +1,6 @@
 #pragma once
 #include <QByteArray>
+#include <QDateTime>
 #include <QList>
 #include <QStringDecoder>
 #include <QThread>
@@ -11,9 +12,15 @@
 #include <functional>
 #include <mypass_local_v2.h>
 #include <utility>
+#include <time.h>
 namespace mp {
 static_assert(MYPASS_LOCAL_ABI_MAJOR == 2 && MYPASS_LOCAL_HEADER_BYTES == 59);
 using Id = std::array<uint8_t, 16>;
+inline qint64 bootMs() {
+  timespec t{};
+  if (clock_gettime(CLOCK_BOOTTIME, &t)) return -1;
+  return qint64(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
+}
 inline Id token() {
   const auto raw = QUuid::createUuid().toRfc4122();
   Id result{};
@@ -49,6 +56,8 @@ struct Answer {
   bool definitelyNotCommitted = false;
   Id durable{}, target{}, queried{}, readItem{}, readRevision{}, verifiedOrigin{};
   quint64 deadline = 0;
+  // TOTP only: anchor at successful native disclosure, not queued UI receipt.
+  qint64 totpWallAtCopy = -1, totpBootAtCopy = -1;
   Buffer payload;
 };
 struct Ref {
@@ -351,6 +360,10 @@ public:
     reply.bytes.resize(qsizetype(l.length));
     const int copied = mypass_local_v2_reply_copy(
         l.id.data(), reinterpret_cast<uint8_t *>(reply.bytes.data()), l.length);
+    if (op == MYPASS_TOTP_CODE && copied == MYPASS_OK) {
+      a.totpBootAtCopy = bootMs();
+      a.totpWallAtCopy = QDateTime::currentMSecsSinceEpoch();
+    }
     const int freed = l.release();
     if (freed != MYPASS_OK) {
       poisoned = true;

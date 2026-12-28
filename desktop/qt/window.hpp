@@ -254,24 +254,36 @@ inline bool encodeTotp(Buffer &out, const QString &title, const QString &issuer,
   }
   return true;
 }
-struct TotpCode {
+struct TotpWindow {
   quint64 start=0,end=0;
+  qint64 wallAtCopy=-1, bootAtCopy=-1;
+  bool valid() const {
+    return end>start && end-start<=300 && start%(end-start)==0 &&
+           end<=quint64(std::numeric_limits<qint64>::max()/1000);
+  }
+  // Absolute time, original lifetime and suspend-aware elapsed time must
+  // all still agree. Neither a queued callback nor a rollback renews it.
+  int remaining(qint64 wall,qint64 boot) const {
+    if (!valid() || wallAtCopy<0 || bootAtCopy<0 ||
+        wall<wallAtCopy || boot<bootAtCopy) return 0;
+    const auto first=qint64(start*1000), last=qint64(end*1000);
+    if (wallAtCopy<first || wallAtCopy>=last || wall>=last) return 0;
+    const auto lifetime=last-wallAtCopy, elapsed=boot-bootAtCopy;
+    if (elapsed>=lifetime) return 0;
+    return int(qMin(last-wall,lifetime-elapsed));
+  }
+  int remaining() const { return remaining(QDateTime::currentMSecsSinceEpoch(),bootMs()); }
+};
+struct TotpCode {
+  TotpWindow window;
   QString digits;
   ~TotpCode() { wipeText(digits); }
-  int remaining(qint64 now) const {
-    if (now < 0 || end <= start || end-start > 300 ||
-        end > quint64(std::numeric_limits<qint64>::max()/1000)) return 0;
-    const auto n = quint64(now);
-    if (n < start*1000 || n >= end*1000) return 0;
-    return int(end*1000-n);
-  }
   bool decode(const QByteArray &b) {
     if (b.size()!=23 && b.size()!=25) return false;
-    start=qFromLittleEndian<quint64>(b.constData());
-    end=qFromLittleEndian<quint64>(b.constData()+8);
+    window.start=qFromLittleEndian<quint64>(b.constData());
+    window.end=qFromLittleEndian<quint64>(b.constData()+8);
     const int n=quint8(b[16]);
-    if ((n!=6 && n!=8) || b.size()!=17+n || end<=start ||
-        end-start>300 || start%(end-start)!=0) return false;
+    if ((n!=6 && n!=8) || b.size()!=17+n || !window.valid()) return false;
     for (int j=0;j<n;++j) if (b[17+j]<'0'||b[17+j]>'9') return false;
     digits=QString::fromLatin1(b.constData()+17,n);
     return true;
@@ -402,17 +414,29 @@ inline bool ownsCopyLease(bool owns, const QByteArray &expected,
 class ClipboardLease final : public QObject {
   QTimer timer;
   QByteArray marker;
+  std::optional<TotpWindow> otp;
+  qint64 otpUntil=-1;
 #ifdef MYPASS_TEST_HARNESS
   bool fixtureOffscreenOwner=false;
   QPointer<QMimeData> fixturePublished;
 #endif
   ClipboardLease() : QObject(qApp) {
     timer.setSingleShot(true);
-    connect(&timer,&QTimer::timeout,this,[this]{ expire(); });
+    connect(&timer,&QTimer::timeout,this,[this]{ tick(); });
     connect(qApp,&QCoreApplication::aboutToQuit,this,[this]{ expire(); });
   }
+  void tick() {
+    if (otp) {
+      const auto now=bootMs();
+      const auto left=qMin(qint64(otp->remaining(QDateTime::currentMSecsSinceEpoch(),now)),
+                           now<0 ? qint64(0) : otpUntil-now);
+      // Only our short-lived authenticator tag needs wall-clock checks.
+      if (left>0) { timer.start(int(qMin(qint64(250),left))); return; }
+    }
+    expire();
+  }
   void expire() {
-    timer.stop();
+    timer.stop(); otp.reset(); otpUntil=-1;
     if (marker.isEmpty()) return;
     auto *c = QApplication::clipboard();
     const auto *m = c->mimeData(QClipboard::Clipboard);
@@ -432,6 +456,34 @@ class ClipboardLease final : public QObject {
     fixturePublished.clear();
 #endif
   }
+  bool publishOwned(const QString &password, int duration,
+                    std::optional<TotpWindow> window, qint64 copyBoot) {
+    if (duration <= 0) return false;
+    QElapsedTimer publishing; publishing.start();
+    const auto nextMarker=QUuid::createUuid().toRfc4122();
+    auto mime=std::make_unique<QMimeData>();
+    mime->setText(password);
+    mime->setData("application/x-mypass-copy-lease",nextMarker);
+    const auto cap=qMin(30000,duration);
+    if (window) {
+      const auto now=bootMs();
+      // Recheck after preparing the MIME object, before replacing any
+      // clipboard ownership or retiring the previous tag.
+      if (!window->remaining(QDateTime::currentMSecsSinceEpoch(),now) ||
+          now<copyBoot || now-copyBoot>=cap) return false;
+    }
+    otp=window;
+    otpUntil=otp ? copyBoot+cap : -1;
+    marker=nextMarker;
+#ifdef MYPASS_TEST_HARNESS
+    if(fixtureOffscreenOwner&&QApplication::platformName()=="offscreen")fixturePublished=mime.get();
+#endif
+    QApplication::clipboard()->setMimeData(mime.release(),QClipboard::Clipboard);
+    if (otp) { tick(); return true; }
+    const auto left=qint64(cap)-publishing.elapsed();
+    if(left<=0)expire();else timer.start(int(left));
+    return true;
+  }
 public:
   static ClipboardLease &instance() {
     static auto *owner = new ClipboardLease;
@@ -442,19 +494,14 @@ public:
   void fixtureUseOffscreenOwnership(bool active) { fixtureOffscreenOwner=active; }
   bool fixturePending() const {return !marker.isEmpty();}
 #endif
+  bool publishCode(const QString &digits, const TotpWindow &window) {
+    const auto now=bootMs();
+    const int left=window.remaining(QDateTime::currentMSecsSinceEpoch(),now);
+    // An expired queued callback must not touch a newer clipboard owner.
+    return left>0 && publishOwned(digits,left,window,now);
+  }
   void publish(const QString &password, int duration = 30000) {
-    if (duration <= 0) return;
-    QElapsedTimer publishing; publishing.start();
-    marker = QUuid::createUuid().toRfc4122();
-    auto *mime = new QMimeData;
-    mime->setText(password);
-    mime->setData("application/x-mypass-copy-lease",marker);
-#ifdef MYPASS_TEST_HARNESS
-    if(fixtureOffscreenOwner&&QApplication::platformName()=="offscreen")fixturePublished=mime;
-#endif
-    QApplication::clipboard()->setMimeData(mime,QClipboard::Clipboard);
-    const auto left=qint64(qMin(30000,duration))-publishing.elapsed();
-    if(left<=0)expire();else timer.start(int(left));
+    publishOwned(password,duration,std::nullopt,-1);
   }
 };
 inline QString withRetirementWarning(QString current, const QString &warning) {
@@ -477,11 +524,6 @@ class Window final : public QWidget {
   bool keep = false;
   static constexpr int hourMs = 60 * 60 * 1000;
   qint64 lockAt = 0, renewedAt = -60000;
-  static qint64 bootMs() {
-    timespec t{};
-    if (clock_gettime(CLOCK_BOOTTIME, &t)) return -1;
-    return qint64(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
-  }
   void refreshIdle(qint64 now) {
     if (keep) { idle.stop(); return; }
     if (now >= 0 && now - renewedAt >= 30000) {
@@ -538,9 +580,8 @@ class Window final : public QWidget {
     if (retired && !saved) sessionWarning += " Settings could not be saved.";
     status.setText(sessionWarning);
   }
-  QElapsedTimer codeElapsed;
-  quint64 codeStart=0, codeEnd=0, revealEpoch=0, codeIntentEpoch=0;
-  int codeLifetime=0;
+  TotpWindow codeWindow;
+  quint64 revealEpoch=0, codeIntentEpoch=0;
   std::atomic_bool stop{false};
   quint64 generation = 0;
   bool active = false, busy = false, created = false, opened = false,
@@ -662,14 +703,12 @@ class Window final : public QWidget {
     revealed.clear();
     revealed.hide(); masked.show();
     revealLease.clear();
-    codeTimer.stop(); codeStart=codeEnd=0; codeLifetime=0;
+    codeTimer.stop(); codeWindow={};
     codeTime.clear(); codeTime.hide();
   }
   void updateCodeTime() {
-    if (!codeEnd || !isActiveWindow() || !active || busy || stop) { hideReveal(); return; }
-    TotpCode code; code.start=codeStart; code.end=codeEnd;
-    const int left=qMin(code.remaining(QDateTime::currentMSecsSinceEpoch()),
-                        qMax(0,codeLifetime-int(codeElapsed.elapsed())));
+    if (!codeWindow.end || !isActiveWindow() || !active || busy || stop) { hideReveal(); return; }
+    const int left=codeWindow.remaining();
     if (left<=0) { hideReveal(); status.setText("Code expired. Show a new code."); return; }
     codeTime.setText(QString("%1 s").arg((left+999)/1000));
     codeTime.show();
@@ -1547,13 +1586,13 @@ class Window final : public QWidget {
       if(codeIntentEpoch!=revealEpoch||!selectedRef(expected)||!isActiveWindow()||rows.at(index()).kind!=5){
         hideReveal();return;
       }
-      const int left=code.remaining(QDateTime::currentMSecsSinceEpoch());
-      if(!left){status.setText("Code expired. Show or copy a new code.");return;}
+      code.window.wallAtCopy=a.totpWallAtCopy; code.window.bootAtCopy=a.totpBootAtCopy;
+      if(!code.window.remaining()){status.setText("Code expired. Show or copy a new code.");return;}
       if(intent==ReadIntent::Copy){
-        ClipboardLease::instance().publish(code.digits,left);
-        copied(copyCode);
+        if(ClipboardLease::instance().publishCode(code.digits,code.window)) copied(copyCode);
+        else status.setText("Code expired. Show or copy a new code.");
       }else if(intent==ReadIntent::View){
-        codeStart=code.start;codeEnd=code.end;codeLifetime=left;codeElapsed.start();
+        codeWindow=code.window;
         revealed.setText(code.digits);revealed.show();updateCodeTime();
       }
       return;
@@ -2556,6 +2595,26 @@ public:
   Ref fixtureSelected() const {
     const auto i = index();
     return i >= 0 && i < rows.size() ? rows.at(i).ref : Ref{};
+  }
+  // Only the isolated linked fixture supplies literal delayed replies. The
+  // real native request remains exercised separately by the product test.
+  void fixtureReceiveTotp(bool clipboard, const TotpWindow &window, QByteArray digits) {
+    const Ref selected=fixtureSelected();
+    if (!selectedRef(selected) || rows.at(index()).kind!=5) return;
+    hideReveal();
+    intent=clipboard ? ReadIntent::Copy : ReadIntent::View;
+    codeIntentEpoch=revealEpoch;
+    Answer a;
+    a.status=MYPASS_OK; a.deadline=mypass_local_v2_now_ms()+60000;
+    a.readItem=selected.id; a.readRevision=selected.revision;
+    a.totpWallAtCopy=window.wallAtCopy; a.totpBootAtCopy=window.bootAtCopy;
+    a.payload.bytes.resize(17);
+    qToLittleEndian<quint64>(window.start,a.payload.bytes.data());
+    qToLittleEndian<quint64>(window.end,a.payload.bytes.data()+8);
+    a.payload.bytes[16]=char(digits.size());
+    a.payload.bytes.append(digits);
+    wipe(digits);
+    receive(MYPASS_TOTP_CODE,a);
   }
   void fixtureReplace(const Ref &expected, QByteArray data) {
     if (!selectedRef(expected)) {

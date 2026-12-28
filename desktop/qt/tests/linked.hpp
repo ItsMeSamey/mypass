@@ -845,6 +845,36 @@ inline bool seedOverflowTest() {
   clipboard->clear(QClipboard::Clipboard);
   return true;
 }
+inline bool totpReceiptWindowTest() {
+  const TotpWindow w{120,150,145000,10000};
+  CHECK(w.valid()&&w.remaining(145000,10000)==5000);
+  CHECK(w.remaining(146000,11000)==4000);
+  CHECK(w.remaining(145000,14999)==1&&w.remaining(145000,15000)==0);
+  CHECK(w.remaining(144999,10001)==0&&w.remaining(150000,10001)==0);
+  CHECK(w.remaining(145000,9999)==0&&w.remaining(-1,10000)==0);
+  const TotpWindow before{120,150,119999,10000}, after{120,150,150000,10000};
+  CHECK(before.remaining(145000,10001)==0&&after.remaining(150000,10001)==0);
+  const TotpWindow period{600,900,600000,10}, malformed{601,901,601000,10};
+  const TotpWindow tooLong{0,301,100,10}, overflow{0,std::numeric_limits<quint64>::max(),100,10};
+  CHECK(period.remaining(600000,10)==300000&&period.remaining(600000,300010)==0);
+  CHECK(!malformed.valid()&&!tooLong.valid()&&!overflow.valid());
+  const TotpWindow one{12,13,12000,10};
+  CHECK(one.remaining(12999,1009)==1&&one.remaining(13000,1010)==0);
+  return true;
+}
+inline TotpWindow fixtureCodeWindow() {
+  // Select a valid, comfortably open literal period without touching any
+  // clock setting or opening a real account. All periods are accepted by core.
+  const auto wall=QDateTime::currentMSecsSinceEpoch(), boot=bootMs();
+  const auto sec=quint64(wall/1000);
+  for (quint64 period=300;period>=3;--period) {
+    const auto first=sec/period*period;
+    TotpWindow w{first,first+period,wall,boot};
+    const auto left=w.remaining(wall,boot);
+    if (left>2000 && boot>left) return w;
+  }
+  return {};
+}
 inline bool totpClipboardTimerTest() {
   CHECK(QApplication::platformName()=="offscreen");
   auto &lease=ClipboardLease::instance();
@@ -866,6 +896,25 @@ inline bool totpClipboardTimerTest() {
   clipboard->setText("synthetic external replacement",QClipboard::Clipboard);
   CHECK(wait());
   CHECK(clipboard->text(QClipboard::Clipboard)=="synthetic external replacement");
+  auto anchored=fixtureCodeWindow();
+  CHECK(anchored.valid());
+  const auto original=anchored.remaining(anchored.wallAtCopy,anchored.bootAtCopy);
+  CHECK(anchored.bootAtCopy>original);
+  anchored.bootAtCopy-=original;
+  CHECK(!lease.publishCode("345678",anchored));
+  CHECK(clipboard->text(QClipboard::Clipboard)=="synthetic external replacement");
+  anchored.bootAtCopy+=300;
+  CHECK(lease.publishCode("345678",anchored));
+  CHECK(clipboard->text(QClipboard::Clipboard)=="345678"&&lease.fixturePending());
+  CHECK(wait()&&clipboard->text(QClipboard::Clipboard).isEmpty());
+  auto fresh=fixtureCodeWindow();
+  CHECK(fresh.valid());
+  const auto life=fresh.remaining(fresh.wallAtCopy,fresh.bootAtCopy);
+  CHECK(fresh.bootAtCopy>life);
+  fresh.bootAtCopy-=life-300;
+  CHECK(lease.publishCode("876543",fresh));
+  clipboard->setText("newer synthetic owner",QClipboard::Clipboard);
+  CHECK(wait()&&clipboard->text(QClipboard::Clipboard)=="newer synthetic owner");
   lease.fixtureUseOffscreenOwnership(false);
   clipboard->clear(QClipboard::Clipboard);
   return true;
@@ -950,6 +999,29 @@ inline bool totpProductTest(const QString &root) {
     const auto *mime=clipboard->mimeData(QClipboard::Clipboard);
     CHECK(mime&&mime->hasFormat("application/x-mypass-copy-lease")&&mime->text().size()==6);
     for(QChar c:mime->text())CHECK(c.unicode()>='0'&&c.unicode()<='9');
+    ClipboardLease::instance().fixtureExpire();
+    CHECK(clipboard->text(QClipboard::Clipboard).isEmpty());
+    // Actual receive() is exercised with a literal delayed worker reply.
+    // The preceding Show/Copy buttons independently tested the real native path.
+    auto literal=fixtureCodeWindow();
+    CHECK(literal.valid());
+    const auto life=literal.remaining(literal.wallAtCopy,literal.bootAtCopy);
+    CHECK(literal.bootAtCopy>life);
+    auto stale=literal; stale.bootAtCopy-=life;
+    clipboard->setText("external literal sentinel",QClipboard::Clipboard);
+    w.fixtureReceiveTotp(false,stale,"112233");
+    CHECK(shown->text().isEmpty()&&expiry->text().isEmpty());
+    w.fixtureReceiveTotp(true,stale,"112233");
+    CHECK(clipboard->text(QClipboard::Clipboard)=="external literal sentinel");
+    auto rollback=literal; rollback.wallAtCopy=qint64(rollback.end*1000)-1;
+    w.fixtureReceiveTotp(false,rollback,"445566");
+    CHECK(shown->text().isEmpty()&&expiry->text().isEmpty());
+    w.fixtureReceiveTotp(true,rollback,"445566");
+    CHECK(clipboard->text(QClipboard::Clipboard)=="external literal sentinel");
+    w.fixtureReceiveTotp(false,literal,"778899");
+    CHECK(shown->text()=="778899"&&expiry->isVisible());
+    w.fixtureReceiveTotp(true,literal,"778899");
+    CHECK(clipboard->text(QClipboard::Clipboard)=="778899"&&ClipboardLease::instance().fixturePending());
     ClipboardLease::instance().fixtureExpire();
     CHECK(clipboard->text(QClipboard::Clipboard).isEmpty());
     ClipboardLease::instance().fixtureUseOffscreenOwnership(false);
