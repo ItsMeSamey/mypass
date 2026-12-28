@@ -178,7 +178,7 @@ inline bool onboardingTest(const QString &root) {
       ONBOARD_CHECK(!settings->isVisible() && enter(w,false));
       ONBOARD_CHECK(wait([&]{return w->settled() && checked.size() == 6;}));
       sync->trigger();
-      ONBOARD_CHECK(!sync->isChecked() && w->message().isEmpty());
+      ONBOARD_CHECK(wait([&]{return w->settled();}) && !sync->isChecked() && w->message().isEmpty());
     }
     ONBOARD_CHECK(helper("centeral-passwords", "echo invalid") && denied());
 
@@ -253,6 +253,109 @@ inline bool onboardingTest(const QString &root) {
   return true;
 }
 #undef ONBOARD_CHECK
+#define LINK_CHECK(expr) do { if (!(expr)) { \
+  qCritical() << "Link policy check failed at" << __LINE__ << #expr; return false; \
+} } while(false)
+inline bool linkPolicyWindowTest(const QString &root) {
+  const auto data=root+"/link-policy-data";
+  LINK_CHECK(QDir().mkdir(data) && chmod(QFile::encodeName(data).constData(),0700)==0);
+  LINK_CHECK(qputenv("XDG_DATA_HOME",QFile::encodeName(data)));
+  const QByteArray pass="owned synthetic link vault fixture";
+  const QByteArray account(64,'a');
+  auto create=[&](const QByteArray &slot,Id &origin) {
+    VaultDir location(slot);Id prior{};PendingWrite pending{};
+    if (!location.prepare(true,prior,pending)) return false;
+    Session core;
+    if (core.open(location.path())!=MYPASS_OK) return false;
+    core.beforeWrite=[&](int op,Id id,Id item){ return location.reserve({op,id,item}); };
+    const auto made=core.call(MYPASS_CREATE,pass);
+    core.beforeWrite={};
+    if (made.status!=MYPASS_COMMITTED) return false;
+    origin=made.durable;
+    return origin!=Id{} && location.check(false) && core.lock()==MYPASS_OK && core.close()==MYPASS_OK;
+  };
+  Id personal{},work{},third{};
+  const QByteArray thirdName="vault-0123456789abcdef0123456789abcdef";
+  LINK_CHECK(create("personal",personal) && create("work",work) && create(thirdName,third));
+  const auto linkRoot=data+"/mypass/";
+  auto write=[&](const QString &path,const QByteArray &body) {
+    QFile f(path);return f.open(QIODevice::WriteOnly|QIODevice::NewOnly) &&
+      f.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner) && f.write(body)==body.size();
+  };
+  auto marker=[&](Id origin) {return QByteArray(reinterpret_cast<const char*>(origin.data()),16)+account;};
+  const auto firstMarker=linkRoot+"personal/centeral",secondMarker=linkRoot+"work/centeral";
+  // Model exact already-existing legacy same-account configuration, not a
+  // successful call to the new admission path.
+  LINK_CHECK(write(firstMarker,marker(personal)) && write(secondMarker,marker(work)));
+  auto bytes=[&](const QString &path){QFile f(path);return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray{};};
+  const auto helper=root+"/link-policy-helper";
+  LINK_CHECK(QDir().mkdir(helper));
+  QFile fake(helper+"/centeral-passwords");
+  const QByteArray script="#!/bin/sh\necho x >> \"$XDG_DATA_HOME/../link-policy-called\"\necho "+account+"\n";
+  LINK_CHECK(fake.open(QIODevice::WriteOnly|QIODevice::NewOnly) && fchmod(fake.handle(),0700)==0 && fake.write(script)==script.size());
+  fake.close();
+  QFileInfo called(root+"/link-policy-called");called.setCaching(false);
+  auto wait=[&](auto predicate) {
+    QElapsedTimer t;t.start();do{QCoreApplication::processEvents();QThread::msleep(2);}while(!predicate()&&t.elapsed()<20000);
+    return predicate();
+  };
+  auto quiet=[&](int ms){QElapsedTimer t;t.start();return wait([&]{return t.elapsed()>=ms;});};
+  auto enter=[&](Window &window) {
+    window.show();QApplication::setActiveWindow(&window);QCoreApplication::processEvents();
+    auto *pw=window.findChild<QLineEdit*>("password");auto *enter=window.findChild<QPushButton*>("enter");
+    if (!pw || !enter) return false;
+    pw->setText(QString::fromLatin1(pass));enter->click();
+    return wait([&]{return window.settled();}) && !pw->isVisible();
+  };
+  {
+    Window w(std::make_unique<VaultDir>("personal"),false,personal);w.fixtureHelperDir(helper);
+    LINK_CHECK(enter(w));
+    auto *sync=w.findChild<QAction*>("syncPasswords");auto *add=w.findChild<QPushButton*>("new");
+    auto *tree=w.findChild<QTreeWidget*>();
+    LINK_CHECK(sync&&add&&tree&&sync->isChecked()&&sync->isEnabled()&&add->isEnabled()&&
+               w.message().contains("more than one vault")&&quiet(650)&&!called.exists());
+    LINK_CHECK(bytes(firstMarker)==marker(personal)&&bytes(secondMarker)==marker(work));
+    // The actual local actor still creates an ordinary note while sync is
+    // blocked. No fake provider is called and no linked data is touched.
+    QTimer::singleShot(0,&w,[&]{
+      auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+      if (!dialog) return;
+      auto *title=dialog->findChild<QLineEdit*>();auto *body=dialog->findChild<QPlainTextEdit*>();
+      if(!title||!body){dialog->reject();return;}
+      title->setText("Local only fixture");body->setPlainText("synthetic note");dialog->accept();
+    });
+    add->click();LINK_CHECK(wait([&]{return w.settled();})&&tree->topLevelItemCount()==1&&add->isEnabled()&&!called.exists());
+    sync->trigger();LINK_CHECK(wait([&]{return w.settled();})&&!sync->isChecked()&&sync->isEnabled()&&
+      !QFile::exists(firstMarker)&&bytes(secondMarker)==marker(work)&&!called.exists());
+    // Explicit new link attempts may identify the account; confirming the
+    // already-owned same account is denied before any marker or sync.
+    sync->trigger();
+    LINK_CHECK(wait([&]{return QApplication::activeModalWidget() || w.settled();}));
+    auto *box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+    LINK_CHECK(box&&box->text().contains(QString::fromLatin1(account)));
+    box->button(QMessageBox::Yes)->click();
+    LINK_CHECK(wait([&]{return w.settled();})&&!sync->isChecked()&&add->isEnabled()&&tree->topLevelItemCount()==1&&
+      w.message().contains("already linked")&&!QFile::exists(firstMarker)&&bytes(secondMarker)==marker(work)&&called.size()==2);
+    LINK_CHECK(quiet(650)&&called.size()==2);
+  }
+  // A malformed marker elsewhere must not be interpreted as absence.
+  const auto damaged=linkRoot+QString::fromLatin1(thirdName)+"/centeral";
+  LINK_CHECK(write(damaged,"owned invalid marker"));
+  {
+    local::Fd lock(open(QFile::encodeName(linkRoot.chopped(1)).constData(),O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NOFOLLOW));
+    LINK_CHECK(lock.get()>=0&&flock(lock.get(),LOCK_EX|LOCK_NB)==0);
+    Window w(std::make_unique<VaultDir>("work"),false,work);w.fixtureHelperDir(helper);
+    LINK_CHECK(enter(w));auto *sync=w.findChild<QAction*>("syncPasswords");auto *add=w.findChild<QPushButton*>("new");
+    LINK_CHECK(sync&&add&&sync->isChecked()&&!sync->isEnabled()&&add->isEnabled()&&w.message().contains("Sync link is busy")&&called.size()==2);
+    LINK_CHECK(flock(lock.get(),LOCK_UN)==0);
+    w.deactivate();LINK_CHECK(wait([&]{return w.canSwitch();})&&enter(w));
+    LINK_CHECK(sync->isChecked()&&sync->isEnabled()&&add->isEnabled()&&w.message().contains("could not be verified")&&quiet(650)&&called.size()==2);
+    LINK_CHECK(bytes(secondMarker)==marker(work)&&bytes(damaged)=="owned invalid marker");
+  }
+  qInfo()<<"PASS ambiguous, duplicate, unavailable and corrupt links preserve local actor and exact markers; no provider call for blocked links";
+  return true;
+}
+#undef LINK_CHECK
 }
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
@@ -262,6 +365,11 @@ int main(int argc, char **argv) {
   QTemporaryDir temp(QDir::tempPath() + "/mypass-qt-XXXXXX");
   if (!temp.isValid())
     return 2;
+  if (app.arguments().contains("--link-policy")) {
+    const bool linked=mp::linkPolicyWindowTest(temp.path());
+    std::fprintf(stderr,"MYPASS link policy: %s\n",linked?"PASS":"FAIL");
+    return linked?0:1;
+  }
   const bool core = mp::coreTest(temp.filePath("fixture.mypass").toUtf8());
   std::fprintf(stderr, "MYPASS linked core: %s\n", core ? "PASS" : "FAIL");
   const bool ui = mp::productPathTest(temp.path());
@@ -282,5 +390,7 @@ int main(int argc, char **argv) {
   std::fprintf(stderr, "MYPASS code clipboard: %s\n", codeClipboard ? "PASS" : "FAIL");
   const bool totp = mp::totpProductTest(temp.path());
   std::fprintf(stderr, "MYPASS linked authenticator: %s\n", totp ? "PASS" : "FAIL");
-  return core && ui && identity && onboarding && seedOverflow && codeReceipt && codeClipboard && totp ? 0 : 1;
+  const bool linkPolicy=mp::linkPolicyWindowTest(temp.path());
+  std::fprintf(stderr,"MYPASS link policy: %s\n",linkPolicy?"PASS":"FAIL");
+  return core && ui && identity && onboarding && seedOverflow && codeReceipt && codeClipboard && totp && linkPolicy ? 0 : 1;
 }

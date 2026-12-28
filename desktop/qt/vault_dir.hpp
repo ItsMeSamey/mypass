@@ -1,13 +1,27 @@
 #pragma once
 #include "session.hpp"
 #include <cerrno>
+#include <dirent.h>
+#include <memory>
+#include <functional>
+#include <optional>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <linux/fs.h>
 #include <unistd.h>
 
 namespace mp {
 enum class Presence { Absent, Existing, Unsafe };
+// This is local marker/ownership evidence only; never proof of a Central
+// account, provider grant, device roster or network authorization.
+enum class LinkState { Unlinked, Linked, Ambiguous, Unsafe, Unavailable };
+enum class LinkMutation { Applied, Duplicate, Unsafe, Unavailable, Uncertain, Canceled };
+struct LinkObservation {
+  LinkState state = LinkState::Unsafe; QByteArray account;
+  dev_t device{}; ino_t inode{}; // exact local marker identity, never an authority token
+};
 struct PendingWrite {
   int op = 0;
   Id id{}, target{};
@@ -89,7 +103,7 @@ class VaultDir {
   local::Fd pinned, coordinator;
   static constexpr auto guardName = "desktop-owner.lock";
   static constexpr auto file = "vault.mypass";
-  Presence walk(local::Fd &fd, bool create) const {
+  Presence walkRoot(local::Fd &fd, bool create) const {
     if (base.isEmpty() || !base.startsWith('/') || base.contains('\0') ||
         base.size() > 4000 || !base.isValidUtf8() ||
         !validSlot(slot) || getuid() != geteuid() ||
@@ -110,10 +124,26 @@ class VaultDir {
     struct stat root{};
     if (fstat(fd.get(), &root) != 0 || root.st_uid != geteuid())
       return Presence::Unsafe;
-    auto state = local::descend(fd, "mypass", create, true);
-    if (state != Presence::Existing)
-      return state;
-    return local::descend(fd, slot, create, true);
+    return local::descend(fd, "mypass", create, true);
+  }
+  Presence walk(local::Fd &fd, bool create) const {
+    const auto state=walkRoot(fd,create);
+    if (state != Presence::Existing) return state;
+    return local::descend(fd,slot,create,true);
+  }
+  static bool sameFd(int a,int b) {
+    struct stat x{},y{};
+    return fstat(a,&x)==0 && fstat(b,&y)==0 && x.st_dev==y.st_dev && x.st_ino==y.st_ino;
+  }
+  bool currentRoot(const local::Fd &root) const {
+    local::Fd current;
+    return walkRoot(current,false)==Presence::Existing && sameFd(root.get(),current.get());
+  }
+  static local::Fd slotAt(const local::Fd &root,const QByteArray &name) {
+    local::Fd fd(openat(root.get(),name.constData(),O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NOFOLLOW));
+    struct stat st{};
+    if (fd.get()<0 || fstat(fd.get(),&st) || !local::trusted(st,true)) return local::Fd();
+    return fd;
   }
   bool same(int fd) const {
     struct stat a{}, b{};
@@ -129,8 +159,8 @@ class VaultDir {
            local::regular(named) && named.st_size == 0 &&
            opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
   }
-  bool readRecord(const char *name, PendingWrite &out) const {
-    local::Fd fd(openat(pinned.get(), name,
+  static bool readRecordAt(int parent,const char *name, PendingWrite &out) {
+    local::Fd fd(openat(parent, name,
                         O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     struct stat st{};
     if (fd.get() < 0 || fstat(fd.get(), &st) || !local::regular(st) ||
@@ -149,6 +179,71 @@ class VaultDir {
            out.target != Id{};
   }
 
+  bool readRecord(const char *name,PendingWrite &out) const { return readRecordAt(pinned.get(),name,out); }
+  static LinkObservation markerAt(int parent,Id expected = {}) {
+    struct stat named{},opened{};
+    if (fstatat(parent,"centeral",&named,AT_SYMLINK_NOFOLLOW)<0)
+      return {errno==ENOENT ? LinkState::Unlinked : LinkState::Unsafe,{}};
+    if (!local::regular(named) || named.st_size!=80) return {LinkState::Unsafe,{}};
+    local::Fd fd(openat(parent,"centeral",O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
+    char data[80];
+    if (fd.get()<0 || fstat(fd.get(),&opened) || !local::regular(opened) || opened.st_size!=sizeof data ||
+        opened.st_dev!=named.st_dev || opened.st_ino!=named.st_ino ||
+        ::read(fd.get(),data,sizeof data)!=sizeof data) return {LinkState::Unsafe,{}};
+    PendingWrite origin{};
+    if (!readRecordAt(parent,"origin",origin) || origin.op!=MYPASS_CREATE || origin.id!=readId(data) ||
+        (expected!=Id{} && expected!=origin.id) || local::checkFile(parent,"vault.mypass")!=Presence::Existing)
+      return {LinkState::Unsafe,{}};
+    QByteArray account(data+16,64);
+    struct stat after{},stillNamed{};
+    if (QByteArray::fromHex(account).toHex()!=account || fstat(fd.get(),&after) ||
+        fstatat(parent,"centeral",&stillNamed,AT_SYMLINK_NOFOLLOW) ||
+        !local::regular(after) || !local::regular(stillNamed) || after.st_size!=sizeof data ||
+        after.st_dev!=opened.st_dev || after.st_ino!=opened.st_ino ||
+        stillNamed.st_dev!=opened.st_dev || stillNamed.st_ino!=opened.st_ino ||
+        after.st_mtim.tv_sec!=opened.st_mtim.tv_sec || after.st_mtim.tv_nsec!=opened.st_mtim.tv_nsec ||
+        after.st_ctim.tv_sec!=opened.st_ctim.tv_sec || after.st_ctim.tv_nsec!=opened.st_ctim.tv_nsec)
+      return {LinkState::Unsafe,{}};
+    return {LinkState::Linked,account,opened.st_dev,opened.st_ino};
+  }
+  static bool sameMarker(int parent,const char *name,const LinkObservation &marker) {
+    struct stat st{};
+    return fstatat(parent,name,&st,AT_SYMLINK_NOFOLLOW)==0 && local::regular(st) &&
+        st.st_dev==marker.device && st.st_ino==marker.inode;
+  }
+  // No named file other than this exact newly staged inode can be cleaned.
+  static bool cleanupCandidate(int parent,const char *name,const struct stat &own) {
+    struct stat named{};
+    return fstatat(parent,name,&named,AT_SYMLINK_NOFOLLOW)==0 && local::regular(named) &&
+        named.st_dev==own.st_dev && named.st_ino==own.st_ino && unlinkat(parent,name,0)==0 && fsync(parent)==0;
+  }
+  // Caller holds a short shared/exclusive flock on the trusted root. The
+  // existing registry uses this same root lock, and never acquires a slot
+  // coordinator while holding it. Enumerate bounded exact slot metadata;
+  // do not read the encrypted vault or infer a missing marker on error.
+  LinkState compareAccount(const local::Fd &root,const QByteArray &account) const {
+    const int fd=openat(root.get(),".",O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) return LinkState::Unsafe;
+    DIR *raw=fdopendir(fd);
+    if (!raw) { ::close(fd); return LinkState::Unsafe; }
+    struct DirectoryCloser { void operator()(DIR *value) const noexcept { closedir(value); } };
+    std::unique_ptr<DIR,DirectoryCloser> dir(raw);
+    size_t entries=0;
+    bool duplicate=false;
+    for (;;) {
+      errno=0;
+      const auto *entry=readdir(dir.get());
+      if (!entry) return errno ? LinkState::Unsafe : (duplicate ? LinkState::Ambiguous : LinkState::Linked);
+      if (++entries>512) return LinkState::Unsafe;
+      const QByteArray name(entry->d_name);
+      if (name==slot || !validSlot(name)) continue;
+      const auto other=slotAt(root,name);
+      if (other.get()<0) return LinkState::Unsafe;
+      const auto marker=markerAt(other.get());
+      if (marker.state==LinkState::Unsafe) return LinkState::Unsafe;
+      if (marker.state==LinkState::Linked && marker.account==account) duplicate=true;
+    }
+  }
 public:
   explicit VaultDir(QByteArray name)
       : base(qgetenv("XDG_DATA_HOME")), slot(std::move(name)) {
@@ -222,35 +317,101 @@ public:
     return state == Presence::Existing && readRecord("pending", pending) &&
            pending.op != MYPASS_CREATE;
   }
-  // Only a public account ID, bound to this vault's creation receipt.
-  QByteArray linkedAccount(Id origin) const {
-    local::Fd parent;
-    if (origin == Id{} || walk(parent, false) != Presence::Existing) return {};
-    local::Fd fd(openat(parent.get(), "centeral", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-    struct stat st{};
-    char data[80];
-    if (fd.get() < 0 || fstat(fd.get(), &st) || !local::regular(st) ||
-        st.st_size != sizeof data || ::read(fd.get(), data, sizeof data) != sizeof data ||
-        readId(data) != origin) return {};
-    QByteArray account(data+16, 64);
-    return QByteArray::fromHex(account).toHex() == account ? account : QByteArray{};
+  // Non-mutating typed local state. New UI integration must distinguish
+  // configured but blocked/unsafe from truly unlinked; no auto-disconnect.
+  LinkObservation observeLink(Id origin) const {
+    if (origin==Id{}) return {LinkState::Unsafe,{}};
+    local::Fd root;
+    if (walkRoot(root,false)!=Presence::Existing) return {LinkState::Unsafe,{}};
+    if (flock(root.get(),LOCK_SH|LOCK_NB)!=0) {
+      // A trusted exact own marker may be shown as configured while the
+      // global uniqueness lock is busy. It never admits sync or unlink.
+      const auto local=slotAt(root,slot);
+      auto known=local.get()>=0 && currentRoot(root) ? markerAt(local.get(),origin) : LinkObservation{};
+      known.state=LinkState::Unavailable;
+      return known;
+    }
+    auto current=slotAt(root,slot);
+    PendingWrite actual{};
+    if (current.get()<0 || !currentRoot(root) || !readRecordAt(current.get(),"origin",actual) ||
+        actual.op!=MYPASS_CREATE || actual.id!=origin ||
+        local::checkFile(current.get(),"vault.mypass")!=Presence::Existing)
+      return {LinkState::Unsafe,{}};
+    auto marker=markerAt(current.get(),origin);
+    const auto original=marker.state;
+    if (original==LinkState::Linked) marker.state=compareAccount(root,marker.account);
+    const auto checked=slotAt(root,slot);
+    if (!currentRoot(root) || !sameFd(current.get(),checked.get()) ||
+        (original==LinkState::Linked && !sameMarker(current.get(),"centeral",marker)) ||
+        (original==LinkState::Unlinked && local::checkFile(current.get(),"centeral")!=Presence::Absent))
+      marker.state=LinkState::Unsafe;
+    return marker;
   }
-  bool setAccount(Id origin, const QByteArray &account) {
+  // Explicit caller-requested mutation, not provider authorization. Removal
+  // must carry the exact observed own marker identity from the UI; no stale
+  // toggle can unlink a newly replaced marker, even for the same account.
+  LinkMutation changeAccount(Id origin,const QByteArray &account,
+                             std::optional<LinkObservation> removal = std::nullopt,
+                             const std::function<bool()> &live = []{return true;}) {
+    if (!live()) return LinkMutation::Canceled;
     Id actual{};
     PendingWrite pending;
-    if (!prepare(false, actual, pending) || actual != origin || pending.id != Id{}) return false;
-    if (account.isEmpty())
-      return !linkedAccount(origin).isEmpty() && !unlinkat(pinned.get(),"centeral",0) &&
-             !fsync(pinned.get());
-    if (account.size() != 64 || QByteArray::fromHex(account).toHex() != account) return false;
-    local::Fd fd(openat(pinned.get(), "centeral", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
-    if (fd.get() < 0) return false;
+    if (!prepare(false,actual,pending) || actual!=origin || pending.id!=Id{}) return LinkMutation::Unsafe;
+    local::Fd root;
+    if (walkRoot(root,false)!=Presence::Existing) return LinkMutation::Unsafe;
+    if (flock(root.get(),LOCK_EX|LOCK_NB)!=0) return LinkMutation::Unavailable;
+    if (!currentRoot(root)) return LinkMutation::Unsafe;
+    const auto current=slotAt(root,slot);
+    if (current.get()<0 || !same(current.get()) || !check(false)) return LinkMutation::Unsafe;
+    if (!live()) return LinkMutation::Canceled;
+    const auto own=markerAt(pinned.get(),origin);
+    if (account.isEmpty()) {
+      if (!removal || removal->state==LinkState::Unavailable || own.state!=LinkState::Linked ||
+          removal->account!=own.account || removal->device!=own.device || removal->inode!=own.inode ||
+          !currentRoot(root) || !check(false) || !sameMarker(pinned.get(),"centeral",own))
+        return LinkMutation::Unsafe;
+      if (!live()) return LinkMutation::Canceled;
+      if (unlinkat(pinned.get(),"centeral",0)!=0) return LinkMutation::Unsafe;
+      return fsync(pinned.get())==0 && currentRoot(root) && check(false) &&
+             local::checkFile(pinned.get(),"centeral")==Presence::Absent
+          ? LinkMutation::Applied : LinkMutation::Uncertain;
+    }
+    if (removal || account.size()!=64 || QByteArray::fromHex(account).toHex()!=account ||
+        own.state!=LinkState::Unlinked) return LinkMutation::Unsafe;
+    const auto admission=compareAccount(root,account);
+    if (admission==LinkState::Ambiguous) return LinkMutation::Duplicate;
+    if (admission!=LinkState::Linked || !currentRoot(root) || !check(false)) return LinkMutation::Unsafe;
+    if (!live()) return LinkMutation::Canceled;
+    const auto id=token();
+    if (id==Id{}) return LinkMutation::Unavailable;
+    const auto temp=QByteArray(".centeral-link-")+
+        QByteArray(reinterpret_cast<const char*>(id.data()),id.size()).toHex()+".tmp";
+    local::Fd fd(openat(pinned.get(),temp.constData(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600));
+    struct stat created{};
+    if (fd.get()<0) return LinkMutation::Unavailable;
+    if (fstat(fd.get(),&created) || !local::regular(created)) return LinkMutation::Uncertain;
     QByteArray data(reinterpret_cast<const char *>(origin.data()),16);
     data.append(account);
-    if (::write(fd.get(), data.constData(), data.size()) == data.size() &&
-        !fsync(fd.get()) && !fsync(pinned.get()) && linkedAccount(origin) == account) return true;
-    unlinkat(pinned.get(),"centeral",0);
-    return false;
+    const LinkObservation candidate{LinkState::Linked,account,created.st_dev,created.st_ino};
+    // Publish a complete durable marker without replacing any existing name.
+    // Both root and slot anchors are checked at atomic publication; only
+    // this exact owned candidate may be retired after a prepublish failure.
+    if (::write(fd.get(),data.constData(),data.size())!=data.size() || fsync(fd.get()) ||
+        !currentRoot(root) || !check(false) || !sameMarker(pinned.get(),temp.constData(),candidate)) {
+      return cleanupCandidate(pinned.get(),temp.constData(),created)
+          ? LinkMutation::Unavailable : LinkMutation::Uncertain;
+    }
+    if (!live()) return cleanupCandidate(pinned.get(),temp.constData(),created)
+        ? LinkMutation::Canceled : LinkMutation::Uncertain;
+    if (syscall(SYS_renameat2,pinned.get(),temp.constData(),pinned.get(),"centeral",RENAME_NOREPLACE)!=0)
+      return cleanupCandidate(pinned.get(),temp.constData(),created)
+          ? LinkMutation::Unavailable : LinkMutation::Uncertain;
+    // A possibly published result is never rolled back by a blind unlink.
+    if (fsync(pinned.get()) || !currentRoot(root) || !check(false)) return LinkMutation::Uncertain;
+    const auto observed=markerAt(pinned.get(),origin);
+    return observed.state==LinkState::Linked && observed.account==account &&
+        observed.device==candidate.device && observed.inode==candidate.inode
+        ? LinkMutation::Applied : LinkMutation::Uncertain;
   }
   bool reserve(const PendingWrite &w) {
     const bool creating = w.op == MYPASS_CREATE;

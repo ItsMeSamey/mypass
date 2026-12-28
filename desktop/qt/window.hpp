@@ -554,10 +554,63 @@ class Window final : public QWidget {
     return false;
   }
   QFileSystemWatcher changes;
-  QByteArray linked, incoming;
+  QByteArray linked, incoming; // linked is only the active, admitted actor account
+  LinkObservation configuredLink{LinkState::Unlinked,{}};
+  QString linkWarning;
+  struct LinkAttempt {
+    bool checked = false;
+    LinkObservation observed;
+    QByteArray effective;
+    std::optional<LinkMutation> mutation;
+  };
   bool pendingSync = false;
   bool staleItemRefresh = false;
   QString syncWarning, sessionWarning;
+  QString linkStateWarning() const {
+    switch (configuredLink.state) {
+    case LinkState::Unlinked: return {};
+    case LinkState::Linked: return linked==configuredLink.account ? QString() : QStringLiteral("Unlock to resume the existing sync link.");
+    case LinkState::Ambiguous: return QStringLiteral("This account is linked to more than one vault. Sync is paused.");
+    case LinkState::Unsafe: return QStringLiteral("Sync link could not be verified. Existing vaults are unchanged.");
+    case LinkState::Unavailable: return QStringLiteral("Sync link is busy. Unlock to check it again.");
+    }
+    return {};
+  }
+  QString linkMutationWarning(LinkMutation result) const {
+    switch (result) {
+    case LinkMutation::Applied: return linkWarning;
+    case LinkMutation::Duplicate: return QStringLiteral("This account is already linked to another vault.");
+    case LinkMutation::Unsafe: return QStringLiteral("Sync link could not be verified. Existing vaults are unchanged.");
+    case LinkMutation::Unavailable: return QStringLiteral("Could not change the sync link. Try again.");
+    case LinkMutation::Uncertain: return QStringLiteral("Sync link change could not be confirmed. Unlock to check it.");
+    case LinkMutation::Canceled: return QStringLiteral("Sync link change canceled.");
+    }
+    return {};
+  }
+  bool canUnlinkConfigured() const {
+    return configuredLink.state!=LinkState::Unavailable && !configuredLink.account.isEmpty() && configuredLink.inode!=0;
+  }
+  QString currentStatus() const {
+    if (!linkWarning.isEmpty()) return withRetirementWarning(linkWarning,sessionWarning);
+    return sessionWarning.isEmpty() ? syncWarning : sessionWarning;
+  }
+  // UI thread, after the current worker receipt only. A temporarily busy
+  // root may retain a last-known checked display, never active authority or
+  // an unlinkable inode. A blocked link stops all provider scheduling.
+  void applyLink(LinkObservation observed,const QByteArray &effective) {
+    if (observed.state==LinkState::Unavailable && observed.account.isEmpty()) {
+      observed.account=configuredLink.account;
+      observed.device=0; observed.inode=0;
+    }
+    configuredLink=std::move(observed);
+    linked=configuredLink.state==LinkState::Linked && configuredLink.account==effective ? effective : QByteArray{};
+    linkWarning=linkStateWarning();
+    if (linked.isEmpty()) {
+      pendingSync=false; syncWake.stop();
+      const auto old=changes.files()+changes.directories();
+      if (!old.isEmpty()) changes.removePaths(old);
+    }
+  }
   bool saveResumePolicy(bool resumeOn, bool stayOn) {
     QSettings preferences("ItsMeSamey","MyPass");
     preferences.setValue("resume/" + stayKey(),resumeOn);
@@ -835,7 +888,8 @@ class Window final : public QWidget {
     confirmation.setEnabled(gate && !busy && !failed);
     settings->setVisible(active && directory);
     settings->setEnabled(ready);
-    sync->setChecked(!linked.isEmpty());
+    sync->setChecked(!configuredLink.account.isEmpty());
+    sync->setEnabled(ready && (configuredLink.state==LinkState::Unlinked || canUnlinkConfigured()));
     enter.setVisible(gate);
     enter.setEnabled(gate && !busy && !failed);
     password.setEnabled(gate && !busy && !failed);
@@ -899,7 +953,7 @@ class Window final : public QWidget {
       tree.setCurrentItem(restoreItem);
     }
     if (active && !busy && !recovering()) {
-      status.setText(sessionWarning.isEmpty() ? syncWarning : sessionWarning);
+      status.setText(currentStatus());
     }
     showDetail();
     controls();
@@ -973,6 +1027,7 @@ class Window final : public QWidget {
     syncWake.stop();
     pendingSync = false;
     staleItemRefresh = false;
+    linked.clear();
     syncWarning.clear();
     busy = true;
     controls();
@@ -1815,39 +1870,66 @@ class Window final : public QWidget {
   }
   void changeSync(bool enable) {
     if (!directory || !active || busy || stop || recovering()) return;
+    const auto origin=expectedOrigin;
+    const auto ownerEpoch=generation;
     if (!enable) {
-      if (directory->setAccount(expectedOrigin, {})) {
-        linked.clear();
-        pendingSync=false;
-        syncWake.stop();
-        syncWarning.clear();
-        status.clear();
-      } else status.setText("Could not disable sync.");
-      controls();
+      if (!canUnlinkConfigured()) { controls(); return; }
+      const auto removal=configuredLink;
+      const auto prior=linked;
+      busy=true; controls();
+      QMetaObject::invokeMethod(worker,[this,origin,ownerEpoch,removal,prior] {
+        const auto result=directory->changeAccount(origin,{},removal,[this]{return !stop.load();});
+        const auto observed=result==LinkMutation::Applied ? LinkObservation{LinkState::Unlinked,{}} : directory->observeLink(origin);
+        QMetaObject::invokeMethod(this,[this,ownerEpoch,result,observed,prior] {
+          if (ownerEpoch!=generation) return;
+          busy=false;
+          applyLink(observed,result==LinkMutation::Applied ? QByteArray{} : prior);
+          if (result==LinkMutation::Applied) syncWarning.clear();
+          linkWarning=linkMutationWarning(result);
+          controls(); status.setText(currentStatus());
+        });
+      });
       return;
     }
-    busy=true;
-    controls();
-    QMetaObject::invokeMethod(worker,[this,epoch=generation] {
+    if (configuredLink.state!=LinkState::Unlinked) { controls(); return; }
+    busy=true; controls();
+    QMetaObject::invokeMethod(worker,[this,origin,ownerEpoch] {
       QString account;
-      const bool ok=identifyAccount(account);
-      QMetaObject::invokeMethod(this,[this,epoch,ok,account] {
-        if (epoch!=generation) return;
+      // Recheck local marker before launching even an identity helper.
+      const auto observed=directory->observeLink(origin);
+      const bool ok=observed.state==LinkState::Unlinked && identifyAccount(account);
+      QMetaObject::invokeMethod(this,[this,origin,ownerEpoch,ok,account,observed] {
+        if (ownerEpoch!=generation) return;
         busy=false;
-        controls();
-        if (!ok) { status.setText("Open Centeral and try again."); return; }
+        applyLink(observed,{}); controls();
+        if (!ok) {
+          status.setText(linkWarning.isEmpty()?QStringLiteral("Open Centeral and try again."):currentStatus());
+          return;
+        }
         auto box=new QMessageBox(QMessageBox::Question,"Sync with Centeral",
             "Lock and link logins and Trash to this account?\n"+account,QMessageBox::Cancel|QMessageBox::Yes,this);
         box->setAttribute(Qt::WA_DeleteOnClose);
         box->setDefaultButton(QMessageBox::Cancel);
         setVaultEditor(box);
-        connect(box,&QDialog::finished,this,[this,epoch,account](int result){
+        connect(box,&QDialog::finished,this,[this,origin,ownerEpoch,account](int result){
           setVaultEditor(nullptr);
-          if (epoch!=generation || !active || result!=QMessageBox::Yes) return;
-          if (directory->setAccount(expectedOrigin,account.toLatin1())) {
-            linked=account.toLatin1();
-            seal();
-          } else status.setText("Could not save sync settings.");
+          if (ownerEpoch!=generation || !active || result!=QMessageBox::Yes) return;
+          busy=true; controls();
+          QMetaObject::invokeMethod(worker,[this,origin,ownerEpoch,account] {
+            const auto result=directory->changeAccount(origin,account.toLatin1(),std::nullopt,[this]{return !stop.load();});
+            auto observed=directory->observeLink(origin);
+            if (result==LinkMutation::Applied && observed.state==LinkState::Unavailable && observed.account.isEmpty())
+              observed.account=account.toLatin1();
+            QMetaObject::invokeMethod(this,[this,ownerEpoch,result,observed] {
+              if (ownerEpoch!=generation) return;
+              busy=false; applyLink(observed,{});
+              linkWarning=linkMutationWarning(result);
+              controls(); status.setText(currentStatus());
+              // Linking never turns a previous local actor into a remote
+              // one; the existing explicit lock/unlock path re-admits it.
+              if (result==LinkMutation::Applied && observed.state==LinkState::Linked) seal();
+            });
+          });
         });
         box->open();
       });
@@ -1873,13 +1955,15 @@ class Window final : public QWidget {
     input->bytes = std::move(data);
     auto epoch = generation;
     const PendingWrite prior{uncertainOp, uncertain, target};
+    const QByteArray requestedLink=linked, bootstrapAccount=incoming;
     QMetaObject::invokeMethod(
         worker,
-        [this, input, op, epoch, prior] {
+        [this, input, op, epoch, prior, requestedLink, bootstrapAccount] {
           auto result = std::make_shared<Answer>();
           PendingWrite pending = prior;
-          const bool bootstrap = op == MYPASS_CREATE && !incoming.isEmpty();
-          if (bootstrap && !remoteCheck(incoming,input->bytes)) {
+          LinkAttempt linkAttempt;
+          const bool bootstrap = op == MYPASS_CREATE && !bootstrapAccount.isEmpty();
+          if (bootstrap && !remoteCheck(bootstrapAccount,input->bytes)) {
             wipe(input->bytes);
             QMetaObject::invokeMethod(this,[this,epoch]{
               if (epoch!=generation) return;
@@ -1890,16 +1974,21 @@ class Window final : public QWidget {
             });
             return;
           }
-          *result = perform(op, input->bytes, pending);
-          if (bootstrap && result->status==MYPASS_COMMITTED && !stop &&
-              directory->setAccount(expectedOrigin,incoming) && core.lock()==MYPASS_OK) {
-            linked=incoming;
-            *result=perform(MYPASS_UNLOCK,input->bytes,pending);
+          *result = perform(op,input->bytes,pending,requestedLink,linkAttempt);
+          if (bootstrap && result->status==MYPASS_COMMITTED && !stop) {
+            const auto mutation=directory->changeAccount(expectedOrigin,bootstrapAccount,std::nullopt,[this]{return !stop.load();});
+            linkAttempt.checked=true;
+            linkAttempt.mutation=mutation;
+            linkAttempt.observed=directory->observeLink(expectedOrigin);
+            if (mutation==LinkMutation::Applied && linkAttempt.observed.state==LinkState::Unavailable &&
+                linkAttempt.observed.account.isEmpty()) linkAttempt.observed.account=bootstrapAccount;
+            if (mutation==LinkMutation::Applied && core.lock()==MYPASS_OK)
+              *result=perform(MYPASS_UNLOCK,input->bytes,pending,bootstrapAccount,linkAttempt);
           }
           if (op != MYPASS_UNLOCK && op != MYPASS_CREATE) wipe(input->bytes);
           QMetaObject::invokeMethod(
               this,
-              [this, result, op, epoch, pending, input] {
+              [this, result, op, epoch, pending, input, linkAttempt] {
                 if (generation != epoch) {
                   // Only the single job being retired can contribute a receipt.
                   if (stop && generation == epoch + 1) {
@@ -1910,6 +1999,10 @@ class Window final : public QWidget {
                   }
                   wipe(result->payload.bytes);
                   return;
+                }
+                if (linkAttempt.checked && (op==MYPASS_EXCHANGE || result->status==MYPASS_OK || result->status==MYPASS_COMMITTED)) {
+                  applyLink(linkAttempt.observed,linkAttempt.effective);
+                  if (linkAttempt.mutation) linkWarning=linkMutationWarning(*linkAttempt.mutation);
                 }
                 if (pending.id != Id{} && !recovering()) {
                   uncertain = pending.id;
@@ -1938,7 +2031,8 @@ class Window final : public QWidget {
   // Worker thread. The creation receipt is the identity anchor for clients
   // opened after process restart or a revoked lock. A path alone proves
   // nothing.
-  Answer perform(int op, const QByteArray &data, PendingWrite &pending) {
+  Answer perform(int op,const QByteArray &data,PendingWrite &pending,
+                 const QByteArray &requestedLink,LinkAttempt &linkAttempt) {
     Answer fail;
     fail.status = MYPASS_UNAVAILABLE;
     if (stop)
@@ -1987,18 +2081,41 @@ class Window final : public QWidget {
         return true;
       };
     Answer result;
-    if (op == MYPASS_UNLOCK && !linked.isEmpty()) {
-      Buffer input;
-      input.bytes.reserve(80 + data.size());
-      input.bytes.append(linked).append(reinterpret_cast<const char *>(expectedOrigin.data()),16).append(data);
-      result = core.call(MYPASS_UNLOCK_LINKED, input.bytes, &stop);
-    } else if (op == MYPASS_EXCHANGE) {
-      QString account;
-      if (directory->linkedAccount(expectedOrigin) == linked && identifyAccount(account) &&
-          account.toLatin1() == linked && !stop)
-        result = core.call(op, linked, &stop);
-      else result.status = MYPASS_UNAVAILABLE;
-    } else result = core.call(op, data, &stop);
+    if (op==MYPASS_UNLOCK && directory) {
+      linkAttempt.checked=true;
+      linkAttempt.observed=directory->observeLink(expectedOrigin);
+      linkAttempt.effective.clear();
+      if (linkAttempt.observed.state==LinkState::Linked && !stop) {
+        const auto account=linkAttempt.observed.account;
+        Buffer input;
+        input.bytes.reserve(80+data.size());
+        input.bytes.append(account).append(reinterpret_cast<const char *>(expectedOrigin.data()),16).append(data);
+        result=core.call(MYPASS_UNLOCK_LINKED,input.bytes,&stop);
+        if (result.status==MYPASS_OK) linkAttempt.effective=account;
+      } else result=core.call(MYPASS_UNLOCK,data,&stop);
+    } else if (op==MYPASS_EXCHANGE) {
+      result.status=MYPASS_UNAVAILABLE;
+      linkAttempt.checked=true;
+      linkAttempt.effective.clear();
+      linkAttempt.observed=directory->observeLink(expectedOrigin);
+      auto matches=[&] { return linkAttempt.observed.state==LinkState::Linked &&
+          !requestedLink.isEmpty() && linkAttempt.observed.account==requestedLink; };
+      if (matches() && !stop) {
+        QString account;
+        const bool identity=identifyAccount(account) && account.toLatin1()==requestedLink;
+        // The identity helper ran outside the root metadata lock. Recheck
+        // the same unique link immediately before the actual exchange.
+        linkAttempt.observed=directory->observeLink(expectedOrigin);
+        if (matches() && !stop) {
+          linkAttempt.effective=requestedLink;
+          if (identity) {
+            result=core.call(op,requestedLink,&stop);
+            linkAttempt.observed=directory->observeLink(expectedOrigin);
+            if (!matches()) linkAttempt.effective.clear();
+          }
+        }
+      }
+    } else result = core.call(op,data,&stop);
     core.beforeWrite = {};
     if (op == MYPASS_CREATE && result.durable != Id{})
       expectedOrigin = result.durable;
@@ -2072,7 +2189,7 @@ public:
     unsafe = state == Presence::Unsafe || (allowCreate.has_value() &&
              (*allowCreate ? state != Presence::Absent : state != Presence::Existing || origin == Id{}));
     requiresUnlock = state == Presence::Existing;
-    if (requiresUnlock && !unsafe) linked = directory->linkedAccount(origin);
+    if (requiresUnlock && !unsafe) configuredLink={LinkState::Unavailable,{}};
     setup();
     QTimer::singleShot(0,this,[this]{
       if (requiresUnlock && !unsafe && expectedOrigin != Id{} && !busy && password.text().isEmpty()) {
@@ -2198,7 +2315,7 @@ private:
         stay->setEnabled(on);
         keep=false;
         sessionWarning.clear();
-        status.setText(syncWarning);
+        status.setText(currentStatus());
       }
       refreshIdle(bootMs());
     });
@@ -2209,7 +2326,7 @@ private:
       else {
         keep=result.keep;
         sessionWarning.clear();
-        status.setText(syncWarning);
+        status.setText(currentStatus());
       }
       renewedAt=bootMs();
       refreshIdle(renewedAt);
