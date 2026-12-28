@@ -115,6 +115,9 @@ internal class BiometricUnlock(private val activity: Activity) {
             if (!value) forget()
         }
     val enabled get() = automatic && prefs.contains(alias)
+    // The missing-vault gate needs evidence, not ciphertext or a key lookup.
+    // Even an explicit opt-out was a policy on an existing personal vault.
+    val knownVaultPolicy get() = BiometricEnrollment.preferences { prefs.contains(alias) || prefs.contains("off") }
     val available get() = activity.getSystemService(BiometricManager::class.java)
         ?.canAuthenticate(BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
 

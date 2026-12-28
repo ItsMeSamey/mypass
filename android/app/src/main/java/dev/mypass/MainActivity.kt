@@ -551,32 +551,37 @@ class MainActivity : Activity() {
         screen(center = true)
         // A resumed local session may reuse its configured account, but
         // newly discovered providers are linked only by the regular unlock.
-        val account = pairedAccount()
         val restoring = !suppressResume && screenSession.saved
         val expected = if (restoring) screenSession.capture() else null
         restoringEnvelope = expected
         val token = epoch
         runTask("Cannot open vault storage. Reopen MyPass.", job = {
             val exists = session.exists()
+            val account = if (exists) pairedAccount() else null
             val rows = if (exists && expected != null) runCatching {
                 useCurrentSecret(screenSession.restore(expected),token,{ epoch }) { pass ->
                     check(screenSession.owns(expected))
                     session.unlock(pass, false, account)
                 }
             }.getOrNull() else null
-            exists to rows
-        }, failed = ::storageUnavailable) { (exists, rows) ->
+            Triple(exists, rows, account)
+        }, failed = ::storageUnavailable) { (exists, rows, account) ->
+            if (!exists) {
+                // Observing an absent file cannot revoke an old enrollment
+                // or create a new linked identity. No decrypt was attempted.
+                restoringEnvelope = null
+                resumeAdmitted = false
+                stayUnlocked = false
+                gate(true)
+                return@runTask
+            }
             if (rows == null || expected == null || !screenSession.owns(expected) ||
                 !screenSession.interactive || expected.deadline <= SystemClock.elapsedRealtime()) {
-                val replaced = screenSession.saved && (expected == null || !screenSession.owns(expected))
                 if (restoring || rows != null) { session.lock(); retireCapturedSaved(expected) }
                 restoringEnvelope = null
                 resumeAdmitted = false
                 stayUnlocked = false
-                // Do not let stale absence create a form that would clear
-                // a successor's saved state. A fresh storage observation is required.
-                if (!exists && replaced) { storageUnavailable(); return@runTask }
-                gate(!exists)
+                gate(false)
             } else {
                 unlocked = true
                 resumeAdmitted = true
@@ -599,15 +604,35 @@ class MainActivity : Activity() {
     /** One asynchronous review discovery for an unconfigured foreground
      * visit. Never store the discovered account or use it as a local link. */
     private fun discoverSyncReview() {
-        if (syncPrefs.getBoolean("off", false) || pairedAccount() != null ||
-            !identityDiscovery.compareAndSet(false, true)) return
+        if (syncPolicyKnown() || !identityDiscovery.compareAndSet(false, true)) return
         identityWorker.execute {
             try { runCatching { session.account() } }
             finally { identityDiscovery.set(false) }
         }
     }
 
+    private fun syncPolicyKnown() = syncPrefs.run {
+        contains("account") || contains("off") || contains("pending") || contains("pendingGeneration")
+    }
+
+    private fun entryPolicy(exists: Boolean): VaultEntry = vaultEntry(exists, !exists && runCatching {
+        biometrics.knownVaultPolicy || screenSession.knownVaultPolicy || syncPolicyKnown()
+    }.getOrDefault(true))
+
+    private fun recoveryRequired() {
+        screen(center = true)
+        label("Vault missing", TITLE_MEDIUM)
+        notice = if (syncPrefs.contains("account"))
+            "Keep the Centeral link and restore the existing vault. New vault setup is separate."
+        else "Restore the existing vault before continuing. New vault setup is separate."
+        action("Retry", true) { checkVault() }
+    }
+
     private fun gate(create: Boolean, message: String = "") {
+        if (create && entryPolicy(false) == VaultEntry.Recovery) {
+            recoveryRequired()
+            return
+        }
         screen(center = true)
         page.addView(ImageView(this).apply {
             setImageResource(R.mipmap.mypass)
@@ -621,11 +646,6 @@ class MainActivity : Activity() {
         val password = field("Master password", sensitive = true, panel = panel)
         password.requestFocus()
         val confirm = if (create) field("Confirm master password", sensitive = true, panel = panel) else null
-        if (create) {
-            if (biometrics.enabled) biometrics.forget()
-            if (screenSession.enabled || screenSession.pendingSetup || screenSession.saved)
-                retireSaved(disable = true)
-        }
         notice = listOf(message,retirementWarning).filter { it.isNotEmpty() }.joinToString("\n")
 
         fun unlock(pass: CharArray, manual: Boolean) {
@@ -633,15 +653,12 @@ class MainActivity : Activity() {
             confirm?.text?.clear()
             val untilLock = screenSession.enabled || (manual && screenSession.pendingSetup)
             runTask(if (create) "Check storage and try again." else "Check your master password.", pass, {
-                val selected = pairedAccount()
-                check(epoch == token)
-                if (create && selected != null) {
-                    session.unlock(pass.copyOf(), true)
-                    session.lock()
-                    check(epoch == token)
-                }
+                // Re-admit fresh first use on the actual worker. A previously
+                // displayed Create form is not authority for a new linked vault.
+                val selected = if (create) null else pairedAccount()
                 val enroll = manual && biometrics.automatic && !biometrics.enabled
-                val rows = session.unlock(pass.copyOf(), create && selected == null, selected)
+                check(epoch == token && (!create || entryPolicy(false) == VaultEntry.Create))
+                val rows = session.unlock(pass.copyOf(), create, selected)
                 // Retirement may race with the blocking authentication call.
                 // Do not enroll or seal anything for a retired generation.
                 check(epoch == token)
@@ -723,9 +740,9 @@ class MainActivity : Activity() {
         }
     }
 
-    // A local create can commit before the linked unlock fails. Never keep
-    // the onboarding create action on a vault that already exists; recheck
-    // on the worker and require manual authentication without deleting data.
+    // A local create may commit before the helper returns success. Never
+    // retain a Create action on an existing vault or known former vault;
+    // recheck storage and the same entry policy without deleting data.
     private fun recoverCreate() {
         offerBiometric = false
         runTask("Check vault storage and reopen MyPass.", job = {

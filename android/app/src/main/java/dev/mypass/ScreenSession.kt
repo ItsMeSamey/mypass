@@ -102,6 +102,9 @@ internal class ScreenSession private constructor(private val context: Context, p
         }
     } finally { data.fill(0) }
     val saved get() = prefs.contains(alias)
+    val knownVaultPolicy get() = synchronized(preferenceOwner) {
+        prefs.contains(alias) || prefs.contains("deadline") || prefs.contains("enabled") || prefs.contains("setup")
+    }
     fun available() = interactive && runCatching { session.deviceSecret().fill(0) }.isSuccess
 
     val deadline get() = prefs.getLong("deadline", 0L)
