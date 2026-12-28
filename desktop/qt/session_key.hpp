@@ -1,5 +1,7 @@
 #pragma once
+#include "session_policy.hpp"
 #include <linux/keyctl.h>
+#include <cerrno>
 #include <poll.h>
 #include <openssl/evp.h>
 #include <sys/random.h>
@@ -14,6 +16,9 @@ class SessionKey {
   long find() const {
     return name.isEmpty() ? -1 : syscall(SYS_keyctl, KEYCTL_SEARCH,
         KEY_SPEC_SESSION_KEYRING, "user", name.constData(), 0);
+  }
+  static bool retiredError(int error) {
+    return error==ENOKEY || error==EKEYREVOKED || error==EKEYEXPIRED;
   }
   // RFC 5649. Each save uses a fresh independent wrapping key.
   static bool wrap(bool encrypt, const QByteArray &key, const QByteArray &input, QByteArray &out) {
@@ -68,17 +73,29 @@ public:
   void bind(const Id &origin) {
     name="mypass-resume:"+QByteArray(reinterpret_cast<const char*>(origin.data()),16).toHex();
   }
-  void forget() {
+  // A revoked/absent local reference is sufficient to prevent restoration.
+  // Helper deletion remains best effort; do not claim it was confirmed.
+  bool forget() {
+    if (name.isEmpty()) return true;
     const auto id=find();
-    if (id>=0) {
+    if (id<0) {
+      if (!retiredError(errno)) return false;
+    } else {
       exchange('D',id);
-      syscall(SYS_keyctl,KEYCTL_REVOKE,id);
+      if (syscall(SYS_keyctl,KEYCTL_REVOKE,id) && !retiredError(errno))
+        return false;
     }
     name.clear();
+    return true;
   }
   bool timeout(unsigned seconds) const {
     const auto id=find();
-    return exchange(seconds?'T':'I',id) && !syscall(SYS_keyctl,KEYCTL_SET_TIMEOUT,id,seconds);
+    if (id<0) return false;
+    // Never depend on the helper being available to shorten the local
+    // lifetime. Extending it still requires helper approval first.
+    return changeLifetime(seconds,
+        [id](unsigned value){ return !syscall(SYS_keyctl,KEYCTL_SET_TIMEOUT,id,value); },
+        [id](char op){ return exchange(op,id); });
   }
   bool save(const QByteArray &password, unsigned seconds) {
     if (name.isEmpty() || password.isEmpty() || password.size()>1024) return false;

@@ -2,6 +2,7 @@
 #include "vault_dir.hpp"
 #include "browser_request.hpp"
 #include "session_key.hpp"
+#include "session_policy.hpp"
 #include <QtWidgets>
 #include <QDate>
 #include <QFileSystemWatcher>
@@ -456,6 +457,11 @@ public:
     if(left<=0)expire();else timer.start(int(left));
   }
 };
+inline QString withRetirementWarning(QString current, const QString &warning) {
+  if (warning.isEmpty() || current == warning) return current;
+  if (!current.isEmpty()) current += '\n';
+  return current + warning;
+}
 class Window final : public QWidget {
   QThread thread;
   QObject *worker = new QObject;
@@ -480,7 +486,7 @@ class Window final : public QWidget {
     if (keep) { idle.stop(); return; }
     if (now >= 0 && now - renewedAt >= 30000) {
       renewedAt = now;
-      cache.timeout(hourMs / 1000);
+      if (resume && resume->isChecked()) cache.timeout(hourMs / 1000);
     }
     lockAt = now + hourMs;
     idle.start(now < 0 ? 0 : hourMs);
@@ -512,7 +518,26 @@ class Window final : public QWidget {
   QFileSystemWatcher changes;
   QByteArray linked, incoming;
   bool pendingSync = false;
-  QString syncWarning;
+  QString syncWarning, sessionWarning;
+  bool saveResumePolicy(bool resumeOn, bool stayOn) {
+    QSettings preferences("ItsMeSamey","MyPass");
+    preferences.setValue("resume/" + stayKey(),resumeOn);
+    preferences.setValue(stayKey(),stayOn);
+    preferences.sync();
+    return preferences.status()==QSettings::NoError;
+  }
+  void setResumeUnavailable(bool retired) {
+    keep=false;
+    resume->setChecked(false);
+    stay->setChecked(false);
+    stay->setEnabled(false);
+    const bool saved=saveResumePolicy(false,false);
+    if (retired) sessionWarning="Local saved session removed. Unlock manually next time.";
+    else if (saved) sessionWarning="Saved session could not be revoked. Automatic resume is disabled.";
+    else sessionWarning="Saved session retirement could not be confirmed. Restart may resume.";
+    if (retired && !saved) sessionWarning += " Settings could not be saved.";
+    status.setText(sessionWarning);
+  }
   QElapsedTimer codeElapsed;
   quint64 codeStart=0, codeEnd=0, revealEpoch=0, codeIntentEpoch=0;
   int codeLifetime=0;
@@ -827,7 +852,7 @@ class Window final : public QWidget {
 
     }
     if (active && !busy && !recovering()) {
-      status.setText(syncWarning);
+      status.setText(sessionWarning.isEmpty() ? syncWarning : sessionWarning);
     }
     showDetail();
     controls();
@@ -871,7 +896,9 @@ class Window final : public QWidget {
     ++generation;
     active = false;
     recoveryOnly = false;
-    cache.forget(); keep = false;
+    if (!cache.forget()) setResumeUnavailable(false);
+    else sessionWarning.clear();
+    keep = false;
     idle.stop();
     syncWake.stop();
     pendingSync = false;
@@ -913,7 +940,8 @@ class Window final : public QWidget {
                 else if (afterFailure)
                   status.setText("Request failed. Vault locked.");
                 else
-                  status.clear();
+                  status.setText(sessionWarning);
+                status.setText(withRetirementWarning(status.text(),sessionWarning));
                 controls();
                 if (!failed && !unsafe) password.setFocus();
               },
@@ -1793,9 +1821,8 @@ class Window final : public QWidget {
                   keep = stay->isChecked();
                   renewedAt = bootMs();
                   if (!cache.save(input->bytes, keep ? 0 : hourMs / 1000)) {
-                    keep = false;
-                    syncWarning = "Session keyring unavailable.";
-                  }
+                    setResumeUnavailable(cache.forget());
+                  } else sessionWarning.clear();
                 }
                 wipe(input->bytes);
                 receive(op, *result);
@@ -2058,21 +2085,31 @@ private:
     });
     stay->setEnabled(resume->isChecked());
     connect(resume,&QAction::triggered,this,[this](bool on){
-      QSettings("ItsMeSamey","MyPass").setValue("resume/" + stayKey(),on);
-      stay->setEnabled(on);
-      if (!on) {
-        cache.forget();
+      // When re-enabling resume, first ensure a previous failed retirement
+      // has not left a reusable reference. A new password unlock will save it.
+      const bool retired=cache.forget();
+      if (!retired || !saveResumePolicy(on,false)) {
+        setResumeUnavailable(retired);
+      } else {
         stay->setChecked(false);
-        QSettings("ItsMeSamey","MyPass").setValue(stayKey(),false);
+        stay->setEnabled(on);
         keep=false;
-        refreshIdle(bootMs());
+        sessionWarning.clear();
+        status.setText(syncWarning);
       }
+      refreshIdle(bootMs());
     });
     connect(stay,&QAction::triggered,this,[this](bool on){
-      QSettings("ItsMeSamey","MyPass").setValue(stayKey(),on);
-      keep = on && cache.timeout(0);
-      renewedAt = -60000;
-      refreshIdle(bootMs());
+      const auto result=changeStay(cache,on,hourMs / 1000);
+      if (!result.resume) setResumeUnavailable(result.retired);
+      else if (!saveResumePolicy(true,result.keep)) setResumeUnavailable(cache.forget());
+      else {
+        keep=result.keep;
+        sessionWarning.clear();
+        status.setText(syncWarning);
+      }
+      renewedAt=bootMs();
+      refreshIdle(renewedAt);
     });
     connect(sync,&QAction::triggered,this,[this](bool on){ changeSync(on); });
     smallthingz::compact(*vaultMenu);
