@@ -32,16 +32,6 @@ internal object SessionWindow {
     }
 }
 
-internal data class SessionRetirement(val referenceGone: Boolean, val policyStored: Boolean) {
-    fun warning(): String = when {
-        !referenceGone -> "Saved session revocation unconfirmed. Lock your device."
-        !policyStored -> "Saved session removed, but settings could not be saved."
-        else -> ""
-    }
-}
-internal fun retirementResult(prefsCommitted: Boolean, keyAbsent: Boolean, disable: Boolean) =
-    SessionRetirement(prefsCommitted || keyAbsent, !disable || prefsCommitted)
-
 /** The provider's volatile secret and the device-unlocked Keystore key are both required. */
 internal class ScreenSession private constructor(private val context: Context, private val session: LoginSession,
     diagnostic: Boolean) {
@@ -96,11 +86,11 @@ internal class ScreenSession private constructor(private val context: Context, p
         val stored = prefs.edit().remove(alias).remove("deadline").apply {
             if (disabling) remove("enabled").remove("setup")
         }.commit()
-        val keyAbsent = runCatching {
+        val keyAbsent = verifiedKeyRetirement {
             val store = keyStore()
             store.deleteEntry(alias)
-            !store.containsAlias(alias)
-        }.getOrDefault(false)
+            store.getKey(alias, null)
+        }
         val result = retirementResult(stored,keyAbsent,disabling)
         if (disabling && stored) disablePending = false
         retirementUnconfirmed = !result.referenceGone
