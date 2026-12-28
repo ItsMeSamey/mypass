@@ -103,3 +103,47 @@ test('no desktop request without an eligible main-frame form',async()=>{
   assert.equal(await fill(f.api,target),false)
   assert.equal(f.messages.length,0)
 })
+
+
+test('wall-clock rollback during desktop approval never delivers a stale credential',async t=>{
+  let wall=1_800_000_000_000
+  t.mock.method(Date,'now',()=>wall)
+  const f=fixture(()=>{wall-=60_000})
+  assert.equal(await fill(f.api,target),false)
+  assert.equal(f.messages.length,1)
+  assert.equal(f.calls.length,1)
+})
+
+test('original approval deadline is bounded by wall and monotonic elapsed time',async()=>{
+  for(const advance of [clock=>{clock.elapsed+=75_000},clock=>{clock.wall+=75_000}]) {
+    const clock={wall:1_800_000_000_000,elapsed:500}
+    const f=fixture(()=>advance(clock))
+    assert.equal(await fill(f.api,target,()=>({...clock})),false)
+    assert.equal(f.messages.length,1)
+    assert.equal(f.calls.length,1)
+  }
+})
+
+test('post-approval tab recheck cannot renew or outlive the exact receipt',async()=>{
+  for(const advance of [clock=>{clock.elapsed+=10_000},clock=>{clock.wall+=10_000},
+                         clock=>{clock.wall-=50},clock=>{clock.elapsed-=1}]) {
+    const clock={wall:1_800_000_000_000,elapsed:500}
+    const f=fixture(({api})=>{
+      clock.wall+=100;clock.elapsed+=100
+      const original=api.tabs.get
+      api.tabs.get=async(...args)=>{advance(clock);return original(...args)}
+    })
+    assert.equal(await fill(f.api,target,()=>({...clock})),false)
+    assert.equal(f.messages.length,1)
+    assert.equal(f.calls.length,1)
+  }
+})
+
+test('fresh approval retains the original same-document fill path',async()=>{
+  const clock={wall:1_800_000_000_000,elapsed:500}
+  const f=fixture(()=>{clock.wall+=100;clock.elapsed+=100})
+  assert.equal(await fill(f.api,target,()=>({...clock})),true)
+  assert.equal(f.messages.length,1)
+  assert.equal(f.calls.length,2)
+  assert.deepEqual(f.calls[1].target,{tabId:6,documentIds:['same']})
+})

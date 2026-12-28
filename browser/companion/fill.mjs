@@ -61,7 +61,23 @@ function approve(api, query) {
   }).finally(() => port.disconnect())
 }
 
-export async function fill(api, target) {
+// Both clocks matter: monotonic elapsed bounds scheduling delays while wall
+// time also catches suspend and forward jumps on platforms where it does not.
+// An observed rollback of either clock retires this one approval.
+function clockNow() {
+  const elapsed = performance.now()
+  return {wall:Date.now(),elapsed}
+}
+function validClock(value) {
+  return Number.isFinite(value?.wall) && value.wall >= 0 &&
+    Number.isFinite(value.elapsed) && value.elapsed >= 0
+}
+function remainingSince(start, now, limit) {
+  if (!validClock(start) || !validClock(now) || now.wall < start.wall || now.elapsed < start.elapsed) return 0
+  return Math.max(0,limit-Math.max(now.wall-start.wall,now.elapsed-start.elapsed))
+}
+
+export async function fill(api, target, readClock = clockNow) {
   const {tabId,windowId,origin} = target
   async function current() {
     const tab = await api.tabs.get(tabId)
@@ -78,16 +94,27 @@ export async function fill(api, target) {
   })
   if (!probe?.result || probe.frameId !== 0 || !probe.documentId) return false
   const query = {v:1,origin,request:crypto.randomUUID()}
-  const start = Date.now()
+  const start = readClock()
+  if (!validClock(start)) return false
   const result = await approve(api,query)
-  if (!result || Object.keys(result).length !== 5 || result.v !== 1 || result.origin !== origin ||
-      result.request !== query.request || typeof result.username !== 'string' || !result.username ||
+  const receipt = readClock()
+  if (!remainingSince(start,receipt,75000) || !result || Object.keys(result).length !== 5 ||
+      result.v !== 1 || result.origin !== origin || result.request !== query.request ||
+      typeof result.username !== 'string' || !result.username ||
       typeof result.password !== 'string' || !result.password) return false
   // Desktop approval can temporarily take focus away from the browser.
-  const expires = Math.min(start + 75000, Date.now() + 10000)
-  while (Date.now() < expires) {
+  // Bound both the original approval and the exact successful receipt.
+  let previous = receipt
+  function remaining() {
+    const now = readClock()
+    if (!validClock(now) || now.wall < previous.wall || now.elapsed < previous.elapsed) return 0
+    previous = now
+    return Math.min(remainingSince(start,now,75000),remainingSince(receipt,now,10000))
+  }
+  while (remaining() > 0) {
     const active = await current()
-    if (active.url !== initial.url || Date.now() >= expires) return false
+    const left = remaining()
+    if (active.url !== initial.url || left <= 0) return false
     if (active.focused) {
       const [done] = await api.scripting.executeScript({
         target:{tabId,documentIds:[probe.documentId]}, world:'ISOLATED', func:login,
@@ -95,7 +122,7 @@ export async function fill(api, target) {
       })
       return done?.frameId === 0 && done.documentId === probe.documentId && done.result === true
     }
-    await new Promise(resolve => setTimeout(resolve,200))
+    await new Promise(resolve => setTimeout(resolve,Math.min(200,left)))
   }
   return false
 }
