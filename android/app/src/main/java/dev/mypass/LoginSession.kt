@@ -7,7 +7,6 @@ import android.os.ParcelFileDescriptor
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
-import java.util.concurrent.atomic.AtomicReference
 
 internal data class LoginRow(val id: String, val title: String, val origin: String,
     val user: String, val deleted: Boolean, val conflict: Boolean) {
@@ -29,24 +28,26 @@ internal class LoginSession private constructor(context: Context, private val pr
         }
     }
     private val app = context.applicationContext
-    private val owner = AtomicReference<Process?>()
-    private val channel = AtomicReference<ParcelFileDescriptor?>()
+    private val resources = SessionResources<Process, ParcelFileDescriptor>()
     private val endpoint = app.centeral
     private val uri = Uri.parse("content://$endpoint.passwords")
     private val accountId = Regex("[0-9a-f]{64}")
     private lateinit var reader: BufferedReader
     fun exists() = File(probe ?: app.noBackupFilesDir, "personal.mypass").exists()
 
-    fun lock() {
-        owner.getAndSet(null)?.destroyForcibly()
-        runCatching { channel.getAndSet(null)?.close() }
+    fun lock() = retire()
+
+    private fun retire(expected: Process? = null) {
+        val retired = resources.retire(expected) ?: return
+        try { retired.process?.destroyForcibly() }
+        finally { runCatching { retired.channel?.close() } }
     }
 
     private fun start(): Process {
-        check(owner.get() == null)
+        val ticket = resources.startTicket()
         val exe = File(app.applicationInfo.nativeLibraryDir, "libmypass.so")
         val child = ProcessBuilder(exe.path, "--mobile").directory(probe ?: app.noBackupFilesDir).start()
-        if (!owner.compareAndSet(null, child)) {
+        if (!resources.install(ticket, child)) {
             child.destroyForcibly()
             error("Vault busy")
         }
@@ -62,14 +63,14 @@ internal class LoginSession private constructor(context: Context, private val pr
     }
 
     private fun request(command: JSONObject): JSONArray {
-        val p = checkNotNull(owner.get())
+        val p = checkNotNull(resources.current())
         try {
             send(p, command)
             val result = JSONArray(checkNotNull(reader.readLine()))
-            check(owner.get() === p)
+            check(resources.current() === p)
             return result
         } catch (e: Exception) {
-            lock()
+            retire(p)
             throw e
         }
     }
@@ -152,17 +153,16 @@ internal class LoginSession private constructor(context: Context, private val pr
 
     // A provider outage before exchange leaves the local session usable.
     fun exchange(account: String): List<LoginRow> {
-        val p = checkNotNull(owner.get())
+        val p = checkNotNull(resources.current())
         require(account == account())
         val file = checkNotNull(app.contentResolver.openFileDescriptor(Uri.withAppendedPath(uri, if (probe != null) "probe/$account" else "sync/$account"), "rw"))
-        channel.set(file)
         var started = false
-        try {
-            file.use {
+        return try {
+            resources.withChannel(p, file) {
                 val from = DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(file))
                 val id = ByteArray(64)
                 from.readFully(id)
-                check(owner.get() === p)
+                check(resources.current() === p)
                 started = true
                 send(p, JSONObject().put("op","exchange").put("account", account))
                 val dest = DataOutputStream(p.outputStream)
@@ -187,7 +187,7 @@ internal class LoginSession private constructor(context: Context, private val pr
                 val bytes = ByteArray(size)
                 reply.readFully(bytes)
                 val merged = parseRows(JSONArray(checkNotNull(reader.readLine())))
-                check(owner.get() === p)
+                check(resources.current() === p)
                 DataOutputStream(ParcelFileDescriptor.AutoCloseOutputStream(
                     ParcelFileDescriptor.dup(file.fileDescriptor))).use { to ->
                     to.writeInt(size)
@@ -195,13 +195,13 @@ internal class LoginSession private constructor(context: Context, private val pr
                     to.flush()
                     check(from.read()==1)
                 }
-                return merged
+                merged
             }
         } catch (e: Exception) {
-            if (started) lock()
+            if (started) retire(p)
             throw e
-        } finally { channel.compareAndSet(file, null) }
+        }
     }
 
-    fun active() = owner.get()?.isAlive == true
+    fun active() = resources.current()?.isAlive == true
 }
