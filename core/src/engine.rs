@@ -314,6 +314,49 @@ mod tests {
         assert_eq!(reopened.receipt(&a,[3;16]),Ok(Some(tomb)));
     }
 
+    #[cfg(feature = "centeral")]
+    #[test]
+    fn login_replay_requires_owner_fence_without_rewriting() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("owned-login-vault");
+        let mut engine = Engine::create(&path, PASS, [1;16], allow).unwrap();
+        let item = Item::Login { title: "fixture".into(), origin: "example.test".into(),
+                                 username: "fixture".into(), password: "synthetic".into() };
+        let root = engine.change(&path,[2;16],Change::Insert(item),allow).unwrap().item;
+        let subset = engine.history().logins().unwrap();
+        let tomb = engine.change(&path,[3;16],Change::Delete(root),allow).unwrap();
+        let exact = engine.history().logins().unwrap();
+        let snapshot = engine.snapshot();
+        let identity = |m: &std::fs::Metadata| (m.dev(),m.ino(),m.size(),m.mtime(),
+                                                m.mtime_nsec(),m.ctime(),m.ctime_nsec());
+        let original = identity(&std::fs::metadata(&path).unwrap());
+        for incoming in [&exact,&subset] {
+            let mut calls = 0;
+            assert_eq!(engine.accept_logins(&path,incoming,|| { calls += 1; Err(Error::Canceled) }),
+                       Err(Error::Canceled));
+            assert_eq!(calls,1);
+            assert!(Arc::ptr_eq(&engine.snapshot(),&snapshot));
+            assert_eq!(std::fs::read(&path).unwrap().as_slice(),snapshot.as_slice());
+            assert_eq!(identity(&std::fs::metadata(&path).unwrap()),original);
+            calls = 0;
+            engine.accept_logins(&path,incoming,|| { calls += 1; Ok(()) }).unwrap();
+            assert_eq!(calls,1);
+            assert!(Arc::ptr_eq(&engine.snapshot(),&snapshot));
+            assert_eq!(identity(&std::fs::metadata(&path).unwrap()),original);
+            assert!(engine.history().summaries(View::Live).is_empty());
+            assert_eq!(engine.history().summaries(View::Trash)[0].item,tomb.item);
+        }
+        let mut newer = Engine::unlock(&path,PASS,Some(engine.id())).unwrap();
+        let restored = newer.change(&path,[4;16],Change::Restore(tomb.item),allow).unwrap();
+        let current = newer.snapshot();
+        assert_eq!(engine.accept_logins(&path,&exact,allow),Err(Error::Conflict));
+        assert!(Arc::ptr_eq(&engine.snapshot(),&snapshot));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(),current.as_slice());
+        assert_eq!(newer.receipt(&path,[4;16]),Ok(Some(restored)));
+        assert_eq!(newer.receipt(&path,[3;16]),Ok(Some(tomb)));
+    }
+
     #[test]
     fn reauth_binding_and_corruption() {
         let d = tempfile::tempdir().unwrap();
@@ -466,6 +509,7 @@ impl Engine {
             return Err(Error::Conflict);
         }
         if next.history.identical(self.history()) {
+            fence()?;
             return storage::confirm(path, &self.committed);
         }
         self.publish(path, next, fence)
