@@ -1,12 +1,12 @@
 # Maintainer: ItsMeSamey
 pkgname=itsmesamey.mypass
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Local personal password manager with encrypted Rust vault and Qt desktop'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
 license=('MIT')
-depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'hicolor-icon-theme' 'python')
+depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'openssl' 'hicolor-icon-theme' 'python')
 makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf')
 _ui_pin=b1b5baad32e3705fd5522aef8252b404fb2320b3
 # Put the verified git archive in SRCDEST before building.
@@ -81,7 +81,8 @@ package(){
     install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE" || return 1
     install -Dm644 "$startdir/core/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/Core-MIT.txt" || return 1
     install -Dm644 "$srcdir/ui-$_ui_pin/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/Shared-UI-MIT.txt" || return 1
-    install -Dm644 "$srcdir/ui-$_ui_pin/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/Shared-UI-MyTed-MIT.txt" || return 1
+    install -Dm644 "$srcdir/ui-$_ui_pin/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/Shared-UI-MyTed-MIT.txt"
+    install -Dm644 "$srcdir/ui-$_ui_pin/qt/applications/myvid/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/MyVid-MIT.txt" || return 1
     [[ -s "$srcdir/mypass-notices/RUST-STDLIB-COPYRIGHT.html.gz" && -d "$srcdir/mypass-notices/rust-crates" ]] || return 1
     cp -r "$srcdir/mypass-notices/." "$pkgdir/usr/share/licenses/$pkgname/"
 }
