@@ -363,8 +363,14 @@ class MainActivity : Activity() {
                 }
                 busy = false
                 progress.visibility = View.GONE
-                result.fold(done) {
-                    if (unlocked) {
+                result.fold(done) { failure ->
+                    if (unlocked && failure is StaleLoginRows && session.active()) {
+                        // A normal stale selection after a same-actor sync
+                        // is not a vault failure or a new sync mutation.
+                        currentRows = failure.rows
+                        showRows(currentRows, failure.trash)
+                        notice = "Entry changed. Open it again."
+                    } else if (unlocked) {
                         retire()
                         gate(false, error)
                     } else if (failed != null) failed() else notice = error

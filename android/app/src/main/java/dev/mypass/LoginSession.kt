@@ -14,6 +14,11 @@ internal data class LoginRow(val id: String, val title: String, val origin: Stri
     override fun toString() = "LoginRow(redacted)"
 }
 
+/** Exact same actor rejected a no-longer-current login reference without
+ * disclosing or mutating it. The refresh is metadata only. */
+internal class StaleLoginRows(val rows: List<LoginRow>, val trash: Boolean) :
+    Exception("Entry changed. Open it again.")
+
 internal class Authenticator(val id: String, val title: String, val issuer: String, val account: String,
                              val deleted: Boolean, val conflict: Boolean)
 
@@ -92,14 +97,48 @@ internal class LoginSession private constructor(context: Context, private val pr
             .put("account", account.orEmpty()))
     } finally { password.fill('\u0000') }
 
+    private fun <T> loginRequest(command: JSONObject, decode: (JSONArray) -> T): T {
+        val owner = checkNotNull(resources.current())
+        try {
+            val result = request(command)
+            val op = command.getString("op")
+            val marker = result.optJSONObject(0)
+            if (marker?.has("error") == true) {
+                // Only the exact fixed marker from the original owner is
+                // recoverable. No error object can become a password or row.
+                val ref = command.optString("id")
+                check(op in setOf("save","trash","restore","reveal") && ref.length == 64 &&
+                    ref.all { it in '0'..'9' || it in 'a'..'f' })
+                check(result.length() == 1 && marker.length() == 1 && marker.opt("error") == "stale_login")
+                check(resources.current() === owner)
+                val refreshed = parseRows(request(JSONObject().put("op","logins")))
+                check(resources.current() === owner)
+                throw StaleLoginRows(refreshed,op == "restore")
+            }
+            return decode(result)
+        } catch (e: StaleLoginRows) {
+            throw e
+        } catch (e: Exception) {
+            retire(owner)
+            throw e
+        }
+    }
+
+    private fun loginRows(command: JSONObject) = loginRequest(command, ::parseRows)
+
     fun save(base: LoginRow?, title: String, origin: String, user: String, password: CharArray) = try {
-        rows(JSONObject().put("op","save").put("id",base?.id.orEmpty()).put("title",title)
+        loginRows(JSONObject().put("op","save").put("id",base?.id.orEmpty()).put("title",title)
             .put("origin",origin).put("user",user).put("password",String(password)))
     } finally { password.fill('\u0000') }
 
-    fun trash(row: LoginRow) = rows(JSONObject().put("op","trash").put("id",row.id))
-    fun restore(row: LoginRow) = rows(JSONObject().put("op","restore").put("id",row.id))
-    fun reveal(row: LoginRow) = request(JSONObject().put("op","reveal").put("id",row.id)).getString(0).toCharArray()
+    fun trash(row: LoginRow) = loginRows(JSONObject().put("op","trash").put("id",row.id))
+    fun restore(row: LoginRow) = loginRows(JSONObject().put("op","restore").put("id",row.id))
+    fun reveal(row: LoginRow) = loginRequest(JSONObject().put("op","reveal").put("id",row.id)) { result ->
+        check(result.length() == 1)
+        val value = result.get(0) as? String ?: error("Invalid login reply")
+        check(value.isNotEmpty())
+        value.toCharArray()
+    }
 
     private fun authenticators(command: JSONObject): List<Authenticator>? {
         val items = request(command)

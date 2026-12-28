@@ -196,6 +196,24 @@ fn authenticators(engine: &Engine, out: &mut impl Write) -> Result<()> {
     send(out, &rows)
 }
 
+/// Normal Android operations address only an exact current, unconflicted
+/// login head of the requested view. Generic history still permits deliberate
+/// offline sibling branches; a stale UI reference is not such an edit.
+fn current_login(engine: &Engine, reference: ItemRef, view: View) -> Option<&Item> {
+    engine.history().preview_heads(view).into_iter().find_map(|(summary,item)| {
+        (summary.item == reference && !summary.conflict && matches!(item,Item::Login { .. }))
+            .then_some(item)
+    })
+}
+
+fn stale_login(engine: &Engine, path: &std::path::Path, out: &mut impl Write) -> Result<()> {
+    // A different process advancing the file is still an authority failure,
+    // not a recoverable UI selection. Only our current authenticated engine
+    // can ask the caller to refresh; send no item or secret here.
+    storage::confirm(path,&engine.snapshot())?;
+    send(out,&[json!({"error":"stale_login"})])
+}
+
 fn session() -> Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
@@ -257,6 +275,7 @@ fn session() -> Result<()> {
         loop {
             let mut cmd = read_command(&mut input)?;
             let change = match cmd.op.as_str() {
+                "logins" => break, // Read-only refresh through the checked outer list.
                 "code" => {
                     storage::confirm(&path, &engine.snapshot())?;
                     let (digits, window) =
@@ -325,21 +344,30 @@ fn session() -> Result<()> {
                         Change::Insert(item)
                     } else {
                         let r = reference(&cmd.id)?;
-                        if !matches!(engine.history().reveal(r)?, Item::Login { .. }) {
-                            return Err(Error::Invalid);
+                        if current_login(&engine,r,View::Live).is_none() {
+                            stale_login(&engine,&path,&mut out)?;
+                            continue;
                         }
                         Change::Replace(r, item)
                     }
                 }
-                "trash" => Change::Delete(reference(&cmd.id)?),
-                "restore" => Change::Restore(reference(&cmd.id)?),
+                "trash" | "restore" => {
+                    let r=reference(&cmd.id)?;
+                    let restore=cmd.op=="restore";
+                    let view=if restore { View::Trash } else { View::Live };
+                    if current_login(&engine,r,view).is_none() {
+                        stale_login(&engine,&path,&mut out)?;
+                        continue;
+                    }
+                    if restore { Change::Restore(r) } else { Change::Delete(r) }
+                }
                 "reveal" => {
-                    storage::confirm(&path, &engine.snapshot())?;
-                    let Item::Login { password, .. } =
-                        engine.history().reveal(reference(&cmd.id)?)?
+                    let Some(Item::Login { password, .. }) = current_login(&engine,reference(&cmd.id)?,View::Live)
                     else {
-                        return Err(Error::Invalid);
+                        stale_login(&engine,&path,&mut out)?;
+                        continue;
                     };
+                    storage::confirm(&path, &engine.snapshot())?;
                     send(&mut out, &[password])?;
                     continue;
                 }
