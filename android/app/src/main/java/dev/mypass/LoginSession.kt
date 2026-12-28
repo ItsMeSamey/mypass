@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
@@ -114,14 +115,22 @@ internal class LoginSession private constructor(context: Context, private val pr
     fun moveCode(item: Authenticator) = checkNotNull(authenticators(JSONObject()
         .put("op", if (item.deleted) "restoreCode" else "trashCode").put("id", item.id)))
 
-    fun enroll(issuer: String, user: String, seed: CharArray) = try {
+    fun enroll(issuer: String, user: String, seed: CharArray, settings: TotpEnrollment) = try {
         authenticators(JSONObject().put("op", "enroll").put("issuer", issuer).put("title", issuer)
-            .put("user", user).put("seed", String(seed).filterNot { it.isWhitespace() }.uppercase().trimEnd('=')))
+            .put("user", user).put("seed", String(seed).filterNot { it.isWhitespace() }.uppercase().trimEnd('='))
+            .put("algorithm", settings.algorithm).put("digits", settings.digits).put("period", settings.period))
     } finally { seed.fill('\u0000') }
 
-    fun code(item: Authenticator): Pair<String, Int> {
+    fun code(item: Authenticator): VerificationCode {
         val data = request(JSONObject().put("op", "code").put("id", item.id)).getJSONObject(0)
-        return data.getString("code") to data.getInt("remaining")
+        fun seconds(key: String): Long = when (val value = data.get(key)) {
+            is Int -> value.toLong()
+            is Long -> value
+            else -> error("Invalid code window")
+        }
+        val window = VerificationWindow.received(
+            seconds("start"), seconds("end"), System.currentTimeMillis(), SystemClock.elapsedRealtime())
+        return VerificationCode(data.get("code") as? String ?: error("Invalid verification code"), window)
     }
 
     private fun verifyProvider() {

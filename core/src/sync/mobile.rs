@@ -27,6 +27,28 @@ struct Command {
     issuer: String,
     #[serde(default)]
     seed: String,
+    #[serde(default = "default_algorithm")]
+    algorithm: String,
+    #[serde(default = "default_digits")]
+    digits: u8,
+    #[serde(default = "default_period")]
+    period: u32,
+}
+
+fn default_algorithm() -> String { "SHA1".into() }
+fn default_digits() -> u8 { 6 }
+fn default_period() -> u32 { 30 }
+
+fn take_totp_item(cmd: &mut Command) -> Item {
+    Item::Totp {
+        title: std::mem::take(&mut cmd.title),
+        issuer: std::mem::take(&mut cmd.issuer),
+        account: std::mem::take(&mut cmd.user),
+        secret_base32: std::mem::take(&mut cmd.seed),
+        algorithm: std::mem::take(&mut cmd.algorithm),
+        digits: cmd.digits,
+        period: cmd.period,
+    }
 }
 
 fn reference(key: &str) -> Result<ItemRef> {
@@ -48,6 +70,99 @@ fn send(output: &mut impl Write, value: &impl Serialize) -> Result<()> {
         .and_then(|_| output.flush())
         .map_err(|_| Error::Io)
 }
+fn send_code(
+    out: &mut impl Write,
+    code: &str,
+    window: crate::totp::Window,
+    now: u64,
+) -> Result<()> {
+    if now < window.start || now >= window.end {
+        return Err(Error::TooLate);
+    }
+    #[derive(Serialize)]
+    struct Code<'a> {
+        code: &'a str,
+        remaining: u64,
+        start: u64,
+        end: u64,
+    }
+    send(out, &[Code {
+        code,
+        remaining: window.end - now,
+        start: window.start,
+        end: window.end,
+    }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_settings_preserve_defaults_and_support_exact_model_domain() {
+        let base = json!({"op":"enroll","title":"Fixture","issuer":"Fixture","user":"synthetic",
+            "seed":"AAAAAAAAAAAAAAAA"});
+        let mut command: Command = serde_json::from_value(base.clone()).unwrap();
+        let default = take_totp_item(&mut command);
+        assert!(default.validate().is_ok());
+        assert!(matches!(default, Item::Totp { ref algorithm, digits:6, period:30, .. } if algorithm == "SHA1"));
+        assert!(command.seed.is_empty());
+        for algorithm in ["SHA1", "SHA256", "SHA512"] {
+            for digits in [6,8] {
+                for period in [1,45,300] {
+                    let mut value = base.clone();
+                    value["algorithm"] = json!(algorithm);
+                    value["digits"] = json!(digits);
+                    value["period"] = json!(period);
+                    let mut command: Command = serde_json::from_value(value).unwrap();
+                    let item = take_totp_item(&mut command);
+                    assert!(item.validate().is_ok());
+                    assert!(matches!(item, Item::Totp { algorithm:ref a, digits:d, period:p, .. }
+                        if a == algorithm && d == digits && p == period));
+                    assert!(command.seed.is_empty());
+                }
+            }
+        }
+        for (key, value) in [
+            ("algorithm",json!("SHA3")), ("algorithm",json!("sha1")), ("digits",json!(7)),
+            ("period",json!(0)), ("period",json!(301)),
+        ] {
+            let mut raw = base.clone();
+            raw[key] = value;
+            let mut command: Command = serde_json::from_value(raw).unwrap();
+            assert!(take_totp_item(&mut command).validate().is_err());
+        }
+        for (key, value) in [
+            ("algorithm",json!(null)), ("algorithm",json!(1)), ("digits",json!(null)),
+            ("digits",json!("8")), ("digits",json!(256)), ("period",json!(null)),
+            ("period",json!("30")), ("period",json!(-1)), ("period",json!(30.5)), ("unexpected",json!(1)),
+        ] {
+            let mut raw = base.clone();
+            raw[key] = value;
+            assert!(serde_json::from_value::<Command>(raw).is_err());
+        }
+    }
+
+    #[test]
+    fn code_response_preserves_old_remaining_and_exact_absolute_window() {
+        let window = crate::totp::Window { start: 30, end: 60 };
+        let mut out = Vec::new();
+        send_code(&mut out, "000000", window, 59).unwrap();
+        assert_eq!(out.last(), Some(&b'\n'));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            json!([{"code":"000000","remaining":1,"start":30,"end":60}]));
+        out.clear();
+        send_code(&mut out, "00000000", window, 30).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            json!([{"code":"00000000","remaining":30,"start":30,"end":60}]));
+        for invalid_now in [29,60,61] {
+            out.clear();
+            assert!(matches!(send_code(&mut out, "000000", window, invalid_now), Err(Error::TooLate)));
+            assert!(out.is_empty());
+        }
+    }
+}
+
 fn read_command(input: &mut impl BufRead) -> Result<Command> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(65536));
     input
@@ -151,32 +266,18 @@ fn session() -> Result<()> {
                         .map_err(|_| Error::Clock)?
                         .as_secs();
                     window.valid_now()?;
-                    #[derive(Serialize)]
-                    struct Code<'a> {
-                        code: &'a str,
-                        remaining: u64,
-                    }
-                    send(
+                    send_code(
                         &mut out,
-                        &[Code {
-                            code: std::str::from_utf8(&digits[17..]).map_err(|_| Error::Invalid)?,
-                            remaining: window.end.checked_sub(now).ok_or(Error::Clock)?,
-                        }],
+                        std::str::from_utf8(&digits[17..]).map_err(|_| Error::Invalid)?,
+                        window,
+                        now,
                     )?;
                     continue;
                 }
                 "authenticators" | "enroll" | "trashCode" | "restoreCode" => {
                     storage::confirm(&path, &engine.snapshot())?;
                     if cmd.op == "enroll" {
-                        let item = Item::Totp {
-                            title: std::mem::take(&mut cmd.title),
-                            issuer: std::mem::take(&mut cmd.issuer),
-                            account: std::mem::take(&mut cmd.user),
-                            secret_base32: std::mem::take(&mut cmd.seed),
-                            algorithm: "SHA1".into(),
-                            digits: 6,
-                            period: 30,
-                        };
+                        let item = take_totp_item(&mut cmd);
                         if item.validate().is_err() {
                             send(&mut out, &[json!({"error":"invalid"})])?;
                             continue;

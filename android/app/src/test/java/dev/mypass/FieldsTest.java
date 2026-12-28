@@ -11,6 +11,8 @@ import java.util.*;
 import java.time.Duration;
 import smallthingz.ui.components.NativeStandardIconButtonView;
 import smallthingz.ui.components.NativeTextField;
+import smallthingz.ui.components.NativeMaterialButtonView;
+import smallthingz.ui.components.NativeSegmentedChoice;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk=35)
@@ -23,6 +25,13 @@ public class FieldsTest {
         if(v instanceof ViewGroup) {
             ViewGroup g=(ViewGroup)v;
             for(int i=0;i<g.getChildCount();++i) scan(g.getChildAt(i));
+        }
+    }
+    private <T extends View> void collect(View v, Class<T> kind, List<T> result) {
+        if (kind.isInstance(v)) result.add(kind.cast(v));
+        if (v instanceof ViewGroup) {
+            var group=(ViewGroup)v;
+            for (int i=0;i<group.getChildCount();++i) collect(group.getChildAt(i),kind,result);
         }
     }
     @Test public void creationEyes() throws Exception {
@@ -228,7 +237,43 @@ public class FieldsTest {
             capture(a,"enroll");
             fields.clear();
             scan(decor);
-            assertEquals(3, fields.size());
+            assertEquals(4, fields.size());
+            assertEquals(3L, fields.stream().filter(View::isShown).count());
+            assertNotNull(fields.get(2).getTransformationMethod());
+            assertFalse(fields.get(3).isShown());
+            assertEquals("30",fields.get(3).getText().toString());
+
+            var buttons=new ArrayList<NativeMaterialButtonView>();
+            var choices=new ArrayList<NativeSegmentedChoice>();
+            collect(decor,NativeMaterialButtonView.class,buttons);
+            collect(decor,NativeSegmentedChoice.class,choices);
+            var advanced=buttons.stream().filter(b->"Collapsed".equals(String.valueOf(b.getStateDescription())))
+                .findFirst().orElseThrow();
+            assertEquals(2,choices.size());
+            assertTrue(choices.stream().noneMatch(View::isShown));
+            assertTrue(advanced.performClick());
+            clock.idle();
+            capture(a,"enroll-advanced");
+            assertEquals("Expanded",advanced.getStateDescription());
+            assertTrue(choices.stream().allMatch(View::isShown));
+            assertTrue(fields.get(3).isShown());
+            assertEquals(3,choices.get(0).getChildCount());
+            assertEquals(2,choices.get(1).getChildCount());
+            assertTrue(choices.get(0).getChildAt(1).performClick());
+            assertTrue(choices.get(1).getChildAt(1).performClick());
+            fields.get(3).setText("45");
+            assertTrue(advanced.performClick());
+            clock.idle();
+            capture(a,"enroll-collapsed");
+            assertEquals("Collapsed",advanced.getStateDescription());
+            assertFalse(fields.get(3).isShown());
+            assertTrue(choices.stream().noneMatch(View::isShown));
+            assertTrue(advanced.performClick());
+            clock.idle();
+            capture(a,"enroll-reopened");
+            assertEquals("45",fields.get(3).getText().toString());
+            assertTrue(choices.get(0).getChildAt(1).createAccessibilityNodeInfo().isChecked());
+            assertTrue(choices.get(1).getChildAt(1).createAccessibilityNodeInfo().isChecked());
             assertNotNull(fields.get(2).getTransformationMethod());
         }
     }

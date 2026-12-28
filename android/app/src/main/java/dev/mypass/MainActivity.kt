@@ -31,6 +31,9 @@ import smallthingz.ui.common.ToggleState
 import smallthingz.ui.components.NativeDecorativeIconView
 import smallthingz.ui.components.NativeDetailCardMarker
 import smallthingz.ui.components.NativeGroupLayout
+import smallthingz.ui.components.NativeChoice
+import smallthingz.ui.components.NativeChoiceSemantics
+import smallthingz.ui.components.NativeSegmentedChoice
 import smallthingz.ui.components.NativeToolbarActionTone
 import smallthingz.ui.components.NativeTopBarLayout.Slot
 import smallthingz.ui.reverb.ReverbTopBarLayout
@@ -319,7 +322,10 @@ class MainActivity : Activity() {
             } finally { secret?.fill('\u0000') }
             timer.post {
                 if (epoch != token) {
-                    (result.getOrNull() as? CharArray)?.fill('\u0000')
+                    when (val discarded = result.getOrNull()) {
+                        is CharArray -> discarded.fill('\u0000')
+                        is VerificationCode -> discarded.clear()
+                    }
                     return@post
                 }
                 busy = false
@@ -421,8 +427,10 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun field(name: String, value: String = "", sensitive: Boolean = false, panel: NativeGroupLayout? = null): EditText {
+    private fun field(name: String, value: String = "", sensitive: Boolean = false, panel: NativeGroupLayout? = null,
+                      leadingLabel: String? = null): EditText {
         val row = fieldRow(panel)
+        leadingLabel?.let { label(it, LABEL_LARGE, row) }
         val editor = appearance.compactField.createField(this, colors).apply {
             isSaveEnabled = false
             filterTouchesWhenObscured = true
@@ -1055,7 +1063,51 @@ class MainActivity : Activity() {
         val user = field("Account", panel = panel)
         val key = field("Setup key", sensitive = true, panel = panel)
         issuer.requestFocus()
-        label("Base32 · SHA-1 · 6 digits · 30 seconds")
+        var algorithm = TotpEnrollment.DEFAULT.algorithm
+        var digits = TotpEnrollment.DEFAULT.digits.toString()
+        lateinit var options: NativeGroupLayout
+        lateinit var advanced: NativeMaterialButtonView
+        lateinit var period: EditText
+        advanced = action("Advanced options") {
+            val expanded = options.visibility != View.VISIBLE
+            options.visibility = if (expanded) View.VISIBLE else View.GONE
+            val configured = TotpEnrollment.parse(algorithm, digits, period.text.toString())
+            val collapsedLabel = if (configured != null && (configured.algorithm != TotpEnrollment.DEFAULT.algorithm ||
+                configured.digits != TotpEnrollment.DEFAULT.digits || configured.period != TotpEnrollment.DEFAULT.period))
+                "Advanced · ${configured.algorithm.replace("SHA", "SHA-")} · ${configured.digits} · ${configured.period}s"
+                else "Advanced options"
+            advanced.bind(if (expanded) "Hide advanced options" else collapsedLabel, true, colors.buttonPalette)
+            advanced.stateDescription = if (expanded) "Expanded" else "Collapsed"
+        }
+        advanced.stateDescription = "Collapsed"
+        options = form().apply { visibility = View.GONE }
+        fun choose(title: String, values: List<Pair<String, String>>, selected: String, change: (String) -> Unit) {
+            val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val heading = LinearLayout(this)
+            label(title, LABEL_LARGE, heading)
+            column.addView(heading, LinearLayout.LayoutParams(-1, -2))
+            val choice = NativeSegmentedChoice(this, colors.settingsControls,
+                appearance.settingsSelectors.segmented.choiceStyle, activateOnFocusNavigation = false)
+            val choices = values.map { (id, text) -> NativeChoice(id, text, semantics = NativeChoiceSemantics.RADIO) }
+            choice.bind(choices, selected)
+            choice.onSelectionRequest = { id ->
+                if (busy || options.visibility != View.VISIBLE) false
+                else { change(id); choice.bind(choices, id); true }
+            }
+            controls.add(choice)
+            column.addView(choice, LinearLayout.LayoutParams(-1, -2))
+            options.append(column, options.childCount > 0)
+        }
+        choose("Algorithm", listOf("SHA1" to "SHA-1", "SHA256" to "SHA-256", "SHA512" to "SHA-512"), algorithm) {
+            algorithm = it
+        }
+        choose("Digits", listOf("6" to "6", "8" to "8"), digits) { digits = it }
+        period = field("Seconds", TotpEnrollment.DEFAULT.period.toString(), panel = options,
+            leadingLabel = "Period (seconds)").apply {
+            val fieldTypeface = typeface
+            inputType = InputType.TYPE_CLASS_NUMBER
+            typeface = fieldTypeface
+        }
         action("Add code", true) {
             val name = issuer.text.toString().trim()
             val account = user.text.toString().trim()
@@ -1067,8 +1119,16 @@ class MainActivity : Activity() {
                 notice = "Shorten the service, account or setup key."
                 return@action
             }
+            val settings = TotpEnrollment.parse(algorithm, digits, period.text.toString())
+            if (settings == null) {
+                options.visibility = View.VISIBLE
+                advanced.bind("Hide advanced options", true, colors.buttonPalette)
+                advanced.stateDescription = "Expanded"
+                notice = "Enter a period from 1 to 300 seconds."
+                return@action
+            }
             val seed = key.takeChars()
-            runTask("Unlock to retry.", seed, { session.enroll(name, account, seed) }) { rows ->
+            runTask("Unlock to retry.", seed, { session.enroll(name, account, seed, settings) }) { rows ->
                 if (rows == null) notice = "Check the service, account and Base32 key."
                 else showCodes(rows)
             }
@@ -1094,17 +1154,25 @@ class MainActivity : Activity() {
                     setPaddingRelative(dp(12), 0, 0, 0)
                 }
                 eye(line, "code") { shown ->
-                    runTask("Check your clock and unlock again.", job = { session.code(item) }) { (code, remaining) ->
-                        if (hasWindowFocus()) {
-                            value.setText(code.chunked(3).joinToString(" "))
-                            shown { value.setText("••• •••") }
-                            timer.postDelayed(hideLater, remaining * 1000L - System.currentTimeMillis() % 1000)
-                        }
+                    runTask("Check your clock and unlock again.", job = { session.code(item) }) { code ->
+                        try {
+                            if (hasWindowFocus()) {
+                                val remaining = code.window.remaining(System.currentTimeMillis(), SystemClock.elapsedRealtime())
+                                if (remaining == null) notice = "Code changed. Try again."
+                                else {
+                                    value.setText(String(code.digits).chunked(3).joinToString(" "))
+                                    shown { value.setText("••• •••") }
+                                    timer.postDelayed(hideLater, remaining)
+                                }
+                            }
+                        } finally { code.clear() }
                     }
                 }
                 icon(line, "Copy code", MaterialRoundedIcon.ContentCopy) {
-                    runTask("Check your clock and unlock again.", job = { session.code(item).first.toCharArray() }) { chars ->
-                        try { if (hasWindowFocus()) copySecret(chars) } finally { chars.fill('\u0000') }
+                    runTask("Check your clock and unlock again.", job = { session.code(item) }) { code ->
+                        try {
+                            if (hasWindowFocus()) copySecret(code.digits, code.window)
+                        } finally { code.clear() }
                     }
                 }
             }
@@ -1140,7 +1208,7 @@ class MainActivity : Activity() {
             }
         }
     }
-    private fun copySecret(data: CharArray) {
+    private fun copySecret(data: CharArray, codeWindow: VerificationWindow? = null) {
         val clipboard = getSystemService(ClipboardManager::class.java)!!
         val tag = java.util.UUID.randomUUID().toString()
         val clip = ClipData.newPlainText("MyPass", String(data))
@@ -1148,6 +1216,9 @@ class MainActivity : Activity() {
             putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
             putString("dev.mypass.tag", tag)
         }
+        val lifetime = if (codeWindow == null) 30_000L
+        else codeWindow.remaining(System.currentTimeMillis(), SystemClock.elapsedRealtime())?.coerceAtMost(30_000L)
+            ?: run { notice = "Code changed. Try again."; return }
         clipboard.setPrimaryClip(clip)
         timer.postDelayed({
             try {
@@ -1155,6 +1226,6 @@ class MainActivity : Activity() {
                     clipboard.primaryClipDescription?.extras?.getString("dev.mypass.tag") == tag)
                     clipboard.clearPrimaryClip()
             } catch (_: SecurityException) { /* Focus may have changed. */ }
-        }, 30_000)
+        }, lifetime)
     }
 }
