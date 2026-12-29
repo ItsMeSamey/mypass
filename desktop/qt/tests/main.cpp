@@ -1,11 +1,14 @@
 #include "linked.hpp"
 #include "../vault_shell.hpp"
+#include "../browser_server.hpp"
+#include "../passkey_server.hpp"
 #include <cstdio>
+#include <openssl/pem.h>
 namespace mp {
 // linked.hpp intentionally undefines its private CHECK macro. Keep this
 // independent fixture's assertion local and report only source location.
 #define ONBOARD_CHECK(expr) do { if (!(expr)) { \
-  qCritical() << "Onboarding check failed at" << __LINE__ << #expr; \
+  std::fprintf(stderr,"Onboarding check failed at %d: %s\n",__LINE__,#expr); \
   return false; } } while (false)
 inline bool onboardingTest(const QString &root) {
   auto xdg = QFile::encodeName(root + "/onboarding-data");
@@ -94,7 +97,7 @@ inline bool onboardingTest(const QString &root) {
       sync->trigger();
       return wait([&]{return w->settled();}) && !QApplication::activeModalWidget() &&
              !sync->isChecked() && !pw->isVisible() && pw->text().isEmpty() &&
-             w->message().contains("Centeral");
+             w->message().contains("MySync");
     };
     ONBOARD_CHECK(denied());
     auto helper = [&](QString name, QByteArray script) {
@@ -393,11 +396,133 @@ inline bool priorMarkerWindowTest(const QString &root) {
 }
 #undef PRIOR_CHECK
 }
+// Private standalone fixture only. It never uses the real user's data root,
+// runtime, session keyring or browser. Seed and verify are separate processes
+// around the actual unified foreground import command.
+static bool portableNativeFixture(bool verify,bool serve=false){
+  using namespace mp;
+  auto fail=[](const char *stage){std::fprintf(stderr,"Portable native fixture stage failed: %s\n",stage);return false;};
+  if(qgetenv("MYPASS_TEST_PORTABLE_NATIVE")!="1")return fail("fixture opt-in");
+  const auto base=qEnvironmentVariable("XDG_DATA_HOME"),runtime=qEnvironmentVariable("XDG_RUNTIME_DIR");
+  QFileInfo data(base),run(runtime);struct stat ds{},rs{};
+  if(!data.isAbsolute()||!run.isAbsolute()||data.isSymLink()||run.isSymLink()||!data.isDir()||!run.isDir())return fail("private path type");
+  if(data.dir().absolutePath()!=run.dir().absolutePath()||!data.dir().dirName().startsWith("mypass-check.")||data.fileName()!="data"||run.fileName()!="runtime")return fail("private sibling path naming");
+  if(lstat(QFile::encodeName(base).constData(),&ds)||lstat(QFile::encodeName(runtime).constData(),&rs)||ds.st_uid!=getuid()||rs.st_uid!=getuid()||(ds.st_mode&077)||(rs.st_mode&077))return fail("private directory owner/mode");
+  if(QFileInfo::exists(base+"/mypass")!=verify)return fail("synthetic vault fixture presence");
+  // The actual production preference is turned off solely for this private
+  // fixture; do not save or resume any session key during TTY/browser tests.
+  const QByteArray vaultPath=QFile::encodeName(base)+"/mypass/personal/vault.mypass";
+  QSettings prefs("ItsMeSamey","MyPass");prefs.setValue("resume/stay/"+QString::fromLatin1(QCryptographicHash::hash(vaultPath,QCryptographicHash::Sha256).toHex()),false);prefs.sync();
+  if(prefs.status()!=QSettings::NoError)return fail("synthetic resume preference");
+  VaultShell::fixtureUseInstalledRegistry();
+  auto wait=[](auto predicate,int timeout=20000){QElapsedTimer clock;clock.start();do{QCoreApplication::processEvents();QThread::msleep(3);}while(!predicate()&&clock.elapsed()<timeout);return predicate();};
+  VaultShell shell;shell.resize(900,520);shell.show();QApplication::setActiveWindow(&shell);
+  if(!wait([&]{return shell.fixtureReady()&&shell.fixtureWindow();}))return fail("registry catalog/window");
+  auto *window=shell.fixtureWindow();auto *pass=window->findChild<QLineEdit*>("password");
+  auto *confirm=window->findChild<QLineEdit*>("confirmation");auto *enter=window->findChild<QPushButton*>("enter");
+  if(!pass||!confirm||!enter||!pass->isVisible()||confirm->isVisible()==verify)return fail("password form mode");
+  pass->setText("synthetic-native-import-password");if(!verify)confirm->setText("synthetic-native-import-password");enter->click();
+  auto *tree=window->findChild<QTreeWidget*>();
+  if(!tree||!wait([&]{return window->settled()&&!pass->isVisible()&&shell.fixtureReady();}))return fail("vault create/unlock/registry receipt");
+  if(!verify){
+    auto *add=window->findChild<QPushButton*>("newLogin");if(!add||!add->isEnabled())return fail("ordinary login action");
+    QTimer::singleShot(0,window,[]{
+      auto dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+      for(auto pair:std::array<std::pair<const char*,const char*>,4>{{{"loginTitle","ordinary"},{"loginOrigin","https://login.example.test/signin"},{"loginUsername","ordinary-user"},{"loginPassword","ordinary-secret"}}}){
+        auto field=dialog->findChild<QLineEdit*>(pair.first);if(!field){dialog->reject();return;}field->setText(QString::fromLatin1(pair.second));
+      }
+      if(auto buttons=dialog->findChild<QDialogButtonBox*>()){if(auto ok=buttons->button(QDialogButtonBox::Save)){ok->click();return;}if(auto ok=buttons->button(QDialogButtonBox::Ok)){ok->click();return;}}
+      dialog->reject();
+    });
+    add->click();if(!wait([&]{return window->settled()&&tree->topLevelItemCount()==1;}))return fail("ordinary login commit/list");
+    window->deactivate();return wait([&]{return window->canSwitch();})||fail("seed retirement");
+  }
+  if(tree->topLevelItemCount()!=2)return fail("imported and ordinary list count");
+  if(serve){
+    BrowserServer browser(shell);PasskeyServer passkeys(shell);
+    QTimer poll;int approved=0;QObject::connect(&poll,&QTimer::timeout,window,[&]{
+      auto dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+      if(dialog->objectName()!="portablePasskeyChooser"&&dialog->objectName()!="portableFillChooser")return;
+      auto list=dialog->findChild<QListWidget*>();auto edit=dialog->findChild<QLineEdit*>();auto buttons=dialog->findChild<QDialogButtonBox*>();
+      if(!list||!edit||!buttons){dialog->reject();return;}
+      if(dialog->objectName()=="portableFillChooser"){
+        for(int row=0;row<list->count();++row)if(list->item(row)->text().startsWith("imported")){list->setCurrentRow(row);break;}
+        if(!list->currentItem()||!list->currentItem()->text().startsWith("imported")){dialog->reject();return;}
+      }
+      if(edit->isVisible())edit->setText("synthetic-native-import-password");
+      auto ok=buttons->button(QDialogButtonBox::Ok);if(ok&&ok->isEnabled()){++approved;ok->click();QApplication::setActiveWindow(&shell);QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});}
+    });
+    poll.start(20);QFile ready(runtime+"/portable-fixture-ready");
+    if(!ready.open(QIODevice::WriteOnly|QIODevice::NewOnly))return false;ready.close();
+    QTimer deadline;deadline.setSingleShot(true);QObject::connect(&deadline,&QTimer::timeout,&shell,[&]{qApp->quit();});deadline.start(90000);
+    QTimer done;QObject::connect(&done,&QTimer::timeout,&shell,[&]{if(QFileInfo::exists(runtime+"/portable-fixture-done"))qApp->quit();});done.start(100);
+    qApp->exec();window->deactivate();return approved>=2&&wait([&]{return window->canSwitch();});
+  }
+  // The actual actor/query and native choice dialog. No simulated actor reply.
+  const BrowserFillRequest input{"https://login.example.test","01234567-89ab-4def-8012-3456789abcde","https://login.example.test/signin"};
+  auto exercise=[&](const QString &title,bool reprompt,const QString &username,const QString &password){
+    bool finished=false,accepted=false;QTimer poll;
+    QObject::connect(&poll,&QTimer::timeout,window,[&]{
+      auto dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog||dialog->objectName()!="portableFillChooser")return;
+      auto list=dialog->findChild<QListWidget*>();auto edit=dialog->findChild<QLineEdit*>();auto buttons=dialog->findChild<QDialogButtonBox*>();
+      if(!list||list->count()!=2||!edit||!buttons){std::fputs("Portable fill fixture choice count/shape failed\n",stderr);poll.stop();dialog->reject();return;}
+      for(int row=0;row<list->count();++row)if(list->item(row)->text().startsWith(title)){list->setCurrentRow(row);break;}
+      if(!list->currentItem()||!list->currentItem()->text().startsWith(title)||edit->isVisible()!=reprompt){std::fputs("Portable fill fixture selection/reprompt visibility failed\n",stderr);poll.stop();dialog->reject();return;}
+      if(reprompt)edit->setText("synthetic-native-import-password");poll.stop();buttons->button(QDialogButtonBox::Ok)->click();QApplication::setActiveWindow(&shell);QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});
+    });
+    QApplication::setActiveWindow(&shell);
+    if(!window->offerNativeFill(input,[&](const QByteArray *bytes){
+      if(bytes){const auto obj=QJsonDocument::fromJson(*bytes).object();accepted=obj.size()==2&&obj["username"]==username&&obj["password"]==password;}
+      finished=true;
+    }))return fail("native fill offer");
+    poll.start(20);const bool complete=wait([&]{return finished;});poll.stop();
+    if(!complete)window->finishNativeFill(nullptr);
+    if(!complete||!accepted)std::fprintf(stderr,"Portable fill fixture callback: complete=%d accepted=%d\n",int(complete),int(accepted));
+    return complete&&accepted;
+  };
+  const bool ordinary=exercise("ordinary",false,"ordinary-user","ordinary-secret");
+  const bool imported=ordinary&&exercise("imported",true,"imported-user","imported-secret");
+  std::fprintf(stderr,"Portable native fill verified: ordinary=%d imported=%d\n",int(ordinary),int(imported));
+  bool passed=false,finished=false;
+  if(imported){
+    const BrowserPasskeyRequest pk{"https://login.example.test","example.test",QString::fromLatin1(QByteArray(32,'x').toBase64(QByteArray::Base64UrlEncoding|QByteArray::OmitTrailingEquals)),"01234567-89ab-4def-8012-3456789abcde",QJsonArray{"AQIDBA"}};
+    QTimer poll;QObject::connect(&poll,&QTimer::timeout,window,[&]{
+      auto dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog||dialog->objectName()!="portablePasskeyChooser")return;
+      auto list=dialog->findChild<QListWidget*>();auto edit=dialog->findChild<QLineEdit*>();auto buttons=dialog->findChild<QDialogButtonBox*>();
+      if(!list||list->count()!=1||!edit||!buttons){poll.stop();dialog->reject();return;}
+      edit->setText("synthetic-native-import-password");poll.stop();buttons->button(QDialogButtonBox::Ok)->click();QApplication::setActiveWindow(&shell);QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});
+    });
+    QApplication::setActiveWindow(&shell);
+    if(window->offerPasskey(pk,[&](const QByteArray *bytes,bool unavailable){
+      finished=true;if(!bytes||unavailable)return;
+      const auto obj=QJsonDocument::fromJson(*bytes).object();if(!validPasskeyAssertion(pk,obj)||obj["credentialId"]!="AQIDBA"||obj["userHandle"]!="BQYH")return;
+      const auto auth=passkeyBase64(obj["authenticatorData"].toString(),37,37),client=passkeyBase64(obj["clientDataJSON"].toString(),1,4096),signature=passkeyBase64(obj["signature"].toString(),1,80);
+      if(!auth||!client||!signature)return;
+      QByteArray message=*auth+QCryptographicHash::hash(*client,QCryptographicHash::Sha256);
+      BIO *bio=BIO_new_file("/usr/share/mypass/bitwarden-fixture-public.pem","r");if(!bio)return;
+      EVP_PKEY *key=PEM_read_bio_PUBKEY(bio,nullptr,nullptr,nullptr);BIO_free(bio);if(!key)return;
+      EVP_MD_CTX *ctx=EVP_MD_CTX_new();
+      if(ctx)passed=EVP_DigestVerifyInit(ctx,nullptr,EVP_sha256(),nullptr,key)==1&&
+         EVP_DigestVerify(ctx,reinterpret_cast<const unsigned char*>(signature->constData()),size_t(signature->size()),
+                          reinterpret_cast<const unsigned char*>(message.constData()),size_t(message.size()))==1;
+      EVP_MD_CTX_free(ctx);EVP_PKEY_free(key);
+    })){
+      poll.start(20);const bool complete=wait([&]{return finished;});poll.stop();if(!complete)window->finishPasskey(nullptr);
+    }
+  }
+  std::fprintf(stderr,"Portable native passkey verified: callback=%d signature=%d\n",int(finished),int(passed));
+  window->deactivate();return ordinary&&imported&&finished&&passed&&wait([&]{return window->canSwitch();});
+}
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
   if (app.platformName() != "offscreen")
     return 2;
   smallthingz::DesktopUi uiTheme(app);
+  if(app.arguments().contains("--portable-seed")||app.arguments().contains("--portable-verify")||app.arguments().contains("--portable-serve")){
+    const bool serve=app.arguments().contains("--portable-serve");
+    const bool ok=portableNativeFixture(serve||app.arguments().contains("--portable-verify"),serve);
+    std::fprintf(stderr,"MYPASS private portable native fixture: %s\n",ok?"PASS":"FAIL");return ok?0:1;
+  }
   QTemporaryDir temp(QDir::tempPath() + "/mypass-qt-XXXXXX");
   if (!temp.isValid())
     return 2;

@@ -65,7 +65,8 @@ struct Buffer {
   ~Buffer() { wipe(bytes); }
 };
 inline bool itemTargetOperation(int op) {
-  return op == MYPASS_READ_LOCAL || op == MYPASS_TOTP_CODE ||
+  return op == MYPASS_READ_LOCAL || op == MYPASS_TOTP_CODE || op==MYPASS_PORTABLE_PREVIEW ||
+         op==MYPASS_PORTABLE_FIELD || op==MYPASS_PORTABLE_TOTP ||
          op == MYPASS_REPLACE || op == MYPASS_DELETE ||
          op == MYPASS_RESTORE || op == MYPASS_REPLACE_TOTP ||
          op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
@@ -77,7 +78,8 @@ struct Answer {
   bool definitelyNotCommitted = false;
   Id durable{}, target{}, queried{}, readItem{}, readRevision{}, verifiedOrigin{};
   quint64 deadline = 0;
-  quint8 supplementalKind=0, supplementalField=0;
+  quint8 supplementalKind=0, supplementalField=0,portableKind=0;
+  quint16 portableIndex=0;
   // TOTP only: anchor at successful native disclosure, not queued UI receipt.
   qint64 totpWallAtCopy = -1, totpBootAtCopy = -1;
   Buffer payload;
@@ -129,7 +131,7 @@ inline QByteArray previewOffset(quint32 offset) {
   return result;
 }
 inline bool parsePreview(const QByteArray &b, bool trash, quint32 offset,
-                         quint32 &total, QList<Row> &rows, bool totp=false) {
+                         quint32 &total, QList<Row> &rows, bool totp=false,bool portable=false) {
   if (b.size() < 8 || b.size() > MYPASS_LOCAL_MAX_REQUEST) return false;
   const auto n = qFromLittleEndian<quint32>(b.constData());
   if (n > 12288 || offset > n || qFromLittleEndian<quint32>(b.constData()+4) != offset ||
@@ -144,7 +146,7 @@ inline bool parsePreview(const QByteArray &b, bool trash, quint32 offset,
     row.kind = quint8(b[pos+41]); pos += 42;
     const Row *previous = !next.isEmpty() ? &next.last() :
                           !rows.isEmpty() ? &rows.last() : nullptr;
-    if (row.kind > (totp ? 5 : 4) || (previous &&
+    if (row.kind > (portable ? 6 : totp ? 5 : 4) || (previous &&
         (previous->ref.id > row.ref.id ||
          (previous->ref.id == row.ref.id && previous->ref.revision >= row.ref.revision)))) return false;
     const int limits[]{512,1024,2048};
@@ -284,6 +286,16 @@ public:
     case MYPASS_READ_LOCAL:
     case MYPASS_SUPPLEMENTAL_FIELD:
     case MYPASS_SUPPLEMENTAL_EDIT_PREVIEW:
+    case MYPASS_PORTABLE_PREVIEW:
+    case MYPASS_PORTABLE_FIELD:
+    case MYPASS_PORTABLE_TOTP:
+    case MYPASS_PREVIEW_PORTABLE_LIVE:
+    case MYPASS_PREVIEW_PORTABLE_TRASH:
+    case MYPASS_EXCHANGE_PORTABLE:
+    case MYPASS_DESKTOP_PASSKEY_DISCOVER:
+    case MYPASS_DESKTOP_PASSKEY_ASSERT:
+    case MYPASS_DESKTOP_FILL_DISCOVER:
+    case MYPASS_DESKTOP_FILL_SELECTED:
     case MYPASS_RECONCILE:
       break;
     default:
@@ -317,6 +329,50 @@ public:
     return mypass_local_v2_submit(client.data(), b,
                                   size_t(packet.bytes.size()));
   }
+  // Native foreground-only import, source passwords/session/records remain
+  // in the Rust worker and official CLI. Only sanitized counts cross the ABI.
+  int beginImport(const QByteArray &cli,const QByteArray &digest,const QByteArray &runtime,
+                  int input,int output,Id &job) {
+    if (!opened||poisoned||digest.size()!=32||cli.isEmpty()||runtime.isEmpty()) return MYPASS_INVALID;
+    return mypass_local_v2_import_begin(client.data(),session.data(),
+        reinterpret_cast<const uint8_t*>(cli.constData()),size_t(cli.size()),
+        reinterpret_cast<const uint8_t*>(digest.constData()),
+        reinterpret_cast<const uint8_t*>(runtime.constData()),size_t(runtime.size()),input,output,job.data());
+  }
+  int reviewImport(Id job,std::array<uint64_t,15> &counts) {
+    if(!opened||poisoned||job==Id{})return MYPASS_INVALID;
+    return mypass_local_v2_import_review(client.data(),session.data(),job.data(),counts.data());
+  }
+  int setImportDefault(Id job,quint8 mode) {
+    if(!opened||poisoned||job==Id{}||mode>5)return MYPASS_INVALID;
+    return mypass_local_v2_import_default(client.data(),session.data(),job.data(),mode);
+  }
+  int cancelImport(Id job) {
+    if(!opened||poisoned||job==Id{})return MYPASS_INVALID;
+    return mypass_local_v2_import_cancel(client.data(),session.data(),job.data());
+  }
+  int commitImport(Id job,quint64 &count) {
+    if (!opened||poisoned||job==Id{}) return MYPASS_INVALID;
+    Pending p{session,token(),{},mypass_local_v2_now_ms()+60000,0};
+    if(p.admission==Id{})return MYPASS_RANDOM;
+    const auto rc=mypass_local_v2_import_commit(client.data(),session.data(),job.data(),p.admission.data(),p.deadline);
+    if(rc!=MYPASS_OK)return rc;
+    Lease l;
+    const int polled=wait(p,l);
+    if(polled!=MYPASS_OK)return MYPASS_UNCERTAIN;
+    if(l.length!=36&&l.length!=44)return MYPASS_UNCERTAIN;
+    Buffer reply;reply.bytes.resize(qsizetype(l.length));
+    const auto copy=mypass_local_v2_reply_copy(l.id.data(),reinterpret_cast<uint8_t*>(reply.bytes.data()),l.length);
+    const auto released=l.release();
+    if(copy!=MYPASS_OK||released!=MYPASS_OK||readId(reply.bytes.constData())!=p.admission||
+       readId(reply.bytes.constData()+20)!=Id{})return MYPASS_UNCERTAIN;
+    const auto status=qFromLittleEndian<qint32>(reply.bytes.constData()+16);
+    if(status<0)return l.length==36?status:MYPASS_UNCERTAIN;
+    if((status!=MYPASS_OK&&status!=MYPASS_COMMITTED)||l.length!=44)return MYPASS_UNCERTAIN;
+    count=qFromLittleEndian<quint64>(reply.bytes.constData()+36);
+    return status;
+  }
+
   int cancel(const Pending &p) {
     return mypass_local_v2_cancel(client.data(), p.expected.data(),
                                   p.admission.data());
@@ -373,6 +429,13 @@ public:
       a.readItem = readId(payload.constData());
       a.readRevision = readId(payload.constData() + 16);
     }
+    if ((op==MYPASS_PORTABLE_PREVIEW&&payload.size()==33)||
+        (op==MYPASS_PORTABLE_FIELD&&payload.size()>=35)||
+        (op==MYPASS_PORTABLE_TOTP&&payload.size()>=32)) {
+      a.readItem=readId(payload.constData());a.readRevision=readId(payload.constData()+16);
+      if(op==MYPASS_PORTABLE_FIELD){a.portableKind=quint8(payload[32]);a.portableIndex=qFromLittleEndian<quint16>(payload.constData()+33);}
+      if(op==MYPASS_PORTABLE_TOTP)a.portableKind=8;
+    }
     if ((op == MYPASS_SUPPLEMENTAL_FIELD && payload.size()==34) ||
         (op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW && payload.size()==33)) {
       a.readItem = readId(payload.constData());
@@ -402,7 +465,7 @@ public:
     reply.bytes.resize(qsizetype(l.length));
     const int copied = mypass_local_v2_reply_copy(
         l.id.data(), reinterpret_cast<uint8_t *>(reply.bytes.data()), l.length);
-    if (op == MYPASS_TOTP_CODE && copied == MYPASS_OK) {
+    if ((op == MYPASS_TOTP_CODE||op==MYPASS_PORTABLE_TOTP) && copied == MYPASS_OK) {
       a.totpBootAtCopy = bootMs();
       a.totpWallAtCopy = QDateTime::currentMSecsSinceEpoch();
     }
@@ -412,7 +475,7 @@ public:
       return a;
     }
     if (copied != MYPASS_OK || stale()) {
-      if (op == MYPASS_TOTP_CODE && copied == MYPASS_TOO_LATE && !stale())
+      if ((op == MYPASS_TOTP_CODE||op==MYPASS_PORTABLE_TOTP) && copied == MYPASS_TOO_LATE && !stale())
         a.status = MYPASS_TOO_LATE;
       return a;
     }
@@ -434,7 +497,8 @@ public:
       return a;
     }
     if (op == MYPASS_EXCHANGE && l.length != 36) return a;
-    if (!(op == MYPASS_EXCHANGE && code == MYPASS_COMMITTED) &&
+    if (op==MYPASS_EXCHANGE_PORTABLE && (l.length!=37 || quint8(b[36])>1)) return a;
+    if (!((op == MYPASS_EXCHANGE || op==MYPASS_EXCHANGE_PORTABLE) && code == MYPASS_COMMITTED) &&
         code != (p.durable == Id{} ? MYPASS_OK : MYPASS_COMMITTED))
       return a;
     const bool promote = op == MYPASS_CREATE || op == MYPASS_UNLOCK || op == MYPASS_UNLOCK_LINKED;
@@ -442,7 +506,10 @@ public:
                             op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
                             op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH ||
                             op == MYPASS_TOTP_CODE || op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE ||
-                            op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW;
+                            op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
+                            op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
+                            op==MYPASS_PREVIEW_PORTABLE_LIVE||op==MYPASS_PREVIEW_PORTABLE_TRASH||
+                            op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED;
     // Rust Reply.deadline is nonzero only for promotion or successful
     // disclosure. Keep exact nonpromotion COMMITTED receipts after a clock
     // boundary; do not use a late promotion or display a late disclosure.
@@ -460,7 +527,7 @@ public:
         // Only an exact completed, copied and released code reply is known
         // not to have a pending native lease or storage/owner error. Its
         // expiration is recoverable without locking the authenticated vault.
-        if (op==MYPASS_TOTP_CODE && validTotpPayload(QByteArrayView(b+36,qsizetype(l.length-36))))
+        if ((op==MYPASS_TOTP_CODE||op==MYPASS_PORTABLE_TOTP) && validTotpPayload(QByteArrayView(b+36,qsizetype(l.length-36))))
           a.status=MYPASS_TOO_LATE;
         return a;
       }

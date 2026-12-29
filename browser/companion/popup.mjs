@@ -98,3 +98,31 @@ async function prepareFill() {
   }
 }
 prepareFill().catch(() => {})
+
+const passkeyButton=el('passkeys')
+const passkeyScripts=[
+  {id:'mypass-passkey-isolated',js:['passkeys-isolated.js'],matches:['https://*/*'],runAt:'document_start',allFrames:false,world:'ISOLATED',persistAcrossSessions:true},
+  {id:'mypass-passkey-main',js:['passkeys-main.js'],matches:['https://*/*'],runAt:'document_start',allFrames:false,world:'MAIN',persistAcrossSessions:true}
+]
+async function passkeyEnabled(){
+  const granted=await chrome.permissions.contains({origins:['https://*/*']})
+  const scripts=await chrome.scripting.getRegisteredContentScripts({ids:passkeyScripts.map(s=>s.id)})
+  return granted&&scripts.length===2
+}
+async function refreshPasskeys(){passkeyButton.setAttribute('aria-pressed',String(await passkeyEnabled()))}
+passkeyButton.onclick=async event=>{
+  if(!event.isTrusted||!navigator.userActivation.isActive)return
+  try{
+    if(passkeyButton.getAttribute('aria-pressed')==='true'){
+      await chrome.scripting.unregisterContentScripts({ids:passkeyScripts.map(s=>s.id)})
+      await chrome.permissions.remove({origins:['https://*/*']})
+    }else{
+      if(!await chrome.permissions.request({origins:['https://*/*']}))return
+      const existing=await chrome.scripting.getRegisteredContentScripts({ids:passkeyScripts.map(s=>s.id)})
+      if(existing.length)await chrome.scripting.unregisterContentScripts({ids:existing.map(s=>s.id)})
+      await chrome.scripting.registerContentScripts(passkeyScripts)
+    }
+    await refreshPasskeys()
+  }catch{notice.textContent='Could not change passkey access.'}
+}
+refreshPasskeys().catch(()=>{})

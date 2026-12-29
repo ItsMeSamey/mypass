@@ -3,7 +3,7 @@ Description=MyPass session request
 
 [Service]
 StandardInput=socket
-ExecStart=/usr/lib/mypass/resume
+ExecStart=/usr/bin/mypass resume
 RuntimeMaxSec=3
 LimitCORE=0
 CapabilityBoundingSet=CAP_SYS_PTRACE

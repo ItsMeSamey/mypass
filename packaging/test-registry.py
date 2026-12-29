@@ -67,14 +67,14 @@ def run(binary, fixture):
         child_env = env | (overrides or {})
         for key in omit:
             child_env.pop(key, None)
-        result = subprocess.run([binary, *args], env=child_env, capture_output=True, timeout=3)
+        result = subprocess.run([binary, "registry", *args], env=child_env, capture_output=True, timeout=3)
         if success:
             assert result.returncode == 0, result.stderr
             return json.loads(result.stdout)
         assert result.returncode == 1 and result.stdout == b"", "unsafe socket fallback"
     def wire(command, base=data):
         return b"BASE " + os.fsencode(base).hex().encode() + b" " + command + b"\n"
-    first = subprocess.run([binary, "list"], env=env, check=True, capture_output=True, timeout=3)
+    first = subprocess.run([binary, "registry", "list"], env=env, check=True, capture_output=True, timeout=3)
     assert json.loads(first.stdout) == {"vaults": [], "selected": None, "remembered_unavailable": False}
     assert not (data / "mypass").exists()
     # An absent/empty/invalid runtime setting is not evidence that the
@@ -103,7 +103,7 @@ def run(binary, fixture):
         # its PID, and the only passed FD is the listening socket at fd 3.
         actions = [(os.POSIX_SPAWN_DUP2, listener.fileno(), 3)]
         def spawn(name):
-            return os.posix_spawn("/bin/sh", ["sh", "-c", 'LISTEN_PID=$$ LISTEN_FDS=1 LISTEN_FDNAMES="$2" exec "$1" serve', "mypass-fixture", binary, name], env, file_actions=actions)
+            return os.posix_spawn("/bin/sh", ["sh", "-c", 'LISTEN_PID=$$ LISTEN_FDS=1 LISTEN_FDNAMES="$2" exec "$1" registry serve', "mypass-fixture", binary, name], env, file_actions=actions)
         wrong = spawn("incorrect")
         try:
             wrong_status = wait(wrong, 3)

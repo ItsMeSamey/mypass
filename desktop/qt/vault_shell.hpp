@@ -144,16 +144,19 @@ class VaultShell final : public QWidget {
       name = "vault-" + hexId(token());
     open(name, {}, true);
   }
+#ifdef MYPASS_TEST_HARNESS
+  inline static bool fixtureInstalledRegistry=false;
+#endif
   void invoke(const QStringList &args, bool selectingNow = false) {
     if (closing || service.state() != QProcess::NotRunning) return;
     selecting = selectingNow;
     response.clear(); overflow = false;
 #ifdef MYPASS_TEST_REGISTRY
-    service.setProgram(QStringLiteral(MYPASS_TEST_REGISTRY));
+    service.setProgram(fixtureInstalledRegistry?QStringLiteral("/usr/bin/mypass"):QStringLiteral(MYPASS_TEST_REGISTRY));
 #else
-    service.setProgram("/usr/lib/mypass/mypassd");
+    service.setProgram("/usr/bin/mypass");
 #endif
-    service.setArguments(args);
+    service.setArguments(QStringList{"registry"}+args);
     service.start(QIODevice::ReadOnly);
     deadline.start(3000);
     controls();
@@ -292,9 +295,13 @@ public:
     invoke({"list"});
   }
   Window *browserWindow() const { return ready && current && current->canOfferBrowser() ? current : nullptr; }
+  Window *passkeyWindow() const { return browserWindow(); }
   void deactivate() { if (current) current->deactivate(); }
 #ifdef MYPASS_TEST_HARNESS
   void fixtureCatalog(Catalog next) { apply(std::move(next), false); }
+  // Test executable only: native package namespace binds the exact
+  // candidate at its production path. All regular CTest uses the build path.
+  static void fixtureUseInstalledRegistry(){fixtureInstalledRegistry=true;Window::fixtureUseInstalledCommand();}
   Window *fixtureWindow() const { return current; }
   QByteArray fixtureSlot() const { return slot; }
   bool fixtureReady() const { return ready && service.state() == QProcess::NotRunning; }

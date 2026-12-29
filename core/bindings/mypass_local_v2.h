@@ -22,7 +22,11 @@ enum mypass_local_op {
        Exchange repeats the account and returns OK or COMMITTED after a merge. */
     MYPASS_UNLOCK_LINKED, MYPASS_EXCHANGE,
     MYPASS_SUPPLEMENTAL_FIELD, MYPASS_SUPPLEMENTAL_EDIT_PREVIEW,
-    MYPASS_INSERT_SUPPLEMENTAL, MYPASS_REPLACE_SUPPLEMENTAL
+    MYPASS_INSERT_SUPPLEMENTAL, MYPASS_REPLACE_SUPPLEMENTAL,
+    MYPASS_PORTABLE_PREVIEW=26, MYPASS_PORTABLE_FIELD=27, MYPASS_EXCHANGE_PORTABLE=28,
+    MYPASS_PREVIEW_PORTABLE_LIVE=29, MYPASS_PREVIEW_PORTABLE_TRASH=30, MYPASS_PORTABLE_TOTP=31,
+    MYPASS_DESKTOP_PASSKEY_DISCOVER=32, MYPASS_DESKTOP_PASSKEY_ASSERT=33,
+    MYPASS_DESKTOP_FILL_DISCOVER=34, MYPASS_DESKTOP_FILL_SELECTED=35
 };
 enum mypass_local_status {
     MYPASS_OK = 0, MYPASS_PENDING = 1, MYPASS_COMMITTED = 2,
@@ -31,11 +35,14 @@ enum mypass_local_status {
     MYPASS_UNCERTAIN = -7, MYPASS_RANDOM = -8, MYPASS_LOCKED = -9,
     MYPASS_MISSING = -10, MYPASS_CLOCK = -11, MYPASS_RESOURCE = -12,
     MYPASS_CANCELED = -13, MYPASS_BUSY = -14, MYPASS_CLOSED = -15,
-    MYPASS_TOO_LATE = -16, MYPASS_STALE_ITEM = -17
+    MYPASS_TOO_LATE = -16, MYPASS_STALE_ITEM = -17, MYPASS_IMPORT_CONFLICT = -18
 };
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+int32_t mypass_desktop_command(int32_t argc,const char *const *argv);
 #endif
 
 /* 0 succeeds, 1 means pending, negative values are errors.
@@ -88,6 +95,23 @@ extern "C" {
 int32_t mypass_local_v2_open(const uint8_t *path, size_t len,
                              uint8_t *out_client16, uint8_t *out_session16);
 int32_t mypass_local_v2_submit(const uint8_t *client16, const uint8_t *request, size_t len);
+#if defined(__linux__) && !defined(__ANDROID__)
+/* Native trusted foreground UI only. begin duplicates real terminal fds.
+ * review outputs 15 sanitized counts (records, accepted, passkeys, rejected, default URI count,
+ * malformed, unsupported type, organization, attachment, reprompt, unsupported
+ * passkey, duplicate item, duplicate passkey, missing folder, bounds).
+ * 1=pending. commit consumes exact reviewed generation; poll admission as
+ * normal. No source credential bytes cross this ABI. */
+int32_t mypass_local_v2_import_begin(const uint8_t *client16,const uint8_t *session16,
+    const uint8_t *cli,size_t cli_len,const uint8_t *approved_digest32,
+    const uint8_t *runtime,size_t runtime_len,int32_t stdin_fd,int32_t stderr_fd,uint8_t *job16);
+int32_t mypass_local_v2_import_review(const uint8_t *client16,const uint8_t *session16,
+    const uint8_t *job16,uint64_t *counts15);
+int32_t mypass_local_v2_import_default(const uint8_t *client16,const uint8_t *session16,const uint8_t *job16,uint8_t mode);
+int32_t mypass_local_v2_import_cancel(const uint8_t *client16,const uint8_t *session16,const uint8_t *job16);
+int32_t mypass_local_v2_import_commit(const uint8_t *client16,const uint8_t *session16,
+    const uint8_t *job16,const uint8_t *admission16,uint64_t deadline);
+#endif
 int32_t mypass_local_v2_cancel(const uint8_t *client16, const uint8_t *expected_session16,
                                const uint8_t *admission16);
 int32_t mypass_local_v2_poll(const uint8_t *client16, const uint8_t *expected_session16,

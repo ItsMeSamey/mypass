@@ -99,7 +99,8 @@ impl Engine {
         let (session, plain) = Session::open(pass, &committed)?;
         let document: Document = serde_json::from_slice(&plain)
             .map_err(|_| Error::Authentication)?;
-        if document.schema != 3 || document.vault == [0;16] ||
+        if !matches!(document.schema, 3 | 4) ||
+            (document.schema == 3 && document.history.has_portable()) || document.vault == [0;16] ||
             document.created_by == [0;16] || bound.is_some_and(|id| id != document.vault)
             || document.history.receipt(document.created_by).is_some()
             || document.migrated_by.is_some_and(|id| id == [0;16] ||
@@ -217,6 +218,7 @@ impl Engine {
         }
         let mut next = self.document.clone();
         next.history.merge(incoming.history())?;
+        if next.history.has_portable() { next.schema=4; }
         if next.migrated_by.is_some_and(|id| next.history.receipt(id).is_some()) {
             return Err(Error::Conflict);
         }
@@ -228,6 +230,41 @@ impl Engine {
             return storage::confirm(path, self.committed.as_slice());
         }
         self.publish(path, next, fence)
+    }
+
+    /// Private migration boundary. Existing schema-3 vaults upgrade only on
+    /// a complete successful import; no new file, no partial write, no reset.
+    pub(crate) fn import_portable(&mut self, path: &Path,
+        plan: &crate::portable_import::Plan, fence: impl FnOnce() -> Result<()>) -> Result<usize> {
+        self.import_portable_checked(path,plan,|_|Ok(()),fence)
+    }
+    pub(crate) fn import_portable_checked(&mut self,path:&Path,plan:&crate::portable_import::Plan,
+        check:impl FnOnce(&History)->Result<()>,fence:impl FnOnce()->Result<()>)->Result<usize>{
+        let mut next = self.document.clone();
+        let inserted = next.history.import_portable(plan).map_err(|e|if e==Error::Conflict{Error::ImportConflict}else{e})?;
+        if next.history.receipt(next.created_by).is_some() ||
+           next.migrated_by.is_some_and(|id| next.history.receipt(id).is_some()) {
+            return Err(Error::ImportConflict)
+        }
+        check(&next.history)?;
+        if inserted == 0 {
+            fence()?;
+            storage::confirm(path, self.committed.as_slice())?;
+        } else {
+            next.schema = 4;
+            self.publish(path,next,fence)?;
+        }
+        Ok(inserted)
+    }
+
+    /// Reauthenticate the exact current encrypted vault for one deliberate
+    /// local field operation. No retained proof, no source credentials.
+    pub(crate) fn verify_local_password(&self,path:&Path,pass:&[u8])->Result<()> {
+        {let _guard=storage::current(path,&self.committed)?;}
+        let (_session,plain)=Session::open(pass,&self.committed)?;
+        drop(plain);
+        let _guard=storage::current(path,&self.committed)?;
+        Ok(())
     }
 
     pub fn snapshot(&self) -> Arc<Vec<u8>> { self.committed.clone() }
@@ -515,6 +552,18 @@ mod migration_tests {
 impl Engine {
     pub(crate) fn creation(&self) -> Id { self.document.created_by }
 
+    pub(crate) fn accept_portable(&mut self,path:&Path,incoming:&History,fence:impl FnOnce()->Result<()>)->Result<()> {
+        if !incoming.portable_only(){return Err(Error::Authentication);}
+        let mut next=self.document.clone();
+        next.history.merge(incoming)?;
+        if next.history.receipt(next.created_by).is_some()||
+           next.migrated_by.is_some_and(|id|next.history.receipt(id).is_some()){return Err(Error::Conflict);}
+        if next.history.identical(self.history()){
+            fence()?;return storage::confirm(path,&self.committed);
+        }
+        if next.history.has_portable(){next.schema=4;}
+        self.publish(path,next,fence)
+    }
     pub(crate) fn accept_logins(&mut self, path: &Path, incoming: &History, fence: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut next = self.document.clone();
         next.history.merge(incoming)?;

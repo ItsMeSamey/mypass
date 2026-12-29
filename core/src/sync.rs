@@ -364,6 +364,7 @@ mod tests {
 }
 
 mod mobile;
+pub(crate) mod portable;
 pub use mobile::mobile_stdio;
 
 // The Qt actor already owns the unlocked engine. Keep its publication fence

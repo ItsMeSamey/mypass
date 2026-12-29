@@ -10,6 +10,9 @@
 #include <memory>
 #include <functional>
 #include <optional>
+#ifdef MYPASS_TEST_HARNESS
+#include <cstdio>
+#endif
 #include <smallthingz/desktop_ui.hpp>
 #include <smallthingz/widgets.hpp>
 #include <QRandomGenerator>
@@ -707,6 +710,12 @@ class Window final : public QWidget {
   QPushButton fillLogin{"Fill login"};
   QString requestedSite;
   std::function<void(const LoginData *)> browserReply;
+  std::optional<BrowserPasskeyRequest> passkeyRequest;
+  std::function<void(const QByteArray *,bool)> passkeyReply;
+  QPointer<QDialog> passkeyDialog;
+  std::optional<BrowserFillRequest> nativeFillRequest;
+  std::function<void(const QByteArray*)> nativeFillReply;
+  QPointer<QDialog> nativeFillDialog;
   static bool browserEligible(const Row &row,const QString &site) {
     return row.kind==1 && !row.trashed && !row.conflict && !row.username.isEmpty() &&
            websiteMatches(row.origin,site);
@@ -789,6 +798,13 @@ class Window final : public QWidget {
   QTabBar tabs;
   QTreeWidget tree;
   QPointer<QDialog> editor;
+  QPointer<QDialog> portableDialog;
+  QPointer<QLabel> portableValue;
+  Ref portableRef{};
+  quint64 portableEpoch=0;
+  quint8 portableKind=0;
+  quint16 portableIndex=0;
+  bool portableCopy=false;
   int index() const {
     auto item = tree.currentItem();
     return item && !item->isHidden() ? item->data(0, Qt::UserRole).toInt() : -1;
@@ -808,11 +824,13 @@ class Window final : public QWidget {
     case 3: return "Card";
     case 4: return "Identity";
     case 5: return "Authenticator";
+    case 6: return "Imported entry";
     default: return "Unsupported item";
     }
   }
   void hideReveal() {
     ++revealEpoch;
+    if(portableValue){auto old=portableValue->text();portableValue->setText("••••••••");wipeText(old);}
     revealed.clear();
     revealed.hide(); masked.show();
     for(const auto &entry:supplementalRows) if(entry.value) entry.value->setText("••••••••");
@@ -900,12 +918,223 @@ class Window final : public QWidget {
       } else if(next==ReadIntent::View) showDetail();
       return;
     }
+    if(kind==6){
+      if(next==ReadIntent::View||next==ReadIntent::Edit){
+        auto body=reference(rows.at(i).ref);body.append(char(0));
+        request(MYPASS_PORTABLE_PREVIEW,std::move(body));
+      }
+      return;
+    }
     if (rows.at(i).kind == 5) {
       if (next == ReadIntent::View) { codeIntentEpoch=revealEpoch; request(MYPASS_TOTP_CODE,reference(rows.at(i).ref)); }
       return;
     }
     request(MYPASS_READ_LOCAL, reference(rows.at(i).ref));
   }
+  void choosePasskey(const QByteArray &bytes) {
+#ifdef MYPASS_TEST_HARNESS
+    std::fprintf(stderr,"Portable native passkey chooser: active=%d request=%d reply=%d\n",int(isActiveWindow()),int(bool(passkeyRequest)),int(bool(passkeyReply)));
+#endif
+    if(!passkeyRequest||!passkeyReply||!isActiveWindow()){finishPasskey(nullptr);return;}
+    const auto requestId=passkeyRequest->id;
+    const auto requestBytes=passkeyRequest->coreJson();
+    QJsonParseError err;const auto doc=QJsonDocument::fromJson(bytes,&err);const auto rows=doc.array();
+    if(err.error!=QJsonParseError::NoError||!doc.isArray()||rows.size()>256){finishPasskey(nullptr);return;}
+    if(rows.isEmpty()){finishPasskey(nullptr,true);return;}
+    QDialog dialog(this);setVaultEditor(&dialog);passkeyDialog=&dialog;
+    dialog.setWindowTitle("Use a passkey");dialog.setObjectName("portablePasskeyChooser");
+    QVBoxLayout layout(&dialog);
+    auto origin=new QLabel(passkeyRequest->origin,&dialog);origin->setTextFormat(Qt::PlainText);layout.addWidget(origin);
+    QListWidget choices;smallthingz::compact(choices);layout.addWidget(&choices);
+    bool valid=true;
+    for(const auto &value:rows){
+      const auto row=value.toObject();
+      const auto item=passkeyBase64(row["itemId"].toString(),16,16),revision=passkeyBase64(row["revisionId"].toString(),16,16);
+      const auto credential=passkeyBase64(row["credentialId"].toString(),1,1023),handle=passkeyBase64(row["userHandle"].toString(),1,64);
+      if(row.size()!=8||!item||!revision||!credential||!handle||row["rpId"]!=passkeyRequest->rpId||
+         !row["reprompt"].isBool()){valid=false;break;}
+      QString label=row["username"].toString();
+      if(label.isEmpty())label=row["displayName"].toString();
+      if(label.isEmpty())label="Passkey";
+      auto option=new QListWidgetItem(label,&choices);
+      option->setData(Qt::UserRole,*item+*revision);
+      option->setData(Qt::UserRole+1,*credential);
+    }
+    if(!valid){passkeyDialog.clear();setVaultEditor(nullptr);finishPasskey(nullptr);return;}
+    if(choices.count()==1)choices.setCurrentRow(0);
+    SecretLineEdit verify{QString()};verify.setEchoMode(QLineEdit::Password);
+    verify.setPlaceholderText("MyPass password");verify.setAccessibleName("Verify MyPass password");
+    layout.addWidget(&verify);
+    QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
+    buttons.button(QDialogButtonBox::Ok)->setText("Use passkey");
+    auto browser=buttons.addButton("Use browser",QDialogButtonBox::ActionRole);
+    bool browserFallback=false;connect(browser,&QPushButton::clicked,&dialog,[&]{browserFallback=true;dialog.reject();});
+    layout.addWidget(&buttons);
+    auto enabled=[&]{buttons.button(QDialogButtonBox::Ok)->setEnabled(choices.currentItem()&&!verify.text().isEmpty());};
+    connect(&choices,&QListWidget::currentItemChanged,&dialog,[&](QListWidgetItem*,QListWidgetItem*){enabled();});
+    connect(&verify,&QLineEdit::textChanged,&dialog,[&](const QString&){enabled();});
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    connect(qApp,&QGuiApplication::applicationStateChanged,&dialog,[&](Qt::ApplicationState state){if(state!=Qt::ApplicationActive)dialog.reject();});
+    QShortcut lockEditor(QKeySequence("Ctrl+L"),&dialog);connect(&lockEditor,&QShortcut::activated,this,[this]{seal();});
+    QTimer::singleShot(55000,&dialog,&QDialog::reject);
+    enabled();dialog.resize(380,280);
+    const bool accepted=dialog.exec()==QDialog::Accepted;
+    Buffer localPassword;auto text=verify.text();verify.clear();if(accepted)localPassword.bytes=text.toUtf8();wipeText(text);
+    auto choice=choices.currentItem();
+    QByteArray ref,credential;
+    if(choice){ref=choice->data(Qt::UserRole).toByteArray();credential=choice->data(Qt::UserRole+1).toByteArray();}
+    passkeyDialog.clear();setVaultEditor(nullptr);
+#ifdef MYPASS_TEST_HARNESS
+    std::fprintf(stderr,"Portable native passkey selection: accepted=%d ref=%d credential=%d active=%d\n",int(accepted),int(ref.size()==32),int(!credential.isEmpty()),int(active));
+#endif
+    if(browserFallback){finishPasskey(nullptr,true);return;}
+    if(!accepted||!choice||!passkeyRequest||!passkeyReply||passkeyRequest->id!=requestId||
+       ref.size()!=32||credential.isEmpty()||credential.size()>1023||
+       localPassword.bytes.isEmpty()||localPassword.bytes.size()>1024||!active||stop){
+      finishPasskey(nullptr);return;
+    }
+    Buffer body;body.bytes.resize(4);qToLittleEndian<quint32>(quint32(requestBytes.size()),body.bytes.data());
+    body.bytes.append(requestBytes);body.bytes.append(ref);
+    char len[2];qToLittleEndian<quint16>(quint16(credential.size()),len);body.bytes.append(len,2);
+    body.bytes.append(credential);body.bytes.append(localPassword.bytes);
+    request(MYPASS_DESKTOP_PASSKEY_ASSERT,std::move(body.bytes));
+  }
+  void chooseNativeFill(const QByteArray &bytes){
+#ifdef MYPASS_TEST_HARNESS
+    std::fprintf(stderr,"Portable native fill chooser: active=%d request=%d reply=%d\n",int(isActiveWindow()),int(bool(nativeFillRequest)),int(bool(nativeFillReply)));
+#endif
+    if(!nativeFillRequest||!nativeFillReply||!isActiveWindow()){finishNativeFill(nullptr);return;}
+    const auto requestId=nativeFillRequest->id;const auto requestBytes=nativeFillRequest->coreJson();
+    QJsonParseError err;const auto offer=QJsonDocument::fromJson(bytes,&err).object();const auto rows=offer["rows"].toArray();
+    if(err.error!=QJsonParseError::NoError||offer.size()!=2||!offer["rows"].isArray()||!offer["unsupported"].isBool()||rows.size()>256||rows.isEmpty()){
+      finishNativeFill(nullptr);return;
+    }
+    QDialog dialog(this);setVaultEditor(&dialog);nativeFillDialog=&dialog;dialog.setWindowTitle("Fill login");dialog.setObjectName("portableFillChooser");
+    QVBoxLayout layout(&dialog);auto site=new QLabel(nativeFillRequest->origin,&dialog);site->setTextFormat(Qt::PlainText);layout.addWidget(site);
+    QListWidget choices;smallthingz::compact(choices);layout.addWidget(&choices);bool valid=true;
+    for(const auto &value:rows){
+      const auto row=value.toObject();const auto id=passkeyBase64(row["itemId"].toString(),16,16),revision=passkeyBase64(row["revisionId"].toString(),16,16);
+      if(row.size()!=5||!id||!revision||!row["reprompt"].isBool()||!row["title"].isString()||!row["username"].isString()){valid=false;break;}
+      auto choice=new QListWidgetItem(row["title"].toString()+" — "+row["username"].toString(),&choices);
+      choice->setData(Qt::UserRole,*id+*revision);choice->setData(Qt::UserRole+1,row["reprompt"].toBool());
+    }
+    if(!valid){nativeFillDialog.clear();setVaultEditor(nullptr);finishNativeFill(nullptr);return;}
+    if(choices.count()==1)choices.setCurrentRow(0);
+    SecretLineEdit verify{QString()};verify.setEchoMode(QLineEdit::Password);verify.setPlaceholderText("MyPass password");layout.addWidget(&verify);
+    QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);buttons.button(QDialogButtonBox::Ok)->setText("Fill");layout.addWidget(&buttons);
+    auto reprompt=[&]{return choices.currentItem()&&choices.currentItem()->data(Qt::UserRole+1).toBool();};
+    auto enabled=[&]{verify.setVisible(reprompt());buttons.button(QDialogButtonBox::Ok)->setEnabled(choices.currentItem()&&(!reprompt()||!verify.text().isEmpty()));};
+    connect(&choices,&QListWidget::currentItemChanged,&dialog,[&](QListWidgetItem*,QListWidgetItem*){verify.clear();enabled();});
+    connect(&verify,&QLineEdit::textChanged,&dialog,[&](const QString&){enabled();});
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    connect(qApp,&QGuiApplication::applicationStateChanged,&dialog,[&](Qt::ApplicationState state){if(state!=Qt::ApplicationActive)dialog.reject();});
+    QShortcut lockEditor(QKeySequence("Ctrl+L"),&dialog);connect(&lockEditor,&QShortcut::activated,this,[this]{seal();});
+    QTimer::singleShot(55000,&dialog,&QDialog::reject);enabled();dialog.resize(380,280);
+    const bool accepted=dialog.exec()==QDialog::Accepted;
+    Buffer proof;auto entered=verify.text();verify.clear();if(accepted&&reprompt())proof.bytes=entered.toUtf8();wipeText(entered);
+    const auto choice=choices.currentItem();const auto ref=choice?choice->data(Qt::UserRole).toByteArray():QByteArray{};
+    const bool need=reprompt();nativeFillDialog.clear();setVaultEditor(nullptr);
+#ifdef MYPASS_TEST_HARNESS
+    std::fprintf(stderr,"Portable native fill selection: accepted=%d ref=%d proof=%d active=%d\n",int(accepted),int(ref.size()==32),int(!proof.bytes.isEmpty()),int(active));
+#endif
+    if(!accepted||!choice||!nativeFillRequest||!nativeFillReply||nativeFillRequest->id!=requestId||ref.size()!=32||
+       (need&&proof.bytes.isEmpty())||proof.bytes.size()>1024||!active||stop){finishNativeFill(nullptr);return;}
+    Buffer body;body.bytes.resize(4);qToLittleEndian<quint32>(quint32(requestBytes.size()),body.bytes.data());
+    body.bytes.append(requestBytes);body.bytes.append(ref);body.bytes.append(proof.bytes);
+    request(MYPASS_DESKTOP_FILL_SELECTED,std::move(body.bytes));
+  }
+  bool portableReauth(QByteArray &proof) {
+    if(!portableDialog)return false;
+    QDialog prompt(portableDialog);
+    prompt.setWindowTitle("Verify password");
+    QVBoxLayout layout(&prompt);
+    SecretLineEdit input{QString()};input.setEchoMode(QLineEdit::Password);
+    input.setPlaceholderText("MyPass password");input.setAccessibleName("MyPass password");
+    layout.addWidget(&input);
+    QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
+    layout.addWidget(&buttons);
+    connect(&buttons,&QDialogButtonBox::accepted,&prompt,&QDialog::accept);
+    connect(&buttons,&QDialogButtonBox::rejected,&prompt,&QDialog::reject);
+    connect(qApp,&QGuiApplication::applicationStateChanged,&prompt,[&](Qt::ApplicationState x){if(x!=Qt::ApplicationActive)prompt.reject();});
+    input.setFocus();
+    const bool accepted=prompt.exec()==QDialog::Accepted;
+    auto text=input.text();input.clear();
+    if(accepted&&!text.isEmpty())proof=text.toUtf8();
+    wipeText(text);return accepted&&!proof.isEmpty()&&proof.size()<=1024;
+  }
+  void openPortable(const QByteArray &bytes,Ref expected) {
+    if(!selectedRef(expected)||!isActiveWindow())return;
+    QJsonParseError error;const auto doc=QJsonDocument::fromJson(bytes,&error);
+    const auto object=doc.object();
+    const auto fields=object.value("fields").toArray(),keys=object.value("passkeys").toArray();
+    if(error.error!=QJsonParseError::NoError||object.size()!=10||!object.value("title").isString()||
+       !object.value("category").isString()||!object.value("reprompt").isBool()||
+       !object.value("totp").isBool()||!object.value("totp_present").isBool()||!object.value("fields").isArray()||!object.value("passkeys").isArray()||
+       fields.size()>4096||keys.size()>64)return;
+    const bool reprompt=object.value("reprompt").toBool();
+    QDialog dialog(this);setVaultEditor(&dialog);portableDialog=&dialog;portableRef=expected;
+    dialog.setWindowTitle(object.value("title").toString());
+    auto layout=new QVBoxLayout(&dialog);
+    auto info=new QLabel(object.value("folder").toString(),&dialog);info->setTextFormat(Qt::PlainText);
+    if(!info->text().isEmpty())layout->addWidget(info);else info->hide();
+    auto list=new QTreeWidget(&dialog);list->setHeaderHidden(true);list->setRootIsDecorated(false);
+    list->setUniformRowHeights(true);smallthingz::compact(*list);
+    bool valid=true;
+    for(const auto &row:fields){
+      const auto f=row.toObject();const auto k=f.value("kind").toInt(-1),i=f.value("index").toInt(-1);
+      const auto label=f.value("label").toString();
+      if(f.size()!=4||k<1||k>7||i<0||i>65535||!f.value("label").isString()||
+         !f.value("concealed").isBool()||label.size()>8192){valid=false;break;}
+      auto item=new QTreeWidgetItem(list,{label});item->setData(0,Qt::UserRole,k);item->setData(0,Qt::UserRole+1,i);
+    }
+    if(object.value("totp").toBool()){
+      auto item=new QTreeWidgetItem(list,{"One-time code"});item->setData(0,Qt::UserRole,8);item->setData(0,Qt::UserRole+1,0);
+    }else if(object.value("totp_present").toBool()){
+      auto item=new QTreeWidgetItem(list,{"Authenticator · unsupported format"});item->setDisabled(true);
+    }
+    for(const auto &row:keys){
+      const auto key=row.toObject();
+      if(key.size()!=3||!key.value("rp_id").isString()){valid=false;break;}
+      auto item=new QTreeWidgetItem(list,{"Passkey · "+key.value("rp_id").toString()});
+      item->setData(0,Qt::UserRole,0);item->setDisabled(true);
+    }
+    if(!valid){portableDialog.clear();setVaultEditor(nullptr);return;}
+    layout->addWidget(list,1);
+    auto value=new QLabel("••••••••",&dialog);value->setTextFormat(Qt::PlainText);value->setWordWrap(true);
+    value->setTextInteractionFlags(Qt::NoTextInteraction);portableValue=value;layout->addWidget(value);
+    auto buttons=new QHBoxLayout;auto show=new QPushButton(&dialog),copyField=new QPushButton(&dialog);
+    symbol(*show,"view-visible","Reveal selected field");symbol(*copyField,"edit-copy","Copy selected field");
+    buttons->addStretch();buttons->addWidget(show);buttons->addWidget(copyField);layout->addLayout(buttons);
+    auto select=[&]{
+      hideReveal();auto item=list->currentItem();const bool enabled=item&&item->data(0,Qt::UserRole).toInt()>0;
+      show->setEnabled(enabled);copyField->setEnabled(enabled);
+    };
+    connect(list,&QTreeWidget::currentItemChanged,&dialog,[&](QTreeWidgetItem*,QTreeWidgetItem*){select();});
+    auto access=[&,expected](bool clipboard){
+      if(!dialog.isActiveWindow()||busy||!selectedRef(expected))return;
+      auto item=list->currentItem();if(!item)return;
+      const int k=item->data(0,Qt::UserRole).toInt(),i=item->data(0,Qt::UserRole+1).toInt();
+      if(k<1||k>8)return;
+      Buffer proof;
+      if(reprompt&&!portableReauth(proof.bytes))return;
+      if(!selectedRef(expected)||QApplication::activeModalWidget()!=&dialog)return;
+      hideReveal();portableEpoch=revealEpoch;portableKind=quint8(k);portableIndex=quint16(i);portableCopy=clipboard;
+      auto body=reference(expected);
+      if(k!=8){body.append(char(k));char indexBytes[2];qToLittleEndian<quint16>(quint16(i),indexBytes);body.append(indexBytes,2);}
+      body.append(proof.bytes);request(k==8?MYPASS_PORTABLE_TOTP:MYPASS_PORTABLE_FIELD,std::move(body));
+    };
+    connect(show,&QPushButton::clicked,&dialog,[&]{access(false);});
+    connect(copyField,&QPushButton::clicked,&dialog,[&]{access(true);});
+    connect(qApp,&QGuiApplication::applicationStateChanged,&dialog,[&](Qt::ApplicationState state){
+      if(state!=Qt::ApplicationActive){hideReveal();dialog.reject();}
+    });
+    QShortcut lockEditor(QKeySequence("Ctrl+L"),&dialog);connect(&lockEditor,&QShortcut::activated,this,[this]{seal();});
+    if(list->topLevelItemCount())list->setCurrentItem(list->topLevelItem(0));else select();
+    dialog.resize(460,360);dialog.exec();hideReveal();portableValue.clear();portableDialog.clear();portableRef={};
+    setVaultEditor(nullptr);
+  }
+
   void requestSupplemental(quint8 kind,quint8 field,bool clipboard) {
     const int i=index();
     if(i<0||i>=rows.size()||!selectedRef(rows.at(i).ref)||rows.at(i).kind!=kind||
@@ -1000,7 +1229,7 @@ class Window final : public QWidget {
     addIdentity.setEnabled(ready && !trash);
     addTotp.setEnabled(ready && !trash);
     const auto kind = selected ? rows.at(i).kind : 0;
-    edit.setEnabled(ready && !trash && selected && kind && kind!=5);
+    edit.setEnabled(ready && !trash && selected && kind && kind!=5 && kind!=6);
     view.setEnabled(ready && !trash && selected && kind && kind!=5);
     reveal.setEnabled(ready && !trash && selected && kind == 1);
     copy.setEnabled(reveal.isEnabled());
@@ -1008,8 +1237,8 @@ class Window final : public QWidget {
     for(auto *b:{&showCode,&copyCode,&replaceSeed}) {
       b->setVisible(authenticator); b->setEnabled(ready&&authenticator);
     }
-    edit.setVisible(selected && !authenticator && !trash);
-    view.setVisible(selected && !authenticator && !trash && kind==2);
+    edit.setVisible(selected && !authenticator && !trash && kind!=6);
+    view.setVisible(selected && !authenticator && !trash && (kind==2||kind==6));
     updateSupplemental(kind,selected,ready);
     copyUser->setEnabled(ready && kind==1 && !trash && !rows.at(i).username.isEmpty());
     for(auto *b:{&reveal,&copy}) b->setVisible(selected && kind == 1 && !trash);
@@ -1100,7 +1329,7 @@ class Window final : public QWidget {
       previous = rows.at(i).ref.id;
     clearRows();
     restoreSelection = previous;
-    request(tabs.currentIndex() == 1 ? MYPASS_PREVIEW_TOTP_TRASH : MYPASS_PREVIEW_TOTP_LIVE,
+    request(tabs.currentIndex() == 1 ? MYPASS_PREVIEW_PORTABLE_TRASH : MYPASS_PREVIEW_PORTABLE_LIVE,
             previewOffset(0));
   }
   void seal() {
@@ -1112,6 +1341,8 @@ class Window final : public QWidget {
     if (stop.exchange(true))
       return;
     finishBrowser(nullptr);
+    finishPasskey(nullptr);
+    finishNativeFill(nullptr);
     ++generation;
     active = false;
     recoveryOnly = false;
@@ -1673,12 +1904,20 @@ class Window final : public QWidget {
     request(fresh?MYPASS_INSERT_TOTP:MYPASS_REPLACE_TOTP,std::move(accepted.bytes));
   }
   void receive(int op, Answer &a) {
+#ifdef MYPASS_TEST_HARNESS
+    if(op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED||op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT)
+      std::fprintf(stderr,"Portable native actor receipt: op=%d status=%d activeWindow=%d active=%d\n",op,a.status,int(isActiveWindow()),int(active));
+#endif
     if (op == MYPASS_EXCHANGE && a.status == MYPASS_UNAVAILABLE) {
-      syncWarning = "Sync pending. Check Centeral and unlock again.";
+      syncWarning = "Sync pending. Check MySync and unlock again.";
       busy = false;
       return reload();
     }
     if (op == MYPASS_EXCHANGE) syncWarning.clear();
+    if(op==MYPASS_EXCHANGE_PORTABLE&&(a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_AUTHENTICATION||
+       a.status==MYPASS_CANCELED||a.status==MYPASS_TOO_LATE)){
+      wipe(a.payload.bytes);busy=false;return reload();
+    }
     // Expiry detected by a rejected code disclosure after releasing its
     // lease does not revoke the authenticated actor. Request a fresh code.
     if (op==MYPASS_TOTP_CODE && a.status==MYPASS_TOO_LATE) {
@@ -1694,6 +1933,21 @@ class Window final : public QWidget {
       hideReveal();
       staleItemRefresh = true;
       return reload(false);
+    }
+    if((op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP)&&
+       (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_TOO_LATE)){
+      wipe(a.payload.bytes);busy=false;controls();hideReveal();
+      if(portableValue)portableValue->setText(a.status==MYPASS_AUTHENTICATION?"Verification failed":"Unavailable");
+      return;
+    }
+    if((op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT)&&
+       (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_MISSING||
+        a.status==MYPASS_STALE_ITEM||a.status==MYPASS_CANCELED||a.status==MYPASS_TOO_LATE||a.status==MYPASS_INVALID)){
+      wipe(a.payload.bytes);busy=false;finishPasskey(nullptr,a.status==MYPASS_UNAVAILABLE);controls();return;
+    }
+    if((op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED)&&
+       (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_MISSING||a.status==MYPASS_STALE_ITEM||a.status==MYPASS_CANCELED||a.status==MYPASS_TOO_LATE||a.status==MYPASS_INVALID)){
+      wipe(a.payload.bytes);busy=false;finishNativeFill(nullptr);controls();return;
     }
     // Never transiently re-enable the previous session on an error.
     if (a.status != MYPASS_OK && a.status != MYPASS_COMMITTED) {
@@ -1713,7 +1967,10 @@ class Window final : public QWidget {
                                  op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
                                  op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE ||
                                  op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
-                                 op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH;
+                                 op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH ||
+                                 op==MYPASS_PREVIEW_PORTABLE_LIVE||op==MYPASS_PREVIEW_PORTABLE_TRASH||
+                                 op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
+                                 op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED;
     if (expiringSuccess && mypass_local_v2_now_ms() >= a.deadline) {
       wipe(a.payload.bytes);
       if (op == MYPASS_CREATE)
@@ -1724,6 +1981,11 @@ class Window final : public QWidget {
     busy = false;
     const auto &b = a.payload.bytes;
     switch (op) {
+    case MYPASS_EXCHANGE:
+      if(active&&!linked.isEmpty()&&directory){request(MYPASS_EXCHANGE_PORTABLE);return;}
+      break;
+    case MYPASS_EXCHANGE_PORTABLE:
+      wipe(a.payload.bytes);break;
     case MYPASS_CREATE:
     case MYPASS_UNLOCK:
       requiresUnlock = true;
@@ -1750,8 +2012,12 @@ class Window final : public QWidget {
     case MYPASS_PREVIEW_TRASH:
     case MYPASS_PREVIEW_TOTP_LIVE:
     case MYPASS_PREVIEW_TOTP_TRASH:
-      if (!parsePreview(b, op == MYPASS_PREVIEW_TRASH || op == MYPASS_PREVIEW_TOTP_TRASH, quint32(rows.size()), previewTotal, rows,
-                        op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH)) {
+    case MYPASS_PREVIEW_PORTABLE_LIVE:
+    case MYPASS_PREVIEW_PORTABLE_TRASH:
+      if (!parsePreview(b, op == MYPASS_PREVIEW_TRASH || op == MYPASS_PREVIEW_TOTP_TRASH||op==MYPASS_PREVIEW_PORTABLE_TRASH,
+                        quint32(rows.size()), previewTotal, rows,
+                        op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH,
+                        op==MYPASS_PREVIEW_PORTABLE_LIVE||op==MYPASS_PREVIEW_PORTABLE_TRASH)) {
         retire(true);
         return;
       }
@@ -1763,6 +2029,56 @@ class Window final : public QWidget {
       if (std::exchange(staleItemRefresh,false))
         status.setText(withRetirementWarning("Entry changed. Open it again.",sessionWarning));
       return;
+    case MYPASS_DESKTOP_FILL_DISCOVER:{controls();chooseNativeFill(b);wipe(a.payload.bytes);return;}
+    case MYPASS_DESKTOP_FILL_SELECTED:{
+      controls();const auto value=QJsonDocument::fromJson(b).object();
+      if(nativeFillRequest&&nativeFillReply&&isActiveWindow()&&value.size()==2&&value["username"].isString()&&value["password"].isString())finishNativeFill(&b);
+      else finishNativeFill(nullptr);wipe(a.payload.bytes);return;
+    }
+    case MYPASS_DESKTOP_PASSKEY_DISCOVER:{
+      controls();choosePasskey(b);wipe(a.payload.bytes);return;
+    }
+    case MYPASS_DESKTOP_PASSKEY_ASSERT:{
+      controls();
+      const auto obj=QJsonDocument::fromJson(b).object();
+      if(passkeyRequest&&passkeyReply&&isActiveWindow()&&validPasskeyAssertion(*passkeyRequest,obj))
+        finishPasskey(&b);
+      else finishPasskey(nullptr);
+      wipe(a.payload.bytes);return;
+    }
+    case MYPASS_PORTABLE_PREVIEW:{
+      const Ref expected{a.readItem,a.readRevision};controls();
+      if(selectedRef(expected))openPortable(b,expected);
+      wipe(a.payload.bytes);return;
+    }
+    case MYPASS_PORTABLE_FIELD:
+    case MYPASS_PORTABLE_TOTP:{
+      const Ref expected{a.readItem,a.readRevision};controls();
+      if(!portableDialog||!portableValue||!portableDialog->isActiveWindow()||!selectedRef(expected)||
+         portableRef.id!=expected.id||portableRef.revision!=expected.revision||portableEpoch!=revealEpoch||
+         portableKind!=a.portableKind||(portableKind!=8&&portableIndex!=a.portableIndex)){
+        wipe(a.payload.bytes);return;
+      }
+      if(op==MYPASS_PORTABLE_TOTP){
+        TotpCode code;
+        if(!code.decode(b)){wipe(a.payload.bytes);return;}
+        code.window.wallAtCopy=a.totpWallAtCopy;code.window.bootAtCopy=a.totpBootAtCopy;
+        wipe(a.payload.bytes);
+        if(!code.window.remaining())return;
+        if(portableCopy)ClipboardLease::instance().publishCode(code.digits,code.window);
+        else{portableValue->setText(code.digits);const auto epoch=revealEpoch;
+          QTimer::singleShot(qMin(5000,code.window.remaining()),this,[this,epoch]{if(revealEpoch==epoch)hideReveal();});}
+      }else{
+        QStringDecoder decoder(QStringDecoder::Utf8);QString value=decoder(b);wipe(a.payload.bytes);
+        if(!decoder.hasError()){
+          if(portableCopy)ClipboardLease::instance().publish(value);
+          else{portableValue->setText(value);const auto epoch=revealEpoch;
+            QTimer::singleShot(5000,this,[this,epoch]{if(revealEpoch==epoch)hideReveal();});}
+        }
+        wipeText(value);
+      }
+      return;
+    }
     case MYPASS_TOTP_CODE: {
       const Ref expected{a.readItem,a.readRevision};
       TotpCode code;
@@ -1975,11 +2291,21 @@ class Window final : public QWidget {
     request(MYPASS_EXCHANGE);
   }
   QString helperDir = QCoreApplication::applicationDirPath();
+#ifdef MYPASS_TEST_HARNESS
+  inline static bool fixtureInstalledCommand=false;
+#endif
+  QString ownCommand() const {
+#ifdef MYPASS_TEST_HARNESS
+    return fixtureInstalledCommand?QStringLiteral("/usr/bin/mypass"):helperDir+"/mypass";
+#else
+    return QCoreApplication::applicationFilePath();
+#endif
+  }
 
   bool remoteCheck(const QByteArray &account, const QByteArray &pass) {
     QProcess check;
     check.setStandardErrorFile(QProcess::nullDevice());
-    check.start(helperDir + "/mypass-sync", {"--verify", QString::fromLatin1(account)}, QIODevice::WriteOnly);
+    check.start(ownCommand(), {"sync","--verify", QString::fromLatin1(account)}, QIODevice::WriteOnly);
     if (!check.waitForStarted(3000) || stop || check.write(pass) != pass.size()) return false;
     check.closeWriteChannel();
     QDeadlineTimer limit(20000);
@@ -2004,7 +2330,7 @@ class Window final : public QWidget {
       if(error==QProcess::FailedToStart)probe->deleteLater();
     });
     QTimer::singleShot(8000,probe,[probe]{probe->kill();});
-    probe->start(helperDir+"/mypass-sync",{"--discover"}, QIODevice::ReadOnly);
+    probe->start(ownCommand(),{"sync","--discover"}, QIODevice::ReadOnly);
   }
   // Run on the vault worker. Retirement waits for the helper to exit.
   bool identifyAccount(QString &account) {
@@ -2070,10 +2396,10 @@ class Window final : public QWidget {
         busy=false;
         applyLink(observed,{}); controls();
         if (!ok) {
-          status.setText(linkWarning.isEmpty()?QStringLiteral("Open Centeral and try again."):currentStatus());
+          status.setText(linkWarning.isEmpty()?QStringLiteral("Open MySync and try again."):currentStatus());
           return;
         }
-        auto box=new QMessageBox(QMessageBox::Question,"Sync with Centeral",
+        auto box=new QMessageBox(QMessageBox::Question,"Sync with MySync",
             "Lock and link logins and Trash to this account?\n"+account,QMessageBox::Cancel|QMessageBox::Yes,this);
         box->setAttribute(Qt::WA_DeleteOnClose);
         box->setDefaultButton(QMessageBox::Cancel);
@@ -2136,7 +2462,7 @@ class Window final : public QWidget {
               if (epoch!=generation) return;
               busy=false;
               controls();
-              status.setText("Check the master password and Centeral connection.");
+              status.setText("Check the master password and MySync connection.");
               password.setFocus();
             });
             return;
@@ -2167,7 +2493,7 @@ class Window final : public QWidget {
                   wipe(result->payload.bytes);
                   return;
                 }
-                if (linkAttempt.checked && (op==MYPASS_EXCHANGE || result->status==MYPASS_OK || result->status==MYPASS_COMMITTED)) {
+                if (linkAttempt.checked && (op==MYPASS_EXCHANGE || op==MYPASS_EXCHANGE_PORTABLE || result->status==MYPASS_OK || result->status==MYPASS_COMMITTED)) {
                   applyLink(linkAttempt.observed,linkAttempt.effective);
                   if (linkAttempt.mutation) linkWarning=linkMutationWarning(*linkAttempt.mutation);
                 }
@@ -2260,7 +2586,7 @@ class Window final : public QWidget {
         result=core.call(MYPASS_UNLOCK_LINKED,input.bytes,&stop);
         if (result.status==MYPASS_OK) linkAttempt.effective=account;
       } else result=core.call(MYPASS_UNLOCK,data,&stop);
-    } else if (op==MYPASS_EXCHANGE) {
+    } else if (op==MYPASS_EXCHANGE||op==MYPASS_EXCHANGE_PORTABLE) {
       result.status=MYPASS_UNAVAILABLE;
       linkAttempt.checked=true;
       linkAttempt.effective.clear();
@@ -2370,7 +2696,7 @@ public:
   }
   bool canOfferBrowser() const {
     return active && !busy && !stop && !failed && !recovering() && !editor &&
-           !browserReply && !QApplication::activeModalWidget();
+           !browserReply && !passkeyReply && !nativeFillReply && !QApplication::activeModalWidget();
   }
   void finishBrowser(const LoginData *login) {
     if (!browserReply) return;
@@ -2378,6 +2704,30 @@ public:
     requestedSite.clear();
     auto reply=std::exchange(browserReply,{});
     reply(login);
+  }
+  void finishPasskey(const QByteArray *assertion,bool unavailable=false) {
+    if(!passkeyReply)return;
+    auto reply=std::exchange(passkeyReply,{});
+    passkeyRequest.reset();
+    if(passkeyDialog){auto dialog=passkeyDialog;passkeyDialog.clear();dialog->reject();}
+    reply(assertion,unavailable);
+  }
+  void finishNativeFill(const QByteArray *result){
+    if(!nativeFillReply)return;
+    auto reply=std::exchange(nativeFillReply,{});nativeFillRequest.reset();
+    if(nativeFillDialog){auto dialog=nativeFillDialog;nativeFillDialog.clear();dialog->reject();}
+    reply(result);
+  }
+  bool offerNativeFill(const BrowserFillRequest &data,std::function<void(const QByteArray*)> reply){
+    if(!canOfferBrowser()||tabs.currentIndex()!=0)return false;
+    nativeFillRequest=data;nativeFillReply=std::move(reply);hideReveal();
+    request(MYPASS_DESKTOP_FILL_DISCOVER,data.coreJson());return true;
+  }
+  bool offerPasskey(const BrowserPasskeyRequest &requestData,std::function<void(const QByteArray*,bool)> reply) {
+    if(!canOfferBrowser()||tabs.currentIndex()!=0)return false;
+    passkeyRequest=requestData;passkeyReply=std::move(reply);hideReveal();
+    request(MYPASS_DESKTOP_PASSKEY_DISCOVER,requestData.coreJson());
+    return true;
   }
   bool offerBrowser(const QString &origin, std::function<void(const LoginData *)> reply) {
     if (!canOfferBrowser() || !browserOrigin(origin) || tabs.currentIndex()!=0) return false;
@@ -2465,7 +2815,7 @@ private:
     stay = vaultMenu->addAction("Stay unlocked until I lock");
     stay->setCheckable(true);
     stay->setChecked(QSettings("ItsMeSamey","MyPass").value(stayKey(),false).toBool());
-    sync = vaultMenu->addAction("Sync with Centeral");
+    sync = vaultMenu->addAction("Sync with MySync");
     sync->setCheckable(true);
     sync->setObjectName("syncPasswords");
     vaultMenu->addSeparator();
@@ -2513,7 +2863,7 @@ private:
     tabs.addTab(glyph("view-grid"),"All items");
     tabs.addTab(glyph("edit-delete"),"Trash");
     tabs.setShape(QTabBar::RoundedNorth);
-    kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities", "Authenticators"});
+    kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities", "Authenticators", "Imported"});
     kinds.setObjectName("types");
     tree.setHeaderLabels({"Item", "Type", "Username"});
     tree.setRootIsDecorated(false);
@@ -2916,6 +3266,7 @@ public:
     lockAt = bootMs();
     return eventFilter(window(), &foreground) && !active && !idle.isActive();
   }
+  static void fixtureUseInstalledCommand(){fixtureInstalledCommand=true;}
   void fixtureHelperDir(const QString &dir) { helperDir = dir; }
   bool fixtureSyncDeferred() const { return pendingSync && !syncWake.isActive(); }
   Ref fixtureSelected() const {

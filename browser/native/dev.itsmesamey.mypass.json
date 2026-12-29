@@ -1,7 +1,7 @@
 {
   "name": "dev.itsmesamey.mypass",
   "description": "Open MyPass",
-  "path": "/usr/lib/mypass/open-desktop",
+  "path": "/usr/bin/mypass",
   "type": "stdio",
   "allowed_origins": [
     "chrome-extension://oheopgkmpamjmcmembcoineijcmpblhc/"

@@ -3,7 +3,7 @@
   "name": "MyPass",
   "version": "0.1.0",
   "minimum_chrome_version": "106",
-  "description": "Fill a sign-in after approval in desktop MyPass. Generate passwords locally.",
+  "description": "Fill sign-ins and use passkeys after approval in desktop MyPass. Generate passwords locally.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsYlkJq3d1GobrT+ZgrSNAdiQZWTka8dUTTYvkusnjZAEEqP6JQl8d7KJ/CzOoPpoo77FGul8htnsDBm+4ewUDkYoAEVMDm5oN5ETjKSyiIfqmhQUlaoQAivV5Q1LFE6goqJWnYfIdVvig0UtfCt3N5aurNNDOBaKRemwNuVQ+VrUN+4OF4ZiBhTpUuUEeRZ9OGbWi5btGYLCiZvfKdDDE7AlZSW9uOhY3Z+2dfGcGwrp7paKcelhA866qRxLKjmN4NXpKgKVHc3yl7aTdRqwZ54P9s8isiExQKOH76mmJg5pIgUN8pWzATYGbHtgz7ngcc7i9Z0u1d+y3qdf9aU5YQIDAQAB",
   "permissions": [
     "nativeMessaging",
@@ -24,5 +24,8 @@
   "background": {
     "service_worker": "worker.mjs",
     "type": "module"
-  }
+  },
+  "optional_host_permissions": [
+    "https://*/*"
+  ]
 }

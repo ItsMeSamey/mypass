@@ -8,8 +8,24 @@
 #include <cstdio>
 #include <cstring>
 #include <poll.h>
+#include <fcntl.h>
+#include "resume.hpp"
 
-int main() {
+namespace mp {
+namespace {
+bool guiCaller(pid_t pid) {
+  char path[64],args[4096];
+  snprintf(path,sizeof(path),"/proc/%d/cmdline",pid);
+  const int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  if(fd<0)return false;
+  const auto n=read(fd,args,sizeof(args));close(fd);
+  // Executable identity is independently checked. Mode prevents the newly
+  // unified browser/registry/sync modes acquiring the former GUI-only grant.
+  return n>1&&n<ssize_t(sizeof(args))&&args[n-1]=='\0'&&
+         memchr(args,'\0',size_t(n-1))==nullptr;
+}
+}
+int resumeMain() {
   ucred peer{};
   socklen_t len=sizeof(peer);
   if (geteuid()!=0 || getsockopt(0,SOL_SOCKET,SO_PEERCRED,&peer,&len) ||
@@ -21,7 +37,7 @@ int main() {
   snprintf(path,sizeof(path),"/proc/%d/exe",peer.pid);
   if (stat("/usr/bin/mypass",&app) || app.st_uid || (app.st_mode&022) ||
       stat(path,&caller) || caller.st_ino!=app.st_ino || caller.st_dev!=app.st_dev ||
-      poll(&live,1,0)!=0) return 1;
+      !guiCaller(peer.pid)||poll(&live,1,0)!=0) return 1;
 
   // Opcode, 32 random bytes from the login ring, optional random wrapping key.
   unsigned char data[33+32]{};
@@ -57,3 +73,5 @@ int main() {
   if(ok) send(0,"+",1,MSG_NOSIGNAL);
   return 0;
 }
+
+} // namespace mp

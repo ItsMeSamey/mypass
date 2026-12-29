@@ -1,28 +1,19 @@
 .PHONY: check stage
-HOST ?= build/open-desktop
-QT = $(shell pkg-config --cflags --libs Qt6Core)
-CXXFLAGS += -std=c++17 -O2 -fPIC -Wall -Wextra -Werror -fstack-protector-strong -pie -Wl,-z,relro,-z,now
-SOURCES = native/open-desktop.cpp ../desktop/qt/browser_request.hpp
-$(HOST): $(SOURCES)
-	mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS) $< $(QT) -o $@
-
-
-build/companion-host-test: tests/companion-host.cpp $(SOURCES)
-	mkdir -p build
-	$(CXX) $(CXXFLAGS) $< $(QT) -pthread -o $@
-
-check: $(HOST) build/companion-host-test
-	build/companion-host-test $(abspath $(HOST))
+# The installed MyPass executable owns native messaging; this target ships
+# only the browser resources and Chrome-family manifests.
+check:
+	test -n "$(HOST)" && test -x "$(HOST)"
+	python3 -I -B tests/unified-native-host.py "$(HOST)"
 	node --check companion/popup.mjs
 	node --check companion/worker.mjs
-	node --test tests/companion.mjs
+	node --test tests/companion.mjs tests/passkey-protocol.mjs
+	node --check companion/passkeys-isolated.js
+	node --check companion/passkeys-main.js
 
-stage: $(HOST)
+stage:
 	test -n "$(DESTDIR)" && test "$(DESTDIR)" != /
-	install -Dm755 $(HOST) "$(DESTDIR)/usr/lib/mypass/open-desktop"
 	for browser in chromium opt/chrome brave; do \
 	  install -Dm644 native/dev.itsmesamey.mypass.json "$(DESTDIR)/etc/$$browser/native-messaging-hosts/dev.itsmesamey.mypass.json" || exit; \
 	done
 	install -d "$(DESTDIR)/usr/share/mypass/companion"
-	install -m644 companion/*.mjs companion/popup.html companion/popup.css companion/manifest.json companion/mypass.png "$(DESTDIR)/usr/share/mypass/companion"
+	install -m644 companion/*.mjs companion/*.js companion/popup.html companion/popup.css companion/manifest.json companion/mypass.png "$(DESTDIR)/usr/share/mypass/companion"

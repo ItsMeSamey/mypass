@@ -1,12 +1,12 @@
 # Maintainer: ItsMeSamey
 pkgname=itsmesamey.mypass
 pkgver=0.1.0
-pkgrel=13
+pkgrel=14
 pkgdesc='Local personal password manager with encrypted Rust vault and Qt desktop'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
 license=('MIT')
-depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'openssl' 'hicolor-icon-theme' 'python')
+depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'openssl' 'hicolor-icon-theme')
 makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf')
 _ui_pin=b1b5baad32e3705fd5522aef8252b404fb2320b3
 # Immutable public UI source; verify the official archive before building.
@@ -27,8 +27,7 @@ build(){
     export MAKEFLAGS=-j1
     # Resolve the exact locked public graph once, before any compilation.
     cargo metadata --manifest-path core/Cargo.toml --locked --offline --filter-platform x86_64-unknown-linux-gnu --format-version=1 >"$srcdir/mypass-metadata.json" || return 1
-    cargo rustc --features centeral --manifest-path core/Cargo.toml --release --lib --crate-type cdylib --locked --offline || return 1
-    cargo build --manifest-path core/Cargo.toml --release --features centeral --bin mypass-sync --bin mypassd --locked --offline || return 1
+    cargo rustc --features centeral --manifest-path core/Cargo.toml --release --lib --crate-type cdylib --locked --offline -- -C link-arg=-Wl,-soname,libmypass_core.so || return 1
     local lib="$CARGO_TARGET_DIR/release/libmypass_core.so" digest
     digest=$(sha256sum "$lib"|cut -d ' ' -f1) || return 1
     [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -37,7 +36,7 @@ build(){
       -DCMAKE_CXX_FLAGS='-fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIE' -DCMAKE_EXE_LINKER_FLAGS='-Wl,-z,relro,-z,now -pie' \
       -DMYPASS_CORE_INCLUDE="$startdir/core/bindings" -DMYPASS_CORE_LIBRARY="$lib" -DMYPASS_CORE_SHA256="$digest" \
       -DUI_INCLUDE="$srcdir/ui-$_ui_pin/qt/include" \
-      -DMYPASS_TEST_REGISTRY="$CARGO_TARGET_DIR/release/mypassd" \
+      -DMYPASS_TEST_REGISTRY="$srcdir/qt/bin/mypass" \
       -DBUILD_TESTING=ON -DMYPASS_PEER_APPROVED=ON -DMYPASS_QT_SYNTHETIC_ONLY=OFF || return 1
     cmake --build "$srcdir/qt" --parallel 1 || return 1
     # Collect licenses from the actual locked normal/build dependency graph.
@@ -64,9 +63,10 @@ check(){
     # The TOTP release touches the local actor, persistent history, wire framing
     # and locator. Exercise the actual lib + integration + daemon tests in one
     # release-profile invocation, reusing the same dependency target.
-    cargo test --features centeral --manifest-path "$startdir/core/Cargo.toml" --release --lib --test local --bin mypassd --locked --offline -- --test-threads=1 || return 1
+    cargo test --features centeral --manifest-path "$startdir/core/Cargo.toml" --release --lib --test local --locked --offline -- --test-threads=1 || return 1
     XDG_RUNTIME_DIR="$registry_fixture/runtime" XDG_DATA_HOME="$registry_fixture/data" \
-      python3 -I -B "$startdir/packaging/test-registry.py" "$CARGO_TARGET_DIR/release/mypassd" "$registry_fixture" || return 1
+      python3 -I -B "$startdir/packaging/test-registry.py" "$srcdir/qt/bin/mypass" "$registry_fixture" || return 1
+    python3 -I -B "$startdir/browser/tests/unified-native-host.py" "$srcdir/qt/bin/mypass" || return 1
     ctest --test-dir "$srcdir/qt" --output-on-failure --no-tests=error --parallel 1
 }
 
@@ -76,8 +76,6 @@ package(){
     DESTDIR="$pkgdir" cmake --install "$srcdir/qt" || return 1
     # Desktop artwork can be updated without rebuilding the tested Qt binary.
     install -Dm644 "$startdir/desktop/qt/org.smallthingz.MyPass.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.smallthingz.MyPass.svg" || return 1
-    install -Dm755 "$srcdir/target/release/mypass-sync" "$pkgdir/usr/bin/mypass-sync" || return 1
-    install -Dm755 "$srcdir/target/release/mypassd" "$pkgdir/usr/lib/mypass/mypassd" || return 1
     install -Dm644 "$startdir/desktop/service/mypass.socket" "$pkgdir/usr/lib/systemd/user/mypass.socket" || return 1
     install -Dm644 "$startdir/desktop/service/mypass.service" "$pkgdir/usr/lib/systemd/user/mypass.service" || return 1
     install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE" || return 1

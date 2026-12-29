@@ -18,9 +18,20 @@ pub enum Op {
     Edit(Change), Receipt(Id), Backup(PathBuf),
     #[cfg(all(feature = "centeral",target_os = "linux"))]
     Exchange(String),
+    #[cfg(all(feature = "centeral",target_os = "linux"))]
+    ExchangePortable(String),
     TotpCode(ItemRef), EditTotp(Change), PreviewTotp(View, usize),
     SupplementalField(ItemRef,Kind,Field), SupplementalPreview(ItemRef,Kind),
     SupplementalEdit(Option<ItemRef>,Edit),
+    // Native trusted foreground importer only; never decoded from raw wire.
+    ImportPlan(crate::portable_import::Plan),
+    PortablePreview(ItemRef,View), PortableField(ItemRef,crate::portable_local::FieldId,Option<Secret>),
+    PortableTotp(ItemRef,Option<Secret>),
+    PreviewPortable(View,usize),
+    DesktopPasskeyDiscover(crate::portable_ceremony::DesktopRequest),
+    DesktopFillDiscover(crate::portable_web_login::Query),
+    DesktopFillSelected(crate::portable_web_login::Query,ItemRef,Option<Secret>),
+    DesktopPasskeyAssert(crate::portable_ceremony::DesktopRequest,ItemRef,Vec<u8>,Secret),
 }
 pub struct Request {
     pub id: Id, pub durable: Id, pub expected: Id, pub deadline: u64, pub op: Op,
@@ -48,7 +59,7 @@ fn item(b: &[u8]) -> Result<Item> {
     let mut decoder = serde_json::Deserializer::from_slice(b);
     let value = WireItem::deserialize(&mut decoder).map_err(|_| Error::Invalid)?;
     decoder.end().map_err(|_| Error::Invalid)?;
-    if matches!(&value, Item::Totp {..}) { return Err(Error::Unavailable); }
+    if matches!(&value, Item::Totp {..} | Item::Portable {..}) { return Err(Error::Unavailable); }
     value.validate()?;
     Ok(value)
 }
@@ -117,6 +128,9 @@ impl Request {
             #[cfg(all(feature = "centeral",target_os = "linux"))]
             21 if p.len() == 64 && p.iter().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
                 Op::Exchange(std::str::from_utf8(p).map_err(|_| Error::Invalid)?.to_owned()),
+            #[cfg(all(feature = "centeral",target_os = "linux"))]
+            28 if p.len()==64&&p.iter().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()) =>
+                Op::ExchangePortable(std::str::from_utf8(p).map_err(|_|Error::Invalid)?.to_owned()),
             3 if p.is_empty() => Op::List(View::Live),
             4 if p.is_empty() => Op::List(View::Trash),
             5 => Op::Read(reference(p)?),
@@ -147,6 +161,40 @@ impl Request {
                 if offset > crate::history::LIMIT { return Err(Error::Invalid); }
                 Op::PreviewTotp(if b[42] == 18 { View::Live } else { View::Trash }, offset)
             }
+            26 if p.len()==33&&p[32]<=1=>Op::PortablePreview(reference(&p[..32])?,
+                if p[32]==0{View::Live}else{View::Trash}),
+            27 if (35..=1059).contains(&p.len())=>Op::PortableField(reference(&p[..32])?,
+                crate::portable_local::FieldId::parse(&p[32..35])?,
+                (p.len()>35).then(||Zeroizing::new(p[35..].to_vec()))),
+            31 if (32..=1056).contains(&p.len())=>Op::PortableTotp(reference(&p[..32])?,
+                (p.len()>32).then(||Zeroizing::new(p[32..].to_vec()))),
+            29|30 if p.len()==4=>{
+                let offset=u32::from_le_bytes(p.try_into().map_err(|_|Error::Invalid)?) as usize;
+                if offset>crate::history::LIMIT{return Err(Error::Invalid);}
+                Op::PreviewPortable(if b[42]==29{View::Live}else{View::Trash},offset)
+            }
+            #[cfg(target_os="linux")]
+            32=>Op::DesktopPasskeyDiscover(crate::portable_ceremony::DesktopRequest::parse(p)?),
+            #[cfg(target_os="linux")]
+            33 if p.len()>=40=>{
+                let n=u32::from_le_bytes(p[..4].try_into().map_err(|_|Error::Invalid)?) as usize;
+                if !(1..=65536).contains(&n)||p.len()<4+n+35{return Err(Error::Invalid);}
+                let request=crate::portable_ceremony::DesktopRequest::parse(&p[4..4+n])?;
+                let item=reference(&p[4+n..36+n])?;
+                let k=u16::from_le_bytes(p[36+n..38+n].try_into().map_err(|_|Error::Invalid)?) as usize;
+                if !(1..=1023).contains(&k)||p.len()<38+n+k+1||p.len()>38+n+k+1024{return Err(Error::Invalid);}
+                Op::DesktopPasskeyAssert(request,item,p[38+n..38+n+k].to_vec(),Zeroizing::new(p[38+n+k..].to_vec()))
+            }
+            #[cfg(target_os="linux")]
+            34=>Op::DesktopFillDiscover(crate::portable_web_login::Query::parse_verified_origin(p)?),
+            #[cfg(target_os="linux")]
+            35 if p.len()>=37=>{
+                let n=u32::from_le_bytes(p[..4].try_into().map_err(|_|Error::Invalid)?) as usize;
+                if !(1..=16384).contains(&n)||p.len()<36+n||p.len()>36+n+1024{return Err(Error::Invalid);}
+                let query=crate::portable_web_login::Query::parse_verified_origin(&p[4..4+n])?;
+                let item=reference(&p[4+n..36+n])?;
+                Op::DesktopFillSelected(query,item,(p.len()>36+n).then(||Zeroizing::new(p[36+n..].to_vec())))
+            }
             _ => return Err(Error::Invalid),
         };
         Ok(Self { id: request, durable, expected, deadline, op })
@@ -173,6 +221,12 @@ pub fn previews(values: Vec<(Summary, &Item)>, offset: usize) -> Result<Secret> 
 }
 // New opt-in operation: older preview clients still see kind 0 for TOTP.
 pub fn previews_with_totp(values: Vec<(Summary, &Item)>, offset: usize, totp: bool) -> Result<Secret> {
+    previews_inner(values,offset,totp,false)
+}
+pub fn previews_portable(values:Vec<(Summary,&Item)>,offset:usize)->Result<Secret>{
+    previews_inner(values,offset,true,true)
+}
+fn previews_inner(values:Vec<(Summary,&Item)>,offset:usize,totp:bool,portable:bool)->Result<Secret>{
     if offset > values.len() || values.len() > crate::history::LIMIT { return Err(Error::Invalid); }
     let mut b = Zeroizing::new(Vec::with_capacity(8 + (values.len() - offset).min(PREVIEW_PAGE) * PREVIEW_ROW_MAX));
     b.extend_from_slice(&(values.len() as u32).to_le_bytes());
@@ -188,6 +242,7 @@ pub fn previews_with_totp(values: Vec<(Summary, &Item)>, offset: usize, totp: bo
             Item::Card { title, .. } => (3, title, "", ""),
             Item::Identity { title, .. } => (4, title, "", ""),
             Item::Totp { title, account, issuer, .. } if totp => (5,title,account,issuer),
+            Item::Portable {entry} if portable=>(6,&entry.title,"",""),
             _ => (0, "", "", ""),
         };
         b.push(kind);
@@ -219,7 +274,7 @@ pub fn supplemental_copy(value:&impl serde::Serialize)->Result<Secret> {
 }
 
 pub fn local_copy(item: &Item) -> Result<Secret> {
-    if matches!(item, Item::Totp {..} | Item::Passkey {..} | Item::Ssh {..}) {
+    if matches!(item, Item::Totp {..} | Item::Passkey {..} | Item::Ssh {..} | Item::Portable {..}) {
         return Err(Error::Unavailable);
     }
     let mut b = Zeroizing::new(vec![0;MAX_REQUEST]);

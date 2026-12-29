@@ -3,6 +3,36 @@ use crate::{engine::Engine, wire::{self, Op, Request}, Error, Id, Result, Secret
 use std::{path::{PathBuf,Path},sync::{Arc, Mutex, Condvar, MutexGuard},thread::{self,JoinHandle}};
 use zeroize::Zeroizing;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool,Ordering};
+use crate::portable_import::Plan;
+
+struct ImportJob {
+    id:Id, session:Id, generation:u64,
+    canceled:Arc<AtomicBool>,
+    result:Option<Result<Plan>>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct ImportReview {
+    pub records:usize, pub accepted:usize, pub passkeys:usize, pub rejected:usize,pub default_uri_count:usize,
+    // Stable sanitized issue counts only. No account/item names or secrets.
+    pub issues:[usize;10],
+}
+impl ImportReview {
+    fn of(plan:&Plan)->Self {
+        use crate::portable_import::Issue::*;
+        let mut issues=[0;10];
+        for (_,issue) in &plan.report.rejected {
+            let at=match issue {
+                MalformedOrUnknown=>0, UnsupportedRecord=>1, Organization=>2,
+                Attachment=>3, Reprompt=>4, UnsupportedPasskey=>5,
+                DuplicateItem=>6, DuplicatePasskey=>7, MissingFolder=>8, Bounds=>9,
+            };
+            issues[at]+=1;
+        }
+        Self{records:plan.report.records,accepted:plan.report.accepted,passkeys:plan.report.passkeys,
+            rejected:plan.report.rejected.len(),default_uri_count:plan.report.default_uri_count,issues}
+    }
+}
 
 const ADMISSIONS: usize = 4096;
 #[derive(Copy,Clone,PartialEq,Eq)]
@@ -34,13 +64,18 @@ struct State {
     used: HashSet<Id>,
     request: Id,
     phase: Phase,
+    import: Option<ImportJob>,
 }
 impl State {
+    fn retire_import(&mut self) {
+        if let Some(job)=self.import.take() {job.canceled.store(true,Ordering::Release);}
+    }
     // Retain only the locked challenge and the admission ledger. The
     // caller can consume the failure, then reauthenticate with a fresh
     // admission. Only successful authentication grants a new active token.
     fn storage_failed(&mut self) -> Result<()> {
         self.active = false;
+        self.retire_import();
         let Some(next) = self.generation.checked_add(1) else {
             self.closed = true;
             return Err(Error::Closed);
@@ -90,13 +125,14 @@ pub struct Client {
     path: PathBuf,
     shared: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    import_worker: Mutex<Option<JoinHandle<()>>>,
 }
 impl Client {
     pub fn open(path: PathBuf) -> Result<(Self, Id)> {
         let session = token()?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State { used:HashSet::new(), session, generation: 1, active: false, closed: false,
-                canceled: false, request: [0;16], phase: Phase::Idle }),
+                canceled: false, request: [0;16], phase: Phase::Idle, import:None }),
             wake: Condvar::new(),
         });
         let saved_path = path.clone();
@@ -105,11 +141,106 @@ impl Client {
             let _ = std::panic::catch_unwind(|| run(&control, &path));
             if let Ok(mut s) = control.get() {
                 s.closed = true;
+                s.retire_import();
                 s.phase = Phase::Idle;
             }
         }).map_err(|_| Error::Resource)?;
-        Ok((Client { path:saved_path, shared, worker: Mutex::new(Some(worker)) },session))
+        Ok((Client { path:saved_path, shared, worker: Mutex::new(Some(worker)),import_worker:Mutex::new(None) },session))
     }
+    fn begin_import_job(&self,session:Id,run_import:impl FnOnce(Arc<AtomicBool>)->Result<Plan>+Send+'static)->Result<Id>{
+        let mut thread_slot=self.import_worker.lock().map_err(|_|Error::Closed)?;
+        if let Some(old)=thread_slot.as_ref() {
+            if !old.is_finished() { return Err(Error::Busy); }
+        }
+        if let Some(old)=thread_slot.take() {old.join().map_err(|_|Error::Closed)?;}
+        let (id,generation,canceled)={
+            let mut s=self.shared.get()?;
+            if s.closed {return Err(Error::Closed);}
+            if !s.active || s.session!=session {return Err(Error::Locked);}
+            if s.import.is_some() {return Err(Error::Busy);}
+            let id=token()?;let generation=s.generation;
+            let canceled=Arc::new(AtomicBool::new(false));
+            s.import=Some(ImportJob{id,session,generation,canceled:canceled.clone(),result:None});
+            (id,generation,canceled)
+        };
+        let shared=self.shared.clone();
+        let worker=thread::Builder::new().spawn(move||{
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||run_import(canceled.clone())))
+                .unwrap_or(Err(Error::Uncertain));
+            if let Ok(mut s)=shared.get() {
+                if !s.closed && s.active && s.generation==generation && s.session==session &&
+                    !canceled.load(Ordering::Acquire) {
+                    if let Some(job)=s.import.as_mut().filter(|j|j.id==id) {job.result=Some(result);}
+                }
+            }
+        });
+        match worker {
+            Ok(worker)=>{*thread_slot=Some(worker);Ok(id)}
+            Err(_)=>{let mut s=self.shared.get()?;s.retire_import();Err(Error::Resource)}
+        }
+    }
+    #[cfg(target_os="linux")]
+    pub(crate) fn begin_terminal_import(&self,session:Id,cli:crate::bitwarden_cli::TrustedCli,
+        runtime:PathBuf,stdin:std::fs::File,stderr:std::fs::File)->Result<Id>{
+        self.begin_import_job(session,move|cancel|{
+            crate::bitwarden_cli::terminal_plan(cli,&runtime,stdin,stderr,cancel).map_err(|e|{
+                use crate::bitwarden_cli::CliError::*;
+                match e {Trust|Authentication=>Error::Authentication, Bounds=>Error::TooLarge,
+                    Changed=>Error::Conflict, Canceled=>Error::Canceled, _=>Error::Unavailable}
+            })
+        })
+    }
+    pub(crate) fn import_review(&self,session:Id,id:Id)->Result<Option<ImportReview>>{
+        let mut s=self.shared.get()?;
+        if s.closed{return Err(Error::Closed);}
+        if !s.active || s.session!=session{return Err(Error::Locked);}
+        let generation=s.generation;
+        let job=s.import.as_mut().filter(|j|j.id==id&&j.session==session&&j.generation==generation)
+            .ok_or(Error::Missing)?;
+        match job.result.as_ref(){
+            None=>Ok(None),
+            Some(Ok(plan))=>Ok(Some(ImportReview::of(plan))),
+            Some(Err(e))=>{let e=*e;s.retire_import();Err(e)}
+        }
+    }
+    pub(crate) fn set_import_default(&self,session:Id,id:Id,mode:u8)->Result<()>{
+        let mut s=self.shared.get()?;
+        if s.closed{return Err(Error::Closed);}
+        if !s.active||s.session!=session{return Err(Error::Locked);}
+        let generation=s.generation;
+        let job=s.import.as_mut().filter(|j|j.id==id&&j.session==session&&j.generation==generation)
+            .ok_or(Error::Missing)?;
+        let plan=job.result.as_mut().ok_or(Error::Busy)?.as_mut().map_err(|e|*e)?;
+        plan.set_source_default(mode).map_err(|_|Error::Invalid)
+    }
+    pub(crate) fn cancel_import(&self,session:Id,id:Id)->Result<()>{
+        let mut s=self.shared.get()?;
+        if s.closed{return Err(Error::Closed);}
+        if !s.active||s.session!=session{return Err(Error::Locked);}
+        if !s.import.as_ref().is_some_and(|j|j.id==id){return Err(Error::Missing);}
+        s.retire_import();Ok(())
+    }
+    /// Consumes the exact prepared plan; normal actor admission/publication
+    /// fence orders against lock, cancellation, stale generation and writes.
+    pub(crate) fn commit_import(&self,session:Id,id:Id,admission:Id,deadline:u64)->Result<()>{
+        let mut s=self.shared.get()?;
+        if s.closed{return Err(Error::Closed);}
+        if !s.active||s.session!=session{return Err(Error::Locked);}
+        if !matches!(s.phase,Phase::Idle){return Err(Error::Busy);}
+        if admission==[0;16]||!(1..=120000).contains(&deadline.saturating_sub(wire::now())){return Err(Error::Invalid);}
+        if s.used.len()>=ADMISSIONS{return Err(Error::Resource);}
+        if s.used.contains(&admission){return Err(Error::Conflict);}
+        let job=s.import.as_ref().filter(|j|j.id==id&&j.session==session&&j.generation==s.generation)
+            .ok_or(Error::Missing)?;
+        let plan=job.result.as_ref().ok_or(Error::Busy)?.as_ref().map_err(|e|*e)?;
+        if !plan.ready_to_commit(){return Err(Error::Unavailable);}
+        let mut job=s.import.take().ok_or(Error::Missing)?;
+        let plan=job.result.take().ok_or(Error::Missing)??;
+        s.used.insert(admission);s.request=admission;s.canceled=false;
+        s.phase=Phase::Queued(Request{id:admission,durable:[0;16],expected:session,deadline,op:Op::ImportPlan(plan)});
+        self.shared.wake.notify_one();Ok(())
+    }
+
     pub fn submit(&self, r: Request) -> Result<()> {
         let mut s = self.shared.get()?;
         if s.closed { return Err(Error::Closed); }
@@ -141,6 +272,7 @@ impl Client {
         if s.closed { return Err(Error::Closed); }
         if s.session != expected { return Err(Error::Locked); }
         s.active = false;
+        s.retire_import();
         s.canceled = true;
         s.session = [0;16];
         s.request = [0;16];
@@ -230,8 +362,12 @@ impl Client {
             let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             s.closed = true;
             s.active = false;
+            s.retire_import();
             s.phase = Phase::Idle;
             self.shared.wake.notify_one();
+        }
+        if let Some(worker)=self.import_worker.lock().map_err(|_|Error::Closed)?.take() {
+            worker.join().map_err(|_|Error::Closed)?;
         }
         if let Some(worker) = self.worker.lock().map_err(|_| Error::Closed)?.take() {
             worker.join().map_err(|_| Error::Closed)?;
@@ -249,6 +385,10 @@ struct Worker<'a> {
     engine: Option<Engine>,
     #[cfg(all(feature = "centeral",target_os = "linux"))]
     sync: Option<(String,crate::crypto::Session)>,
+    #[cfg(all(feature = "centeral",target_os = "linux"))]
+    portable_key:Option<crate::crypto::Session>,
+    #[cfg(all(feature = "centeral",target_os = "linux"))]
+    portable_ready:Option<(crate::sync::portable::Ready,u64)>,
 }
 
 // This is the normal local UI boundary, not a change to append-only
@@ -291,11 +431,13 @@ impl Worker<'_> {
                 let engine = Engine::unlock(self.path, &pass, self.bound)?;
                 #[cfg(all(feature = "centeral",target_os = "linux"))]
                 {
+                    self.portable_ready=None;
                     self.sync = if let Some((account,origin)) = _link {
                         if engine.creation() != origin { return Err(Error::Authentication); }
                         let key = crate::sync::key(&account, &pass)?;
+                        self.portable_key=Some(crate::sync::portable::key(&account,&pass)?);
                         Some((account,key))
-                    } else { None };
+                    } else { self.portable_key=None;None };
                 }
                 self.bound = Some(engine.id());
                 self.engine = Some(engine);
@@ -306,14 +448,65 @@ impl Worker<'_> {
                 match other {
                     #[cfg(all(feature = "centeral",target_os = "linux"))]
                     Op::Exchange(expected) => {
+                        self.portable_ready=None;
                         let (account,key) = self.sync.as_ref().ok_or(Error::Locked)?;
                         if account != &expected { return Err(Error::Authentication); }
                         crate::sync::desktop(self.path,account,key,engine,fence,_live)?;
                         Zeroizing::new(Vec::new())
                     }
+                    #[cfg(all(feature="centeral",target_os="linux"))]
+                    Op::ExchangePortable(expected)=>{
+                        self.portable_ready=None;
+                        let (account,_)=self.sync.as_ref().ok_or(Error::Locked)?;
+                        if account!=&expected{return Err(Error::Authentication);}
+                        let key=self.portable_key.as_ref().ok_or(Error::Locked)?;
+                        let ready=crate::sync::portable::desktop(self.path,account,key,engine,fence,_live)?;
+                        let verified=ready.is_some();
+                        self.portable_ready=ready.map(|r|(r,wire::now()));
+                        Zeroizing::new(vec![verified as u8])
+                    }
+                    Op::ImportPlan(plan) => {
+                        #[cfg(all(feature="centeral",target_os="linux"))]
+                        if let Some((account,_))=self.sync.as_ref(){
+                            let (ready,at)=self.portable_ready.take().ok_or(Error::Unavailable)?;
+                            if wire::now().saturating_sub(at)>30_000{return Err(Error::Unavailable);}
+                            let admission=ready.admit(account,engine)?;
+                            let count=engine.import_portable_checked(self.path,&plan,
+                                |history|admission.check_size(&history.portable_records()?),fence)?;
+                            return Ok((Zeroizing::new((count as u64).to_le_bytes().to_vec()),None,None));
+                        }
+                        let count=engine.import_portable(self.path,&plan,fence)?;
+                        Zeroizing::new((count as u64).to_le_bytes().to_vec())
+                    }
                     Op::List(view) => wire::summaries(engine.history().summaries(view)),
                     Op::Preview(view, offset) => wire::previews(engine.history().preview_heads(view), offset)?,
                     Op::PreviewTotp(view, offset) => wire::previews_with_totp(engine.history().preview_heads(view), offset,true)?,
+                    Op::PreviewPortable(view,offset)=>wire::previews_portable(engine.history().preview_heads(view),offset)?,
+                    Op::PortablePreview(item,view)=>{
+                        let Some(crate::Item::Portable{entry})=engine.history().current_head(item,view) else{return stale_item(engine,self.path);};
+                        crate::portable_local::preview(entry)?
+                    }
+                    Op::PortableField(item,field,proof)=>{
+                        let Some(crate::Item::Portable{entry})=engine.history().current_head(item,crate::history::View::Live) else{return stale_item(engine,self.path);};
+                        let verified=if entry.reprompt {
+                            engine.verify_local_password(self.path,proof.as_deref().ok_or(Error::Authentication)?)?;
+                            true
+                        }else{if proof.is_some(){return Err(Error::Invalid);}false};
+                        crate::portable_local::field(entry,field,verified)?
+                    }
+                    Op::PortableTotp(item,proof)=>{
+                        let Some(crate::Item::Portable{entry})=engine.history().current_head(item,crate::history::View::Live) else{return stale_item(engine,self.path);};
+                        let verified=if entry.reprompt{
+                            engine.verify_local_password(self.path,proof.as_deref().ok_or(Error::Authentication)?)?;true
+                        }else{if proof.is_some(){return Err(Error::Invalid);}false};
+                        let (code,window)=crate::portable_local::totp(entry,verified)?;
+                        return Ok((code,None,Some(window)));
+                    }
+                    Op::DesktopFillDiscover(query)=>crate::portable_web_login::desktop_discover(engine,&query)?,
+                    Op::DesktopFillSelected(query,item,proof)=>crate::portable_web_login::desktop_reveal(engine,self.path,&query,item,proof.as_deref().map(Vec::as_slice))?,
+                    Op::DesktopPasskeyDiscover(request)=>crate::portable_ceremony::desktop_discover(engine,&request)?,
+                    Op::DesktopPasskeyAssert(request,item,credential,password)=>
+                        crate::portable_ceremony::desktop_assert(engine,self.path,&request,item,&credential,&password)?,
                     Op::Read(item) => {
                         if engine.history().current_head(item,crate::history::View::Live).is_none() {
                             return stale_item(engine,self.path);
@@ -383,6 +576,10 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
     let mut w = Worker { path, bound: None, engine: None,
         #[cfg(all(feature = "centeral",target_os = "linux"))]
         sync: None,
+        #[cfg(all(feature = "centeral",target_os = "linux"))]
+        portable_key:None,
+        #[cfg(all(feature = "centeral",target_os = "linux"))]
+        portable_ready:None,
     };
     let mut generation = 1;
     loop {
@@ -396,7 +593,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
             drop(s);
             w.engine = None;
             #[cfg(all(feature = "centeral",target_os = "linux"))]
-            { w.sync = None; }
+            { w.sync = None; w.portable_key=None; w.portable_ready=None; }
             continue;
         }
         let Phase::Queued(r) = std::mem::replace(&mut s.phase, Phase::Working)
@@ -404,8 +601,8 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let id = r.id;
         let deadline = r.deadline;
         let skip = s.canceled || r.expected != s.session || deadline <= wire::now();
-        let needs_snapshot = matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..));
-        let disclosure = matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..));
+        let needs_snapshot = matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::ImportPlan(_) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
+        let disclosure = matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
         drop(s);
         let result = if skip { Err(Error::Canceled) } else {
             w.execute(r, || shared.fence(generation,deadline), || {
@@ -434,7 +631,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
                 if !s.active {
                     w.engine = None;
                     #[cfg(all(feature = "centeral",target_os = "linux"))]
-                    { w.sync = None; }
+                    { w.sync = None; w.portable_key=None; w.portable_ready=None; }
                 }
                 (Error::Canceled as i32, Zeroizing::new(Vec::new()), None, None)
             }
@@ -467,7 +664,7 @@ mod tests {
         let mut s = State {
             session:lease.session, generation:3, active:false, closed:false, canceled:false,
             request:lease.admission, used:HashSet::from([lease.admission]),
-            phase:Phase::Ready(Reply {
+            import:None,phase:Phase::Ready(Reply {
                 bytes:Zeroizing::new(vec![0;36]), lease:Some(lease), snapshot:None,
                 promote:Some([4;16]), copied:false, deadline:10, code_window:None,
             }),
@@ -485,7 +682,7 @@ mod tests {
     fn publication_fence_orders_cancel_lock_and_expiry() {
         let shared = Shared {
             state: Mutex::new(State { used:HashSet::new(), session:[1;16], generation:7, active:true,
-                closed:false, canceled:false, request:[2;16], phase:Phase::Working }),
+                closed:false, canceled:false, request:[2;16], import:None,phase:Phase::Working }),
             wake:Condvar::new(),
         };
         assert_eq!(shared.fence(6,u64::MAX),Err(Error::Canceled));
@@ -509,11 +706,11 @@ mod lifecycle_tests {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     used:HashSet::new(),session:[1;16],generation:3,active:true,closed:false,
-                    canceled:false,request:[3;16],phase:Phase::Working,
+                    canceled:false,request:[3;16],import:None,phase:Phase::Working,
                 }),
                 wake:Condvar::new(),
             }),
-            worker:Mutex::new(None),
+            worker:Mutex::new(None),import_worker:Mutex::new(None),
         };
         assert_eq!(c.cancel([1;16],[9;16]),Err(Error::Missing));
         assert_eq!(c.cancel([1;16],[3;16]),Ok(()));
@@ -560,6 +757,97 @@ mod recovery_tests {
         c.release(lease).unwrap();
         assert_eq!(i32::from_le_bytes(reply[16..20].try_into().unwrap()),status);
         reply
+    }
+
+    fn synthetic_import(note:&str)->Plan {
+        let bytes=serde_json::to_vec(&serde_json::json!([{"object":"item",
+            "id":"00112233-4455-6677-8899-aabbccddeeff","type":2,
+            "name":"fixture","favorite":false,"notes":note,"secureNote":{"type":0}}])).unwrap();
+        crate::portable_import::prepare_cli(&bytes,[7;32]).unwrap()
+    }
+    fn await_review(c:&Client,session:Id,id:Id)->ImportReview{
+        let start=Instant::now();
+        loop {
+            if let Some(review)=c.import_review(session,id).unwrap(){return review;}
+            assert!(start.elapsed()<Duration::from_secs(5));thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn await_commit(c:&Client,session:Id,admission:Id,status:i32)->Secret{
+        let start=Instant::now();let (lease,len)=loop{
+            if let Some(reply)=c.poll(session,admission,[99;16]).unwrap(){break reply;}
+            assert!(start.elapsed()<Duration::from_secs(5));thread::sleep(Duration::from_millis(1));
+        };
+        let mut reply=Zeroizing::new(vec![0;len]);c.copy(lease,len,|bytes|reply.copy_from_slice(bytes)).unwrap();
+        c.release(lease).unwrap();assert_eq!(i32::from_le_bytes(reply[16..20].try_into().unwrap()),status);reply
+    }
+    #[test]
+    fn importer_review_exact_generation_commit_and_cancel(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("actor-fixture");
+        let (c,locked)=Client::open(path.clone()).unwrap();
+        let auth=call(&c,request(locked,1,Op::Create(Zeroizing::new(b"fixture pass".to_vec()))),2);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let job=c.begin_import_job(session,|_|Ok(synthetic_import("synthetic note"))).unwrap();
+        let review=await_review(&c,session,job);
+        assert_eq!(review.records,1);assert_eq!(review.accepted,1);assert_eq!(review.rejected,0);
+        assert_eq!(c.commit_import(session,[8;16],[2;16],wire::now()+10000),Err(Error::Missing));
+        c.commit_import(session,job,[2;16],wire::now()+10000).unwrap();
+        let result=await_commit(&c,session,[2;16],2);
+        assert_eq!(u64::from_le_bytes(result[36..44].try_into().unwrap()),1);
+        assert_eq!(c.commit_import(session,job,[3;16],wire::now()+10000),Err(Error::Missing));
+        let next=c.begin_import_job(session,|_|Ok(synthetic_import("changed fixture"))).unwrap();
+        await_review(&c,session,next);c.commit_import(session,next,[3;16],wire::now()+10000).unwrap();
+        await_commit(&c,session,[3;16],Error::ImportConflict as i32);
+        // An import-content conflict does not revoke the existing login.
+        assert_eq!(call(&c,request(session,4,Op::List(View::Live)),0).len(),77);
+        let waiting=c.begin_import_job(session,|cancel|{
+            while !cancel.load(Ordering::Acquire){thread::sleep(Duration::from_millis(1));}
+            Err(Error::Canceled)
+        }).unwrap();
+        c.cancel_import(session,waiting).unwrap();
+        assert_eq!(c.import_review(session,waiting),Err(Error::Missing));
+        let until=Instant::now()+Duration::from_secs(5);
+        let ready=loop{
+            match c.begin_import_job(session,|_|Ok(synthetic_import("synthetic note"))){
+                Ok(job)=>break job,Err(Error::Busy) if Instant::now()<until=>thread::sleep(Duration::from_millis(1)),other=>panic!("unexpected import admission: {:?}",other)
+            }
+        };
+        await_review(&c,session,ready);
+        let new=c.lock(session).unwrap();
+        assert_eq!(c.commit_import(session,ready,[5;16],wire::now()+10000),Err(Error::Locked));
+        assert_eq!(c.import_review(new,ready),Err(Error::Locked));
+        c.close().unwrap();
+    }
+
+    #[test]
+    fn imported_reprompt_exact_field_one_time_and_code_only(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("reprompt-fixture");
+        let (c,locked)=Client::open(path.clone()).unwrap();
+        let pass=||Zeroizing::new(b"synthetic destination password".to_vec());
+        let auth=call(&c,request(locked,1,Op::Create(pass())),2);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let job=c.begin_import_job(session,|_|{
+            let bytes=serde_json::to_vec(&serde_json::json!([{"object":"item",
+                "id":"00112233-4455-6677-8899-aabbccddeeff","type":1,
+                "name":"fixture","favorite":false,"reprompt":1,"notes":"synthetic note",
+                "login":{"username":"fake","password":"synthetic imported password","totp":"JBSWY3DPEHPK3PXP"}}])).unwrap();
+            Ok(crate::portable_import::prepare_cli(&bytes,[7;32]).unwrap())
+        }).unwrap();
+        await_review(&c,session,job);c.commit_import(session,job,[2;16],wire::now()+10000).unwrap();
+        await_commit(&c,session,[2;16],2);
+        let rows=call(&c,request(session,3,Op::List(View::Live)),0);
+        let item=crate::history::ItemRef{id:rows[36..52].try_into().unwrap(),revision:rows[52..68].try_into().unwrap()};
+        let field=crate::portable_local::FieldId{kind:3,index:0};
+        call(&c,request(session,4,Op::PortableField(item,field,None)),Error::Authentication as i32);
+        call(&c,request(session,5,Op::PortableField(item,field,Some(Zeroizing::new(b"wrong".to_vec())))),Error::Authentication as i32);
+        let correct=call(&c,request(session,6,Op::PortableField(item,field,Some(pass()))),0);
+        assert_eq!(&correct[36..],b"synthetic imported password");
+        // Proof is one-shot and tied to this selected field operation.
+        call(&c,request(session,7,Op::PortableField(item,field,None)),Error::Authentication as i32);
+        call(&c,request(session,8,Op::PortableTotp(item,None)),Error::Authentication as i32);
+        let code=call(&c,request(session,9,Op::PortableTotp(item,Some(pass()))),0);
+        assert_eq!(code.len(),36+23);
+        assert!(!code.windows(16).any(|x|x==b"JBSWY3DPEHPK3PXP"));
+        c.close().unwrap();
     }
 
     #[test]
@@ -636,7 +924,8 @@ mod normal_item_selection_tests {
         let s=std::fs::metadata(path).unwrap(); (s.ino(),s.mtime(),s.mtime_nsec())
     }
     fn worker(path:&Path,e:Engine)->Worker<'_> {
-        Worker{path,bound:Some(e.id()),engine:Some(e),#[cfg(target_os="linux")] sync:None}
+        Worker{path,bound:Some(e.id()),engine:Some(e),#[cfg(target_os="linux")] sync:None,
+            #[cfg(target_os="linux")] portable_key:None,#[cfg(target_os="linux")] portable_ready:None}
     }
     fn supplemental_card(title:&str)->Item {
         Item::Card{title:title.into(),holder:"Synthetic Holder".into(),number:"0000000012345678".into(),

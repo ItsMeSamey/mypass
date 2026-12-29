@@ -37,6 +37,16 @@ struct Command {
     period: u32,
     #[serde(default, deserialize_with = "parse_local")]
     local: Option<local_items::Request>,
+    #[serde(default,rename="portableRequest")]
+    portable_request:String,
+    #[serde(default,rename="portableItem")]
+    portable_item:String,
+    #[serde(default,rename="portableRevision")]
+    portable_revision:String,
+    #[serde(default,rename="portableCredential")]
+    portable_credential:String,
+    #[serde(default,rename="portablePassword")]
+    portable_password:Option<String>,
 }
 
 fn parse_local<'de,D: serde::Deserializer<'de>>(d:D) -> std::result::Result<Option<local_items::Request>,D::Error> {
@@ -169,6 +179,26 @@ mod tests {
             assert!(out.is_empty());
         }
     }
+    #[test]
+    fn portable_wire_requires_separate_discovery_and_exact_assertion_shape() {
+        let cmd=|value:serde_json::Value|{
+            let mut line=serde_json::to_vec(&value).unwrap();line.push(b'\n');
+            read_command(&mut line.as_slice()).is_ok()
+        };
+        let query="{\"origin\":\"https://example.com\"}";
+        assert!(cmd(json!({"op":"portable_unlock","password":"synthetic"})));
+        assert!(!cmd(json!({"op":"portable_unlock","password":"synthetic","account":"x"})));
+        assert!(cmd(json!({"op":"portable_discover","portableRequest":query})));
+        assert!(cmd(json!({"op":"portable_assert","portableRequest":query,"portableItem":"one","portableRevision":"two","portableCredential":"three"})));
+        assert!(!cmd(json!({"op":"portable_assert","portableRequest":query,"portableItem":"one","portableRevision":"two","portableCredential":"three","uv":true})));
+        assert!(!cmd(json!({"op":"portable_assert","portableRequest":query,"portableItem":"one"})));
+        assert!(!cmd(json!({"op":"portable_discover","portableRequest":query,"portablePassword":"synthetic"})));
+        assert!(!cmd(json!({"op":"save","portableRequest":query})));
+        assert!(cmd(json!({"op":"portable_web_discover","portableRequest":query})));
+        assert!(cmd(json!({"op":"portable_web_reveal","portableRequest":query,"portableItem":"one","portableRevision":"two"})));
+        assert!(!cmd(json!({"op":"portable_web_reveal","portableRequest":query,"portableItem":"one","portableRevision":"two","portableCredential":"three"})));
+    }
+
 }
 
 fn read_command(input: &mut impl BufRead) -> Result<Command> {
@@ -190,7 +220,42 @@ fn read_command(input: &mut impl BufRead) -> Result<Command> {
             command.algorithm != "SHA1" || command.digits != default_digits() ||
             command.period != default_period() { return Err(Error::Invalid); }
     } else if command.local.is_some() { return Err(Error::Invalid); }
+    if command.op=="portable_unlock" && (command.password.is_empty()||!command.id.is_empty()||!command.title.is_empty()||
+        !command.user.is_empty()||!command.origin.is_empty()||!command.account.is_empty()||!command.issuer.is_empty()||!command.seed.is_empty()||
+        command.algorithm!="SHA1"||command.digits!=default_digits()||command.period!=default_period()){return Err(Error::Invalid);}
+    let portable=matches!(command.op.as_str(),"portable_discover"|"portable_assert"|"portable_web_discover"|"portable_web_reveal");
+    if portable {
+        if command.portable_request.is_empty() || !command.id.is_empty() || !command.title.is_empty() ||
+            !command.user.is_empty() || !command.origin.is_empty() || !command.password.is_empty() ||
+            !command.account.is_empty() || !command.issuer.is_empty() || !command.seed.is_empty() ||
+            command.algorithm!="SHA1"||command.digits!=default_digits()||command.period!=default_period(){return Err(Error::Invalid);}
+        let asserted=matches!(command.op.as_str(),"portable_assert"|"portable_web_reveal");
+        if asserted {
+            if command.portable_item.is_empty()||command.portable_revision.is_empty()||
+                (command.op=="portable_assert")!=!command.portable_credential.is_empty(){return Err(Error::Invalid);}
+        }else if !command.portable_item.is_empty()||!command.portable_revision.is_empty()||!command.portable_credential.is_empty()||command.portable_password.is_some(){return Err(Error::Invalid);}
+    } else if !command.portable_request.is_empty()||!command.portable_item.is_empty()||!command.portable_revision.is_empty()||
+        !command.portable_credential.is_empty()||command.portable_password.is_some(){return Err(Error::Invalid);}
     Ok(command)
+}
+// Only the app-private mobile actor owns this discovery generation. No
+// external boolean, raw key or generic signing command is accepted.
+struct PortableDiscovery {request:Zeroizing<String>,snapshot:std::sync::Arc<Vec<u8>>}
+fn portable_id(raw:&str,min:usize,max:usize)->Result<Vec<u8>> {
+    use data_encoding::BASE64URL_NOPAD;
+    if raw.len()>max.saturating_mul(2){return Err(Error::Invalid);}
+    let bytes=BASE64URL_NOPAD.decode(raw.as_bytes()).map_err(|_|Error::Invalid)?;
+    if !(min..=max).contains(&bytes.len())||BASE64URL_NOPAD.encode(&bytes)!=raw{return Err(Error::Invalid);}
+    Ok(bytes)
+}
+fn portable_reply(out:&mut impl Write,bytes:&[u8],object:bool)->Result<()> {
+    // Same private bounded line protocol as local typed metadata. The
+    // returned JSON is strictly descriptors or assertion; no DER/key bytes.
+    if bytes.len()>crate::wire::MAX_REQUEST{return Err(Error::TooLarge);}
+    if object {out.write_all(b"[").map_err(|_|Error::Io)?;}
+    out.write_all(bytes).map_err(|_|Error::Io)?;
+    if object {out.write_all(b"]").map_err(|_|Error::Io)?;}
+    out.write_all(b"\n").and_then(|_|out.flush()).map_err(|_|Error::Io)
 }
 fn authenticators(engine: &Engine, out: &mut impl Write) -> Result<()> {
     let mut rows = Vec::new();
@@ -254,9 +319,10 @@ fn session() -> Result<()> {
         .map_err(|_| Error::Io)?
         .join("personal.mypass");
     let mut cmd = read_command(&mut input)?;
+    let portable_only=cmd.op=="portable_unlock";
     let mut engine = match cmd.op.as_str() {
         "create" => Engine::create(&path, cmd.password.as_bytes(), token()?, || Ok(()))?,
-        "unlock" | "sync" => Engine::unlock(&path, cmd.password.as_bytes(), None)?,
+        "unlock" | "sync" | "portable_unlock" => Engine::unlock(&path, cmd.password.as_bytes(), None)?,
         _ => return Err(Error::Invalid),
     };
     if cmd.op == "sync" {
@@ -282,13 +348,22 @@ fn session() -> Result<()> {
             return Err(Error::Invalid);
         }
         let session = key(&cmd.account, cmd.password.as_bytes())?;
-        Some((std::mem::take(&mut cmd.account), session))
+        let typed = portable::key(&cmd.account, cmd.password.as_bytes())?;
+        Some((std::mem::take(&mut cmd.account), session, typed))
     } else {
         None
     };
     drop(cmd);
     let mut local_pages=local_items::Pages::default();
+    let mut portable_discovery:Option<PortableDiscovery>=None;
+    let mut web_discovery:Option<PortableDiscovery>=None;
     loop {
+        if portable_only {
+            // Dedicated credential actor does not reveal the unrelated ordinary
+            // login list or accept normal item operations.
+            drop(storage::current(&path,&engine.snapshot())?);
+            send(&mut out,&Vec::<serde_json::Value>::new())?;
+        }else{
         storage::confirm(&path, &engine.snapshot())?;
         let mut rows = Vec::new();
         for view in [View::Live, View::Trash] {
@@ -306,10 +381,54 @@ fn session() -> Result<()> {
             }
         }
         send(&mut out, &rows)?;
+        }
         loop {
             let mut cmd = read_command(&mut input)?;
+            if portable_only!=matches!(cmd.op.as_str(),"portable_discover"|"portable_assert"){return Err(Error::Invalid);}
             if cmd.op != "local" {local_pages.retire();}
+            if cmd.op!="portable_assert" {portable_discovery=None;}
+            if cmd.op!="portable_web_reveal" {web_discovery=None;}
             let change = match cmd.op.as_str() {
+                "portable_discover" => {
+                    let request=crate::portable_ceremony::NativeRequest::parse_verified_origin(cmd.portable_request.as_bytes())?;
+                    let snapshot=engine.snapshot();
+                    let guard=storage::current(&path,&snapshot)?;
+                    let result=crate::portable_ceremony::native_discover(&engine,&request)?;
+                    drop(guard);
+                    portable_discovery=Some(PortableDiscovery{request:Zeroizing::new(std::mem::take(&mut cmd.portable_request)),snapshot});
+                    portable_reply(&mut out,&result,false)?;
+                    continue;
+                }
+                "portable_assert" => {
+                    let owned=portable_discovery.take().ok_or(Error::Invalid)?;
+                    if *owned.request!=cmd.portable_request||!std::sync::Arc::ptr_eq(&owned.snapshot,&engine.snapshot()) {return Err(Error::Conflict);}
+                    let request=crate::portable_ceremony::NativeRequest::parse_verified_origin(cmd.portable_request.as_bytes())?;
+                    let item=ItemRef{id:portable_id(&cmd.portable_item,16,16)?.try_into().map_err(|_|Error::Invalid)?,
+                        revision:portable_id(&cmd.portable_revision,16,16)?.try_into().map_err(|_|Error::Invalid)?};
+                    let credential=portable_id(&cmd.portable_credential,1,1023)?;
+                    // The same native app calls only after real OS UV on the
+                    // exact selected request. No UV bit is accepted on the wire.
+                    let result=crate::portable_ceremony::native_assert_after_platform_uv(&engine,&path,&request,item,&credential,
+                        cmd.portable_password.as_ref().map(|p|p.as_bytes()))?;
+                    portable_reply(&mut out,&result,true)?;
+                    continue;
+                }
+                "portable_web_discover" => {
+                    let query=crate::portable_web_login::Query::parse_verified_origin(cmd.portable_request.as_bytes())?;
+                    let snapshot=engine.snapshot();let guard=storage::current(&path,&snapshot)?;
+                    let result=crate::portable_web_login::discover(&engine,&query)?;drop(guard);
+                    web_discovery=Some(PortableDiscovery{request:Zeroizing::new(std::mem::take(&mut cmd.portable_request)),snapshot});
+                    portable_reply(&mut out,&result,true)?;continue;
+                }
+                "portable_web_reveal" => {
+                    let owned=web_discovery.take().ok_or(Error::Invalid)?;
+                    if *owned.request!=cmd.portable_request||!std::sync::Arc::ptr_eq(&owned.snapshot,&engine.snapshot()){return Err(Error::Conflict);}
+                    let query=crate::portable_web_login::Query::parse_verified_origin(cmd.portable_request.as_bytes())?;
+                    let item=ItemRef{id:portable_id(&cmd.portable_item,16,16)?.try_into().map_err(|_|Error::Invalid)?,
+                        revision:portable_id(&cmd.portable_revision,16,16)?.try_into().map_err(|_|Error::Invalid)?};
+                    let result=crate::portable_web_login::reveal(&engine,&path,&query,item,cmd.portable_password.as_ref().map(|p|p.as_bytes()))?;
+                    portable_reply(&mut out,&result,true)?;continue;
+                }
                 "logins" => break, // Read-only refresh through the checked outer list.
                 "local" => {
                     local_items::execute(cmd.local.as_mut().ok_or(Error::Invalid)?,&mut local_pages,&mut engine,&path,&mut out)?;
@@ -363,7 +482,7 @@ fn session() -> Result<()> {
                     continue;
                 }
                 "exchange" => {
-                    let (account, session) = sync.as_ref().ok_or(Error::Invalid)?;
+                    let (account, session, _) = sync.as_ref().ok_or(Error::Invalid)?;
                     if cmd.account != *account {
                         return Err(Error::Invalid);
                     }
@@ -373,6 +492,23 @@ fn session() -> Result<()> {
                         .and_then(|_| out.write_all(&bytes))
                         .map_err(|_| Error::Io)?;
                     break;
+                }
+                // Separate typed transport. The actual broker ACK is returned by
+                // the still-owned Android pipe, never guessed from local merge.
+                "exchange_portable" => {
+                    let (account, _, typed) = sync.as_ref().ok_or(Error::Invalid)?;
+                    if cmd.account != *account {return Err(Error::Invalid);}
+                    storage::confirm(&path,&engine.snapshot())?;
+                    let prepared=portable::prepare(account,typed,&engine,&mut input)?;
+                    let committed=prepared.commit(&path,&mut engine,||Ok(()))?;
+                    out.write_all(&(committed.bytes.len() as u32).to_be_bytes())
+                        .and_then(|_|out.write_all(&committed.bytes)).and_then(|_|out.flush()).map_err(|_|Error::Io)?;
+                    let ready=committed.acknowledge(&engine,read::<1>(&mut input)?[0])?;
+                    // Readiness is descriptive only at the UI boundary. A future
+                    // linked import command must consume `Ready` inside this actor;
+                    // no Android-provided boolean may unlock import.
+                    send(&mut out,&[json!({"typed_ready":ready.is_some()})])?;
+                    continue;
                 }
                 "save" => {
                     let item = Item::Login {

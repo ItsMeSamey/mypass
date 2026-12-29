@@ -117,11 +117,11 @@ export async function fill(api, target, readClock = clockNow) {
   })
   if (!probe?.result || probe.frameId !== 0 || !probe.documentId ||
       !remainingSince(start,sampleClock(),75000)) return false
-  const query = {v:1,origin,request:crypto.randomUUID()}
+  const query = {v:3,origin,documentUrl:initial.url,request:crypto.randomUUID()}
   const result = await approve(api,query)
   const receipt = sampleClock()
   if (!remainingSince(start,receipt,75000) || !result || Object.keys(result).length !== 5 ||
-      result.v !== 1 || result.origin !== origin || result.request !== query.request ||
+      result.v !== 3 || result.origin !== origin || result.request !== query.request ||
       typeof result.username !== 'string' || !result.username ||
       typeof result.password !== 'string' || !result.password) return false
   // Desktop approval can temporarily take focus away from the browser.

@@ -162,10 +162,19 @@ pub(crate) fn serialized_size<T: Serialize>(value: &T) -> Result<usize> {
 // Separate local access from storage validation. Never compare user-supplied
 // TOTP content to a stored snapshot, even when replaying an old request.
 fn require_local_access(item: &Item) -> Result<()> {
-    if matches!(item, Item::Totp { .. }) {
+    if matches!(item, Item::Totp { .. } | Item::Portable { .. }) {
         return Err(Error::Unavailable);
     }
     Ok(())
+}
+
+fn portable_identity(entry:&crate::portable_import::PortableEntry,domain:&[u8])->Id {
+    use sha2::{Digest,Sha256};
+    let mut hash=Sha256::new();
+    hash.update(b"MyPass portable import v1\0");
+    hash.update(entry.source_account);hash.update(entry.id);hash.update(domain);
+    let digest=hash.finalize();
+    digest[..16].try_into().expect("fixed digest length")
 }
 
 fn fresh() -> Result<Id> {
@@ -184,6 +193,96 @@ impl History {
     }
 
     pub(crate) fn count(&self) -> usize { self.revisions.len() }
+    pub(crate) fn has_portable(&self) -> bool {
+        self.revisions.iter().any(|r| matches!(&r.record.item, Item::Portable {..}))
+    }
+
+    /// One source account plus source item ID defines stable import identity.
+    /// Independent imports of the same original item converge on one revision;
+    /// changed content or collision is a conflict, never overwrite/restore.
+    pub(crate) fn import_portable(&mut self, plan: &crate::portable_import::Plan) -> Result<usize> {
+        if !plan.ready_to_commit() { return Err(Error::Invalid); }
+        let mut ids: HashSet<_> = self.revisions.iter().map(|r| r.record.id).collect();
+        let mut requests: HashSet<_> = self.revisions.iter().map(|r| r.request).collect();
+        let mut revisions: HashSet<_> = self.revisions.iter().map(|r| r.revision).collect();
+        let roots: HashMap<_,_> = self.revisions.iter().filter(|r| r.parent.is_none())
+            .map(|r| (r.record.id,r)).collect();
+        let mut passkey_ids = HashSet::new();
+        for prior in roots.values() {
+            if let Item::Portable {entry} = &prior.record.item {
+                if let Some(login) = &entry.login {
+                    for key in &login.passkeys {
+                        passkey_ids.insert((key.rp_id.clone(),key.credential_id.clone()));
+                    }
+                }
+            }
+        }
+        let mut pending = Vec::new();
+        let mut inserted = 0;
+        for entry in &plan.entries {
+            entry.validate()?;
+            if entry.folder_id.is_some() && entry.folder_name.is_none(){return Err(Error::Invalid);}
+            let id = portable_identity(entry,b"item");
+            let root = portable_identity(entry,b"root");
+            let request = portable_identity(entry,b"request");
+            let deleted = entry.deleted_at()?;
+            let item = Item::Portable {entry:entry.clone()};
+            // Compare authenticated original source identity only; local later
+            // edits/tombstones remain intact. Never resurrect an imported item.
+            if let Some(prior) = roots.get(&id) {
+                if prior.record.item != item || prior.revision != root || prior.request != request {
+                    return Err(Error::Conflict)
+                }
+                continue;
+            }
+            if [id, root, request].contains(&ZERO) || !ids.insert(id) ||
+               !requests.insert(request) || !revisions.insert(root) { return Err(Error::Conflict); }
+            if let Some(l) = &entry.login {
+                for key in &l.passkeys {
+                    if !passkey_ids.insert((key.rp_id.clone(),key.credential_id.clone())) {
+                        return Err(Error::Conflict);
+                    }
+                }
+            }
+            let record = Record{id,deleted:None,item};
+            if let Some(at) = deleted {
+                let dr = portable_identity(entry,b"deleted revision");
+                let dq = portable_identity(entry,b"deleted request");
+                if [dr,dq].contains(&ZERO) || !requests.insert(dq) || !revisions.insert(dr) {
+                    return Err(Error::Conflict)
+                }
+                let mut tomb=record.clone(); tomb.deleted=Some(at);
+                pending.push(Revision{request,revision:root,parent:None,conflict:false,record});
+                pending.push(Revision{request:dq,revision:dr,parent:Some(root),conflict:false,record:tomb});
+            } else {
+                pending.push(Revision{request,revision:root,parent:None,conflict:false,record});
+            }
+            inserted += 1;
+            if self.revisions.len() + pending.len() > LIMIT { return Err(Error::TooLarge); }
+        }
+        if pending.is_empty() { return Ok(0); }
+        let before=self.revisions.len();
+        self.revisions.extend(pending);
+        if let Err(e)=self.validate() { self.revisions.truncate(before); return Err(e); }
+        Ok(inserted)
+    }
+
+    /// Trusted native mediation must establish origin/RP and user verification
+    /// before entering this method. No stale, trashed or sibling credentials.
+    #[cfg(test)]
+    pub(crate) fn portable_assertion(&self, item: ItemRef, rp: &str,
+        credential_id: &[u8], verified_client_data_hash: &[u8;32]) -> Result<([u8;37],Vec<u8>)> {
+        let Some(Item::Portable {entry})=self.current_head(item,View::Live) else {
+            return Err(Error::Missing)
+        };
+        // The current private signing boundary has no reauthentication proof;
+        // never downgrade a source master-password-reprompt policy.
+        if entry.reprompt { return Err(Error::Authentication); }
+        let login=entry.login.as_ref().ok_or(Error::Unavailable)?;
+        let key=login.passkeys.iter().find(|k| k.rp_id==rp && k.credential_id==credential_id)
+            .ok_or(Error::Authentication)?;
+        key.assertion(rp,credential_id,verified_client_data_hash)
+    }
 
     #[cfg(test)]
     pub(crate) fn import_v1(records: Vec<Record>) -> Result<Self> {
@@ -250,6 +349,7 @@ impl History {
         let mut requests = HashSet::new();
         let mut parents = HashSet::new();
         let mut roots = HashSet::new();
+        let mut portable_passkeys=HashSet::new();
         let mut branched = HashSet::new();
         for rev in &self.revisions {
             let row = &rev.record;
@@ -262,6 +362,19 @@ impl History {
                 None => {
                     if row.deleted.is_some() || !roots.insert(row.id) {
                         return Err(Error::Authentication);
+                    }
+                    if let Item::Portable{entry}=&row.item {
+                        if entry.folder_id.is_some()&&entry.folder_name.is_none(){return Err(Error::Authentication);}
+                        if entry.source_default_match.is_none()&&entry.login.as_ref().is_some_and(|l|
+                            l.urls.iter().any(|u|u.uri.is_some()&&u.match_mode.is_none())){return Err(Error::Authentication);}
+                        if row.id!=portable_identity(entry,b"item") ||
+                           rev.revision!=portable_identity(entry,b"root") ||
+                           rev.request!=portable_identity(entry,b"request") {return Err(Error::Authentication);}
+                        if let Some(login)=&entry.login {
+                            for key in &login.passkeys {
+                                if !portable_passkeys.insert((&key.rp_id,&key.credential_id)) {return Err(Error::Authentication);}
+                            }
+                        }
                     }
                 }
                 Some(id) => {
@@ -799,6 +912,14 @@ mod reserve_tests {
 
 #[cfg(feature = "centeral")]
 impl History {
+    pub(crate) fn portable_only(&self)->bool { self.revisions.iter().all(|r|matches!(&r.record.item,Item::Portable{..})) }
+    pub(crate) fn portable_records(&self)->Result<Self> {
+        let rows=self.revisions.iter().filter(|r|matches!(&r.record.item,Item::Portable{..}));
+        let projected=Self{revisions:rows.cloned().collect()};
+        projected.validate()?;
+        Ok(projected)
+    }
+
     pub(crate) fn logins(&self) -> Result<Self> {
         let rows = self.revisions.iter().filter(|r| matches!(r.record.item, Item::Login { .. }));
         let filtered = Self { revisions: rows.cloned().collect() };

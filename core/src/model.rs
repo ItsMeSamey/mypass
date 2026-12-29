@@ -1,5 +1,5 @@
 //! V1 record schema. The enclosing encrypted document carries the version.
-use crate::{Error, Result};
+use crate::{Error, Result, portable_import::PortableEntry};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -31,6 +31,8 @@ item_schema! {
         expiry_month: u8, expiry_year: u16, cvv: String,
     },
     Identity { title: String, name: String, email: String, phone: String, address: String },
+    /// Rich imported records, private encrypted storage only.
+    Portable { entry: PortableEntry },
     /// Reserved opaque provider reference. Currently rejected.
     Passkey { reference: String },
     /// Reserved opaque provider reference. Currently rejected.
@@ -106,6 +108,7 @@ impl Item {
                     && phone.len() <= 128
                     && address.len() <= 4096
             }
+            Self::Portable { entry } => return entry.validate(),
             Self::Passkey { .. } | Self::Ssh { .. } => return Err(Error::Unavailable),
         };
         if valid { Ok(()) } else { Err(Error::Invalid) }

@@ -89,6 +89,73 @@ pub unsafe extern "C" fn mypass_local_v2_submit(
     })
 }
 
+// Native desktop foreground import API, not generic wire/remote/browser.
+// The terminal descriptors are a real user-owned foreground TTY; duplicate
+// them so caller lifetime/close never invalidates the owned child.
+#[cfg(target_os="linux")]
+#[no_mangle]
+pub unsafe extern "C" fn mypass_local_v2_import_begin(
+    handle:*const u8,expected:*const u8,cli:*const u8,cli_len:usize,digest32:*const u8,
+    runtime:*const u8,runtime_len:usize,stdin_fd:i32,stderr_fd:i32,out:*mut u8,
+)->i32{
+    status(||{
+        use std::os::fd::FromRawFd;
+        if cli.is_null()||runtime.is_null()||digest32.is_null()||out.is_null()||
+           !(1..=4096).contains(&cli_len)||!(1..=4096).contains(&runtime_len)||
+           stdin_fd<0||stderr_fd<0 {return Err(Error::Invalid);}
+        let cli=wire::path(unsafe{std::slice::from_raw_parts(cli,cli_len)})?;
+        let runtime=wire::path(unsafe{std::slice::from_raw_parts(runtime,runtime_len)})?;
+        let digest=unsafe{digest32.cast::<[u8;32]>().read()};
+        let cli=crate::bitwarden_cli::TrustedCli::verify(&cli,&digest).map_err(|_|Error::Authentication)?;
+        let dup=|fd|->Result<std::fs::File>{
+            let next=unsafe{libc::fcntl(fd,libc::F_DUPFD_CLOEXEC,3)};
+            if next<0{return Err(Error::Io);}
+            Ok(unsafe{std::fs::File::from_raw_fd(next)})
+        };
+        let c=client(unsafe{id(handle)?})?;
+        let job=c.begin_terminal_import(unsafe{id(expected)?},cli,runtime,dup(stdin_fd)?,dup(stderr_fd)?)?;
+        unsafe{send(out,job);}Ok(0)
+    })
+}
+#[cfg(target_os="linux")]
+#[no_mangle]
+pub unsafe extern "C" fn mypass_local_v2_import_review(
+    handle:*const u8,expected:*const u8,job:*const u8,out15:*mut u64
+)->i32{
+    status(||{
+        if out15.is_null(){return Err(Error::Invalid);}
+        let c=client(unsafe{id(handle)?})?;
+        let Some(review)=c.import_review(unsafe{id(expected)?},unsafe{id(job)?})? else{return Ok(1);};
+        let mut values=[0u64;15];
+        values[..5].copy_from_slice(&[review.records as u64,review.accepted as u64,
+            review.passkeys as u64,review.rejected as u64,review.default_uri_count as u64]);
+        for (i,n) in review.issues.into_iter().enumerate(){values[i+5]=n as u64;}
+        unsafe{std::ptr::copy_nonoverlapping(values.as_ptr(),out15,15);}
+        Ok(0)
+    })
+}
+#[cfg(target_os="linux")]
+#[no_mangle]
+pub unsafe extern "C" fn mypass_local_v2_import_default(
+    handle:*const u8,expected:*const u8,job:*const u8,mode:u8
+)->i32{
+    status(||{client(unsafe{id(handle)?})?.set_import_default(unsafe{id(expected)?},unsafe{id(job)?},mode)?;Ok(0)})
+}
+#[cfg(target_os="linux")]
+#[no_mangle]
+pub unsafe extern "C" fn mypass_local_v2_import_cancel(
+    handle:*const u8,expected:*const u8,job:*const u8
+)->i32{
+    status(||{client(unsafe{id(handle)?})?.cancel_import(unsafe{id(expected)?},unsafe{id(job)?})?;Ok(0)})
+}
+#[cfg(target_os="linux")]
+#[no_mangle]
+pub unsafe extern "C" fn mypass_local_v2_import_commit(
+    handle:*const u8,expected:*const u8,job:*const u8,admission:*const u8,deadline:u64
+)->i32{
+    status(||{client(unsafe{id(handle)?})?.commit_import(unsafe{id(expected)?},unsafe{id(job)?},unsafe{id(admission)?},deadline)?;Ok(0)})
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn mypass_local_v2_cancel(handle: *const u8, expected: *const u8, request: *const u8) -> i32 {
     status(|| {

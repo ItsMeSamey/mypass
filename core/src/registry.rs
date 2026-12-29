@@ -998,7 +998,7 @@ mod linux {
         }
         Ok(listener)
     }
-    fn run() -> io::Result<()> {
+    fn run(args: &[String]) -> io::Result<()> {
         if uid() == 0
             || unsafe { libc::getuid() } != uid()
             || unsafe { libc::getgid() } != unsafe { libc::getegid() }
@@ -1015,10 +1015,7 @@ mod linux {
         {
             return Err(invalid());
         }
-        let args: Vec<String> = std::env::args_os()
-            .skip(1)
-            .map(|s| s.into_string().map_err(|_| invalid()))
-            .collect::<io::Result<_>>()?;
+
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         let base = data_base()?;
         if args == ["serve"] {
@@ -1034,12 +1031,12 @@ mod linux {
         };
         write_json(io::stdout().lock(), &result)
     }
-    pub(crate) fn main() {
-        if run().is_err() {
+    pub(crate) fn command(args: &[String]) -> i32 {
+        if run(args).is_err() {
             // No paths, metadata, credentials, or request contents in diagnostics.
             let _ = io::stderr().write_all(b"MyPass local registry unavailable\n");
-            std::process::exit(1);
-        }
+            1
+        }else{0}
     }
 
     #[cfg(test)]
@@ -1240,11 +1237,5 @@ mod linux {
         }
     }
 }
-#[cfg(target_os = "linux")]
-fn main() {
-    linux::main();
-}
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    std::process::exit(1);
-}
+#[cfg(target_os="linux")]
+pub(crate) fn command(args:&[String])->i32{linux::command(args)}

@@ -3,7 +3,7 @@ Description=MyPass on-demand local vault locator
 
 [Service]
 Type=exec
-ExecStart=/usr/lib/mypass/mypassd serve
+ExecStart=/usr/bin/mypass registry serve
 UMask=0077
 NoNewPrivileges=yes
 # A user mount namespace maps root to nobody and prevents trusted-path checks.

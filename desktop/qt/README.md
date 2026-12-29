@@ -10,11 +10,11 @@ The unlocked client has item/title/site/username search, type filters, a list an
 
 A new Personal vault detects the account’s encrypted history. Use **Unlock** with the same master password. To link an existing vault, use **Settings → Sync with Centeral** inside the vault and check the account ID. Confirming locks the vault. On the next unlock MyPass syncs login history, including Trash. Disable the same setting to disconnect.
 
-One vault per account per device. Install `centeral-passwords` and `mypass-sync` beside the app. While unlocked, MyPass listens for changes to `$XDG_RUNTIME_DIR/centeral/passwords-changed` and checks the account and encrypted snapshots before merging.
+One vault per account per device. Install `centeral-passwords` beside the app. The same `mypass` executable runs sync, registry and native messaging modes. While unlocked, MyPass listens for changes to `$XDG_RUNTIME_DIR/centeral/passwords-changed` and checks the account and encrypted snapshots before merging.
 
-Build the Linux core and helper with `cargo build --manifest-path core/Cargo.toml --locked --release --features centeral --lib --bin mypass-sync --bin mypassd`. Set `MYPASS_TEST_CENTERAL=1` when running the linked Qt tests to check activation, wake and lock behavior with a synthetic account.
+Build the Linux core and helper with `cargo build --manifest-path core/Cargo.toml --locked --release --features centeral --lib`. Set `MYPASS_TEST_CENTERAL=1` when running the linked Qt tests to check activation, wake and lock behavior with a synthetic account.
 
-Storage is under `$XDG_DATA_HOME/mypass/`, falling back to `$HOME/.local/share/mypass/`. Preserve each complete private vault directory. The origin and pending records identify durable operations; do not remove those records to bypass a failed receipt check. The private nonsecret selection record is not authentication authority. The on-demand `mypassd` exits after each CLI operation; the optional systemd user socket service idles out after 15 seconds and never stores unlock secrets. No service is enabled automatically.
+Storage is under `$XDG_DATA_HOME/mypass/`, falling back to `$HOME/.local/share/mypass/`. Preserve each complete private vault directory. The origin and pending records identify durable operations; do not remove those records to bypass a failed receipt check. The private nonsecret selection record is not authentication authority. The on-demand `mypass registry` exits after each CLI operation; the optional systemd user socket service idles out after 15 seconds and never stores unlock secrets. No service is enabled automatically.
 
 Build from the repository root using the reviewed core v2 header, exact shared library and independently verified SHA-256. The default configuration refuses an unapproved release.
 

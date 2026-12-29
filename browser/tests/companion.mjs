@@ -27,7 +27,7 @@ test('one approved origin, no permanent tab access', () => {
   for(const prop of ['host_permissions','content_scripts','optional_permissions','externally_connectable'])
     assert.equal(manifest[prop],undefined)
   assert.deepEqual(host.allowed_origins,['chrome-extension://'+id+'/'])
-  assert.equal(host.path,'/usr/lib/mypass/open-desktop')
+  assert.equal(host.path,'/usr/bin/mypass')
 })
 
 import {fill,site} from '../companion/fill.mjs'
@@ -51,7 +51,8 @@ function fixture(change = () => {}) {
         onDisconnect:{addListener:()=>{}},
         postMessage:query => {
           messages.push(query)
-          const reply={...query,username:'synthetic-user',password:'synthetic-value'}
+          const {documentUrl,...receipt}=query
+          const reply={...receipt,username:'synthetic-user',password:'synthetic-value'}
           change({tab,reply,api})
           receive(reply)
         },
@@ -68,11 +69,11 @@ test('only canonical HTTPS site, never other schemes, userinfo or ports', () => 
     'https://example.test.','https://localhost','https://127.0.0.1','data:,','file:///index.html'])
     assert.equal(site(url),null)
 })
-test('one desktop request per action, no page path, document-pinned delivery',async()=>{
+test('one desktop request per action, verified full page address, document-pinned delivery',async()=>{
   const f=fixture()
   assert.equal(await fill(f.api,target),true)
   assert.equal(f.messages.length,1)
-  assert.deepEqual(Object.keys(f.messages[0]).sort(),['origin','request','v'])
+  assert.deepEqual(Object.keys(f.messages[0]).sort(),['documentUrl','origin','request','v'])
   assert.equal(f.messages[0].origin,origin)
   assert.equal(f.calls.length,2)
   assert.deepEqual(f.calls[0].target,{tabId:6,frameIds:[0]})
@@ -192,7 +193,7 @@ test('renderer receives exact final wall and cross-context monotonic floors and 
     wallFloor:1_800_000_000_173,wallDeadline:1_800_000_010_100,
     monoFloor:1_800_000_000_173,monoDeadline:1_800_000_010_100
   })
-  assert.deepEqual(Object.keys(f.messages[0]).sort(),['origin','request','v'])
+  assert.deepEqual(Object.keys(f.messages[0]).sort(),['documentUrl','origin','request','v'])
   assert.deepEqual(f.calls[1].target,{tabId:6,documentIds:['same']})
 })
 

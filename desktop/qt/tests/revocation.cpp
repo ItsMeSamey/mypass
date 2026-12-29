@@ -1,11 +1,12 @@
 // Independent synthetic ABI responses only. Never link this TU into the app.
 #include "../window.hpp"
 #include <cstdlib>
+#include <cstdio>
 using namespace mp;
 #define REQUIRE(e)                                                             \
   do {                                                                         \
     if (!(e)) {                                                                \
-      qCritical() << "Failed" << __LINE__ << #e;                               \
+      std::fprintf(stderr,"Synthetic check failed at %d: %s\n",__LINE__,#e);                               \
       std::abort();                                                            \
     }                                                                          \
   } while (false)
@@ -94,6 +95,7 @@ int32_t mypass_local_v2_submit(const uint8_t *c, const uint8_t *b, size_t n) {
     break;
   case MYPASS_PREVIEW_LIVE:
   case MYPASS_PREVIEW_TOTP_LIVE:
+  case MYPASS_PREVIEW_PORTABLE_LIVE:
     REQUIRE(n == 63 && qFromLittleEndian<quint32>(b + 59) == 0);
     ++f.lists;
     data = previewOffset(1) + previewOffset(0) + asBytes(f.item) + asBytes(f.revision) + QByteArray(9, 0);
@@ -363,10 +365,20 @@ static void deadlineReceipts() {
   exerciseTerminal(MYPASS_CREATE, MYPASS_COMMITTED, false);
   qInfo("PASS synthetic exact late terminal receipts and expired disclosures");
 }
+// The exact new superset keeps old note previews and adds a metadata-only
+// imported row. Old decoders must refuse it rather than exposing new fields.
+static void portablePreviewAdapter(){
+  Id item{4},revision{5};QByteArray frame=previewOffset(1)+previewOffset(0)+asBytes(item)+asBytes(revision)+QByteArray(9,0);
+  frame.append(char(6));frame.append(QByteArray("\x08\x00Imported\x00\x00\x00\x00",14));
+  quint32 total=0;QList<Row> rows;
+  REQUIRE(parsePreview(frame,false,0,total,rows,true,true)&&total==1&&rows.size()==1&&rows[0].kind==6&&rows[0].title=="Imported"&&rows[0].username.isEmpty()&&rows[0].origin.isEmpty());
+  rows.clear();total=0;REQUIRE(!parsePreview(frame,false,0,total,rows,true,false)&&rows.isEmpty());
+}
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
   smallthingz::DesktopUi uiTheme(app);
   REQUIRE(app.platformName() == "offscreen");
+  portablePreviewAdapter();
   for (int code : {MYPASS_CONFLICT, MYPASS_IO, MYPASS_UNCERTAIN}) {
     Scenario f(code);
     exercise(f, false);
