@@ -17,6 +17,7 @@ use std::{
 };
 
 pub(crate) const LIMIT: usize = 12_288;
+#[cfg(test)]
 const LEGACY_LIMIT: usize = 4096;
 // Envelope excludes the history. A transition adds three 16-byte IDs,
 // keys, flags, timestamp and separators to an existing record.
@@ -184,6 +185,7 @@ impl History {
 
     pub(crate) fn count(&self) -> usize { self.revisions.len() }
 
+    #[cfg(test)]
     pub(crate) fn import_v1(records: Vec<Record>) -> Result<Self> {
         if records.len() > LEGACY_LIMIT { return Err(Error::TooLarge); }
         let mut revisions = Vec::with_capacity(records.len() * 2);

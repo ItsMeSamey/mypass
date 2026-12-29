@@ -115,7 +115,7 @@ impl Client {
         if s.closed { return Err(Error::Closed); }
         if s.session != r.expected { return Err(Error::Locked); }
         if !matches!(s.phase, Phase::Idle) { return Err(Error::Busy); }
-        if s.active == matches!(&r.op, Op::Unlock(..) | Op::Create(_) | Op::Migrate(_,_)) {
+        if s.active == matches!(&r.op, Op::Unlock(..) | Op::Create(_)) {
             return Err(Error::Locked);
         }
         if wire::now() >= r.deadline { return Err(Error::Canceled); }
@@ -285,11 +285,6 @@ impl Worker<'_> {
                 self.bound = Some(engine.id());
                 self.engine = Some(engine);
                 return Ok((Zeroizing::new(Vec::new()),Some(session),None));
-            }
-            Op::Migrate(pass, destination) => {
-                if self.bound.is_some() { return Err(Error::Conflict); }
-                Engine::migrate(self.path, &destination, &pass, r.durable, fence)?;
-                Zeroizing::new(Vec::new())
             }
             Op::Unlock(pass, _link) => {
                 let session = token()?;

@@ -7,6 +7,7 @@ const PREFIX: &[u8; 8] = b"MYPASS\x03\x01";
 const HEADER: usize = 48;
 const TAG: usize = 16;
 const MEMORY: u32 = 65536;
+#[cfg(test)]
 pub(crate) const LEGACY_FILE: usize = 4 * 1024 * 1024 + HEADER + TAG;
 pub(crate) const MAX_BODY: usize = 20 * 1024 * 1024;
 pub(crate) const MAX_FILE: usize = MAX_BODY + HEADER + TAG;
@@ -17,11 +18,8 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn salt(file: &[u8], version: u8) -> Result<[u8; 16]> {
-    let mut prefix = *PREFIX;
-    prefix[6] = version;
-    let limit = if version == 3 { MAX_FILE } else { LEGACY_FILE };
-    if !(HEADER + TAG + 1..=limit).contains(&file.len()) || !file.starts_with(&prefix) {
+fn framed_salt(file: &[u8], prefix: &[u8; 8], limit: usize) -> Result<[u8; 16]> {
+    if !(HEADER + TAG + 1..=limit).contains(&file.len()) || !file.starts_with(prefix) {
         return Err(Error::Authentication);
     }
     file[8..24].try_into().map_err(|_| Error::Authentication)
@@ -49,22 +47,25 @@ impl Session {
     }
 
     pub(crate) fn open(password: &[u8], file: &[u8]) -> Result<(Self, Zeroizing<Vec<u8>>)> {
-        let session = Self::derive(password, salt(file,3)?)?;
+        let session = Self::derive(password, framed_salt(file, PREFIX, MAX_FILE)?)?;
         let plain = session.decrypt(file)?;
         Ok((session, plain))
     }
 
     pub(crate) fn decrypt(&self, file: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        if salt(file,3)? != self.salt { return Err(Error::Authentication); }
+        if framed_salt(file, PREFIX, MAX_FILE)? != self.salt { return Err(Error::Authentication); }
         self.authenticated_plain(file)
     }
 
+    #[cfg(test)]
     pub(crate) fn legacy(password: &[u8], file: &[u8]) -> Result<(u8, Zeroizing<Vec<u8>>)> {
         let version = match file.get(6).copied() {
             Some(v @ (1 | 2)) => v,
             _ => return Err(Error::Authentication),
         };
-        let session = Self::derive(password, salt(file,version)?)?;
+        let mut prefix = *PREFIX;
+        prefix[6] = version;
+        let session = Self::derive(password, framed_salt(file, &prefix, LEGACY_FILE)?)?;
         Ok((version, session.authenticated_plain(file)?))
     }
 
@@ -130,7 +131,7 @@ mod tests {
         }
         let mut oversized = file;
         oversized.resize(MAX_FILE + 1, 0);
-        assert!(salt(&oversized,3).is_err());
+        assert!(framed_salt(&oversized, PREFIX, MAX_FILE).is_err());
         assert!(s.seal(&mut []).is_err());
         assert!(s.seal(&mut oversized).is_err());
     }

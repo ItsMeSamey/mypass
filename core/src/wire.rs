@@ -15,7 +15,7 @@ pub fn now() -> u64 {
 
 pub enum Op {
     Create(Secret), Unlock(Secret,Option<(String,Id)>), List(View), Read(ItemRef), Preview(View, usize),
-    Edit(Change), Receipt(Id), Backup(PathBuf), Migrate(Secret, PathBuf),
+    Edit(Change), Receipt(Id), Backup(PathBuf),
     #[cfg(all(feature = "centeral",target_os = "linux"))]
     Exchange(String),
     TotpCode(ItemRef), EditTotp(Change), PreviewTotp(View, usize),
@@ -96,7 +96,7 @@ impl Request {
         let request = id(&b[2..18])?;
         let expected = id(&b[18..34])?;
         let durable: Id = b[43..59].try_into().map_err(|_| Error::Invalid)?;
-        let persistent = matches!(b[42], 1 | 6..=9 | 12 | 16 | 17 | 24 | 25);
+        let persistent = matches!(b[42], 1 | 6..=9 | 16 | 17 | 24 | 25);
         if persistent != (durable != [0;16]) || durable == request {
             return Err(Error::Invalid);
         }
@@ -126,12 +126,6 @@ impl Request {
             9 => Op::Edit(Change::Restore(reference(p)?)),
             10 => Op::Receipt(id(p)?),
             11 => Op::Backup(path(p)?),
-            12 if p.len() >= 4 => {
-                let n = u16::from_le_bytes([p[0],p[1]]) as usize;
-                if !(1..=1024).contains(&n) || p.len() <= n+2 { return Err(Error::Invalid); }
-                let destination = path(&p[n+2..])?;
-                Op::Migrate(Zeroizing::new(p[2..n+2].to_vec()), destination)
-            }
             13 | 14 if p.len() == 4 => {
                 let offset = u32::from_le_bytes(p.try_into().map_err(|_| Error::Invalid)?) as usize;
                 if offset > crate::history::LIMIT { return Err(Error::Invalid); }
@@ -362,22 +356,20 @@ mod tests {
 }
 
 #[cfg(test)]
-mod migration_tests {
+mod retired_opcode_tests {
     use super::*;
     #[test]
-    fn migration_frame_requires_exact_bounded_password_and_absolute_destination() {
+    fn retired_migration_opcode_rejects_even_a_previously_valid_frame() {
         let mut frame = vec![7;59];
         frame[..2].copy_from_slice(&2u16.to_le_bytes());
         frame[34..42].copy_from_slice(&(now()+10000).to_le_bytes());
         frame[42]=12;
-        frame[43..59].fill(8);
-        for bad in [b"\0\0x/tmp/new".as_slice(), b"\x02\0x", b"\x01\0xrelative", b"\x01\0x/tmp/../new"] {
-            frame.truncate(59);
-            frame.extend_from_slice(bad);
-            assert!(Request::parse(&frame).is_err());
-        }
-        frame.truncate(59);
         frame.extend_from_slice(b"\x01\0x/tmp/synthetic");
-        assert!(matches!(Request::parse(&frame).unwrap().op,Op::Migrate(_, _)));
+        // Formerly recognized persistent operation and an otherwise valid
+        // nonpersistent envelope both fail before any worker is admitted.
+        frame[43..59].fill(8);
+        assert!(matches!(Request::parse(&frame),Err(Error::Invalid)));
+        frame[43..59].fill(0);
+        assert!(matches!(Request::parse(&frame),Err(Error::Invalid)));
     }
 }

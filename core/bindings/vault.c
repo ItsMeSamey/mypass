@@ -22,8 +22,8 @@ static void call(uint8_t op, const void *body, size_t len, uint8_t status, size_
     uint64_t deadline = mypass_local_v2_now_ms()+120000;
     for (int i = 0; i < 8; i++) frame[34+i] = (uint8_t)(deadline >> (8*i));
     frame[42] = op;
-    if (op == MYPASS_CREATE || (op >= MYPASS_INSERT && op <= MYPASS_RESTORE) ||
-        op == MYPASS_MIGRATE_COPY) memset(frame+43, sequence+128, 16);
+    if (op == MYPASS_CREATE || (op >= MYPASS_INSERT && op <= MYPASS_RESTORE))
+        memset(frame+43, sequence+128, 16);
     if (len) memcpy(frame+MYPASS_LOCAL_HEADER_BYTES, body, len);
     assert(mypass_local_v2_submit(client, frame, MYPASS_LOCAL_HEADER_BYTES+len) == MYPASS_OK);
     size_t n = 0;

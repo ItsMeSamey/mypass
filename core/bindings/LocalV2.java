@@ -11,7 +11,7 @@ public final class LocalV2 {
     public static final int ABI_MAJOR = 2, HEADER_BYTES = 59, MAX_REQUEST = 524288;
     public static final int CREATE = 1, UNLOCK = 2, LIVE = 3, TRASH = 4,
         READ_LOCAL = 5, INSERT = 6, REPLACE = 7, DELETE = 8, RESTORE = 9,
-        RECONCILE = 10, BACKUP = 11, MIGRATE_COPY = 12;
+        RECONCILE = 10, BACKUP = 11;
     public static final int ID_BYTES = 16;
     public static final int INVALID_BUFFER = Integer.MIN_VALUE;
     public static final long POLL_PENDING = Long.MIN_VALUE;

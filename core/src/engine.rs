@@ -1,11 +1,13 @@
 use crate::{
-    crypto::{Session, MAX_FILE, LEGACY_FILE}, history::{History, Change, Receipt},
+    crypto::{Session, MAX_FILE}, history::{History, Change, Receipt},
     storage, Error, Id, Result, token,
 };
 use serde::{Deserialize, Serialize};
 use std::{io::Cursor, path::Path};
 use zeroize::Zeroizing;
 use std::sync::Arc;
+#[cfg(test)]
+use crate::crypto::LEGACY_FILE;
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +39,7 @@ pub(crate) struct Engine {
     committed: Arc<Vec<u8>>,
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct V1 {
@@ -45,6 +48,7 @@ struct V1 {
     records: Vec<crate::model::Record>,
 }
 
+#[cfg(test)]
 fn legacy_rows<'de, D: serde::Deserializer<'de>>(decoder: D)
     -> std::result::Result<Vec<crate::model::Record>,D::Error> {
     struct Rows;
@@ -66,6 +70,7 @@ fn legacy_rows<'de, D: serde::Deserializer<'de>>(decoder: D)
     decoder.deserialize_seq(Rows)
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct V2 {
@@ -104,7 +109,9 @@ impl Engine {
         Ok(Self { session, document, committed: Arc::new(committed) })
     }
 
-    // Snapshot migration only. Never changes the source or replaces any name.
+    // Historical fixture constructor only. Keep testing authenticated
+    // schema-3 snapshots that carry migration provenance.
+    #[cfg(test)]
     pub fn migrate(source: &Path, dest: &Path, pass: &[u8], request: Id,
                    fence: impl FnOnce() -> Result<()>) -> Result<()> {
         if request == [0;16] || source == dest { return Err(Error::Invalid); }

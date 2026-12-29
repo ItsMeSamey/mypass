@@ -13,8 +13,8 @@
 enum mypass_local_op {
     MYPASS_CREATE = 1, MYPASS_UNLOCK, MYPASS_LIVE, MYPASS_TRASH,
     MYPASS_READ_LOCAL, MYPASS_INSERT, MYPASS_REPLACE, MYPASS_DELETE,
-    MYPASS_RESTORE, MYPASS_RECONCILE, MYPASS_BACKUP, MYPASS_MIGRATE_COPY,
-    MYPASS_PREVIEW_LIVE, MYPASS_PREVIEW_TRASH,
+    MYPASS_RESTORE, MYPASS_RECONCILE, MYPASS_BACKUP,
+    MYPASS_PREVIEW_LIVE = 13, MYPASS_PREVIEW_TRASH,
     MYPASS_TOTP_CODE, MYPASS_INSERT_TOTP, MYPASS_REPLACE_TOTP,
     MYPASS_PREVIEW_TOTP_LIVE, MYPASS_PREVIEW_TOTP_TRASH,
     /* Linux centeral builds only. Unlock with account (64 lowercase hex),
@@ -45,7 +45,7 @@ extern "C" {
  * Request header (59 bytes, no padding): LE u16 major 2, admission ID16,
  * expected session16, LE u64 deadline ms, opcode u8, durable operation ID16,
  * then payload. The operation ID must be nonzero and distinct from admission
- * for opcodes 1, 6, 7, 8, 9, 12, 16, 17, 24 and 25; all zero otherwise.
+ * for opcodes 1, 6, 7, 8, 9, 16, 17, 24 and 25; all zero otherwise.
  * TOTP code (15): exact item and revision IDs32; payload reply only LE u64
  * step start and end Unix seconds, digit count u8, ASCII digits. The core
  * checks wall-clock step validity on copy. Check expiry again before display.
