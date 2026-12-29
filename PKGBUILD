@@ -78,11 +78,20 @@ package(){
     install -Dm644 "$startdir/desktop/qt/org.smallthingz.MyPass.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.smallthingz.MyPass.svg" || return 1
     install -Dm644 "$startdir/desktop/service/mypass.socket" "$pkgdir/usr/lib/systemd/user/mypass.socket" || return 1
     install -Dm644 "$startdir/desktop/service/mypass.service" "$pkgdir/usr/lib/systemd/user/mypass.service" || return 1
-    install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE" || return 1
-    install -Dm644 "$startdir/core/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/Core-MIT.txt" || return 1
+    # Only private self-use may omit our own MIT texts; shared and dependency notices stay.
+    if [[ ${MY_LOCAL_PACKAGE:-0} != 1 ]]; then
+        install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE" || return 1
+        install -Dm644 "$startdir/core/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/Core-MIT.txt" || return 1
+    fi
     install -Dm644 "$srcdir/ui-$_ui_pin/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/Shared-UI-MIT.txt" || return 1
-    install -Dm644 "$srcdir/ui-$_ui_pin/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/Shared-UI-MyTed-MIT.txt"
+    install -Dm644 "$srcdir/ui-$_ui_pin/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/Shared-UI-MyTed-MIT.txt" || return 1
     install -Dm644 "$srcdir/ui-$_ui_pin/qt/applications/myvid/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/MyVid-MIT.txt" || return 1
     [[ -s "$srcdir/mypass-notices/RUST-STDLIB-COPYRIGHT.html.gz" && -d "$srcdir/mypass-notices/rust-crates" ]] || return 1
-    cp -r "$srcdir/mypass-notices/." "$pkgdir/usr/share/licenses/$pkgname/"
+    cp -r "$srcdir/mypass-notices/." "$pkgdir/usr/share/licenses/$pkgname/" || return 1
+    # Export retained notices only with an explicit private, durable store.
+    if [[ ${MY_LOCAL_PACKAGE:-0} == 1 && -n ${MY_LOCAL_NOTICE_DIR:-} ]]; then
+        python3 -I -B "$startdir/packaging/local_notice_store.py" \
+            --stage-root "$pkgdir" --notice-root "$pkgdir/usr/share/licenses/$pkgname" \
+            --external "$MY_LOCAL_NOTICE_DIR" --package "$pkgname" --exclude-root "$srcdir" --exclude-root "$HOME/.tmp" --exclude-root "$PWD/.tmp" || return 1
+    fi
 }
