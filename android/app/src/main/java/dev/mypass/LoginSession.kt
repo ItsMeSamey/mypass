@@ -83,11 +83,11 @@ internal class LoginSession private constructor(context: Context, private val pr
         } finally { data.fill(0) }
     }
 
-    private fun request(command: JSONObject): JSONArray {
+    private fun request(command: JSONObject,localBound:Boolean = false): JSONArray {
         val p = checkNotNull(resources.current())
         try {
             send(p, command)
-            val result = JSONArray(checkNotNull(reader.readLine()))
+            val result = JSONArray(if(localBound) readLocalReply(reader) else checkNotNull(reader.readLine()))
             check(resources.current() === p)
             return result
         } catch (e: Exception) {
@@ -218,6 +218,70 @@ internal class LoginSession private constructor(context: Context, private val pr
                 seconds("start"), seconds("end"), System.currentTimeMillis(), SystemClock.elapsedRealtime())
             VerificationCode(data.get("code") as? String ?: error("Invalid verification code"), window)
         }
+
+    private fun localPages(owner:Process,kind:LocalKind,trash:Boolean,first:JSONArray):List<LocalRow> {
+        var result=first
+        val pages=LocalPageAccumulator(kind)
+        repeat((LOCAL_MAX_ROWS+LOCAL_PAGE_ROWS-1)/LOCAL_PAGE_ROWS) {
+            check(resources.current()===owner)
+            if(pages.offset>0&&exactLocalError(result,"stale_local_page")) throw LocalPageChanged(kind,trash)
+            if(pages.append(result))return pages.finish()
+            result=request(localCommand("list",pages.nextFields()),localBound=true)
+        }
+        error("Local item page limit")
+    }
+
+    private fun <T> localRequest(kind:LocalKind,action:String,fields:JSONObject,
+                                 target:LocalRow? = null,invalidAllowed:Boolean = false,
+                                 decode:(JSONArray,Process)->T):T? {
+        val owner=checkNotNull(resources.current())
+        try {
+            val result=request(localCommand(action,fields),localBound=true)
+            if(result.optJSONObject(0)?.has("error")==true) {
+                check(resources.current() === owner)
+                if(invalidAllowed && exactLocalError(result,"invalid_local")) return null
+                check(target != null && validLocalRef(target.id) && target.kind==kind &&
+                    exactLocalError(result,"stale_local"))
+                val refreshed=localPages(owner,kind,target.deleted,
+                    request(localCommand("list",localListFields(kind)),localBound=true))
+                check(resources.current() === owner)
+                throw StaleLocalRows(kind,refreshed,target.deleted)
+            }
+            check(resources.current() === owner)
+            return decode(result,owner)
+        } catch(e:StaleLocalRows){throw e}
+        catch(e:LocalPageChanged){throw e}
+        catch(e:Exception){retire(owner);throw e}
+    }
+
+    fun localItems(kind:LocalKind,trash:Boolean=false):List<LocalRow> = checkNotNull(
+        localRequest(kind,"list",localListFields(kind)){result,owner -> localPages(owner,kind,trash,result)})
+
+    fun saveLocal(base:LocalRow?,draft:LocalDraft):List<LocalRow>? = try {
+        check(base==null || (validLocalRef(base.id)&&base.kind==draft.kind&&!base.deleted&&!base.conflict))
+        val fields=JSONObject().put("item",draft.wire())
+        if(base!=null) fields.put("id",base.id)
+        localRequest(draft.kind,if(base==null)"create" else "edit",fields,base,true){result,owner ->
+            localPages(owner,draft.kind,false,result)
+        }
+    } finally {draft.clear()}
+
+    fun localEditFields(row:LocalRow):LocalEditFields {
+        check(validLocalRef(row.id)&&!row.deleted&&!row.conflict)
+        return checkNotNull(localRequest(row.kind,"edit_fields",localTarget(row),row){result,_ -> parseLocalEdit(row,result)})
+    }
+
+    fun revealLocal(row:LocalRow,field:LocalField):CharArray {
+        check(validLocalRef(row.id)&&!row.deleted&&!row.conflict&&field in row.kind.fields)
+        return checkNotNull(localRequest(row.kind,"reveal",localTarget(row).put("field",field.wire),row){result,_ -> parseLocalReveal(field,result)})
+    }
+
+    fun moveLocal(row:LocalRow):List<LocalRow> {
+        check(validLocalRef(row.id)&&!row.conflict)
+        return checkNotNull(localRequest(row.kind,if(row.deleted)"restore" else "trash",localTarget(row),row){result,owner ->
+            localPages(owner,row.kind,row.deleted,result)
+        })
+    }
 
     private fun verifyProvider() {
         val pm = app.packageManager

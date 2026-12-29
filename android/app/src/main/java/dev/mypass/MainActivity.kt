@@ -65,6 +65,9 @@ class MainActivity : Activity() {
     private var syncing = false
     private var currentRows = emptyList<LoginRow>()
     private var updateList: ((List<LoginRow>) -> Unit)? = null
+    // Exact view owner independent of the longer unlocked-session epoch.
+    private var localScreenOwner: Any? = null
+    private val localDisclosure = LocalDisclosureGate()
     private val biometrics by lazy { BiometricUnlock(this) }
     private var offerBiometric = true
     private var foreground = false
@@ -206,6 +209,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        localDisclosure.retire()
         foreground = false
         timer.removeCallbacks(clipboardTimeout)
         syncVisit.pause()
@@ -234,6 +238,7 @@ class MainActivity : Activity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
+            localDisclosure.retire()
             timer.removeCallbacks(clipboardTimeout)
             hide()
         } else scheduleClipboardExpiry()
@@ -360,6 +365,8 @@ class MainActivity : Activity() {
     }
 
     private fun clear() {
+        localDisclosure.retire()
+        localScreenOwner = null
         listWake = null
         PasswordsChanged.wakes.retire(wakeOwner)
         updateList = null
@@ -390,6 +397,7 @@ class MainActivity : Activity() {
                     when (val discarded = result.getOrNull()) {
                         is CharArray -> discarded.fill('\u0000')
                         is VerificationCode -> discarded.clear()
+                        is LocalTaskResult<*> -> discarded.clear()
                     }
                     return@post
                 }
@@ -995,7 +1003,7 @@ class MainActivity : Activity() {
                     marker.addView(it.view, -1, -1)
                 }
             }
-            item.contentDescription = listOf(name, summary).joinToString(", ")
+            item.contentDescription = listOf(name, summary).filter{it.isNotBlank()}.joinToString(", ")
             item.setOnClickListener { if (!busy) open() }
             if (childCount > 1) getChildAt(1).visibility = if (login == null) GONE else VISIBLE
         }
@@ -1064,6 +1072,7 @@ class MainActivity : Activity() {
             val tools = LinearLayout(this)
             page.addView(tools, -1, -2)
             action("Authenticator", group = tools) { openCodes() }
+            icon(tools,"Cards and identities",MaterialRoundedIcon.Folder) { localCategories() }
             action("Trash", group = tools) { showRows(currentRows, true) }.setLeadingIcon(mark(MaterialRoundedIcon.Delete))
             if (linked != null) icon(tools, "Sync now", MaterialRoundedIcon.Loop) { exchange(linked, newDemand = true) }
         }
@@ -1148,6 +1157,303 @@ class MainActivity : Activity() {
                 if (hasWindowFocus()) copySecret(chars)
             } finally { chars.fill('\u0000') }
         }
+    }
+
+    private sealed class LocalTaskResult<out T> {
+        class Value<T>(val value:T):LocalTaskResult<T>()
+        class Stale(val failure:StaleLocalRows):LocalTaskResult<Nothing>()
+        class PageChanged(val failure:LocalPageChanged):LocalTaskResult<Nothing>()
+        object Retired:LocalTaskResult<Nothing>()
+        fun clear() {
+            if(this is Value<*>) when(val discarded=value) {
+                is CharArray -> discarded.fill('\u0000')
+                is LocalEditFields -> discarded.clear()
+                else -> Unit
+            }
+        }
+    }
+
+    private fun localOwner()=Any().also {localScreenOwner=it}
+    private fun localFocused(owner:Any):Boolean = localScreenOwner===owner && unlocked && session.active() &&
+        foreground && hasWindowFocus() && !isFinishing && !isDestroyed
+
+    /** A prior view may never publish details or refresh a replacement view;
+     * the ordinary session epoch also still fences every actual worker. */
+    private fun <T> runLocalTask(owner:Any,error:String="Unlock to retry.",secret:CharArray?=null,
+                                 sensitive:Boolean=false,restartPages:Boolean=true,job:()->T,done:(T)->Unit):Unit {
+        if(localScreenOwner!==owner || !unlocked || !session.active() || (sensitive&&!localFocused(owner))) {
+            secret?.fill('\u0000');return
+        }
+        val ticket=if(sensitive)localDisclosure.begin() else null
+        try {
+            runTask<LocalTaskResult<T>>(error,secret,job={
+                if(ticket!=null&&!localDisclosure.permits(ticket)) LocalTaskResult.Retired
+                else try {LocalTaskResult.Value(job())}
+                catch(e:StaleLocalRows){LocalTaskResult.Stale(e)}
+                catch(e:LocalPageChanged){LocalTaskResult.PageChanged(e)}
+            }) { result ->
+                val admitted=ticket==null || (localDisclosure.claim(ticket)&&localFocused(owner))
+                if(!admitted || localScreenOwner!==owner || !unlocked || !session.active()) {
+                    result.clear();return@runTask
+                }
+                when(result) {
+                    is LocalTaskResult.Value -> done(result.value)
+                    is LocalTaskResult.Stale -> {
+                        val stale=result.failure
+                        showLocalItems(stale.kind,stale.rows,stale.trash)
+                        notice="Entry changed. Open it again."
+                    }
+                    is LocalTaskResult.PageChanged -> {
+                        val changed=result.failure
+                        // Never retry a possibly committed mutation. Restart
+                        // only the metadata list once, using the current owner.
+                        if(restartPages) runLocalTask(owner,restartPages=false,
+                            job={session.localItems(changed.kind,changed.trash)}) {
+                            showLocalItems(changed.kind,it,changed.trash)
+                            notice="List changed. Refreshed."
+                        } else {
+                            localCategories()
+                            notice="List changed. Open the category again."
+                        }
+                    }
+                    LocalTaskResult.Retired -> result.clear()
+                }
+            }
+        } catch(e:RuntimeException) {
+            secret?.fill('\u0000')
+            if(ticket!=null)localDisclosure.claim(ticket)
+            throw e
+        }
+    }
+
+    private fun localCategories() {
+        screen(previous={showRows(currentRows)})
+        val owner=localOwner()
+        heading("Vault items"){showRows(currentRows)}
+        section("On this device")
+        for(kind in LocalKind.entries) action(kind.plural) { openLocalItems(owner,kind) }
+    }
+
+    private fun openLocalItems(owner:Any,kind:LocalKind,trash:Boolean=false) {
+        runLocalTask(owner,job={session.localItems(kind,trash)}){showLocalItems(kind,it,trash)}
+    }
+
+    private fun showLocalItems(kind:LocalKind,items:List<LocalRow>,trash:Boolean=false,query:String="") {
+        val previous={if(trash) showLocalItems(kind,items,false) else localCategories()}
+        screen(list=true,previous=previous)
+        val owner=localOwner()
+        val rows=items.filter{it.deleted==trash}
+        val bar=heading(if(trash) "${kind.singular} trash" else kind.plural,previous)
+        val add = {if(localFocused(owner)) editLocalItem(kind,null,null){showLocalItems(kind,items)}}
+        if(!trash) {
+            icon(bar,"${kind.singular} trash",MaterialRoundedIcon.Delete){
+                if(localScreenOwner===owner && unlocked) showLocalItems(kind,items,true)
+            }
+            if(rows.isNotEmpty()) icon(bar,"New ${kind.singular.lowercase()}",MaterialRoundedIcon.Add,run=add)
+        }
+        section("On this device")
+        if(rows.isEmpty()) {
+            if(!trash) action("New ${kind.singular.lowercase()}",true,run=add)
+            return
+        }
+        val search=field(if(trash)"Search trash" else "Search ${kind.plural.lowercase()}",query)
+        var visible=rows
+        val adapter=object:BaseAdapter(){
+            override fun getCount()=visible.size
+            override fun getItem(position:Int)=visible[position]
+            override fun getItemId(position:Int)=position.toLong()
+            override fun getView(position:Int,recycled:View?,parent:ViewGroup):View {
+                val row=getItem(position)
+                return (recycled as? VaultRow?:VaultRow()).apply {
+                    bind(row.title,if(row.conflict)"Conflict" else ""){
+                        if(localScreenOwner===owner && unlocked)
+                            localDetail(row){showLocalItems(kind,items,trash,search.text.toString())}
+                    }
+                }
+            }
+        }
+        val list=ListView(this).apply{
+            filterTouchesWhenObscured=true
+            nativePanel(colors);setEdgeEffectColor(colors.primary)
+            divider=null;selector=android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
+            this.adapter=adapter
+        }
+        page.addView(list,LinearLayout.LayoutParams(-1,0,1f))
+        fun filter(text:String){
+            val needle=text.trim()
+            visible=if(needle.isEmpty())rows else rows.filter{it.title.contains(needle,ignoreCase=true)}
+            adapter.notifyDataSetChanged()
+        }
+        search.doAfterTextChanged{filter(it?.toString().orEmpty())}
+        filter(query)
+    }
+
+    private fun localDetail(row:LocalRow,previous:()->Unit) {
+        screen(previous=previous)
+        val owner=localOwner()
+        val bar=heading(row.title,previous)
+        when {
+            row.conflict -> label("Conflicting versions. Editing is disabled.")
+            row.deleted -> action("Restore",true){
+                if(localFocused(owner)) runLocalTask(owner,job={session.moveLocal(row)}){
+                    showLocalItems(row.kind,it,true)
+                }
+            }
+            else -> {
+                icon(bar,"Edit ${row.kind.singular.lowercase()}",MaterialRoundedIcon.Edit) {
+                    if(localFocused(owner)) runLocalTask(owner,sensitive=true,job={session.localEditFields(row)}){fields ->
+                        try {
+                            if(localFocused(owner)) editLocalItem(row.kind,row,fields){localDetail(row,previous)}
+                        } finally {fields.clear()}
+                    }
+                }
+                icon(bar,"Move to Trash",MaterialRoundedIcon.Delete){
+                    if(localFocused(owner)) runLocalTask(owner,job={session.moveLocal(row)}){
+                        showLocalItems(row.kind,it)
+                    }
+                }
+                for(field in row.kind.fields) {
+                    section(field.label)
+                    val line=fieldRow(form())
+                    val value=appearance.compactField.createField(this,colors).apply {
+                        hint="••••••••"
+                        isSaveEnabled=false;isSingleLine=true
+                        keyListener=null;isFocusable=false;isLongClickable=false;isCursorVisible=false
+                    }
+                    line.addView(value,LinearLayout.LayoutParams(0,-2,1f))
+                    eye(line,field.label.lowercase()){shown ->
+                        if(localFocused(owner)) runLocalTask(owner,sensitive=true,job={session.revealLocal(row,field)}){chars ->
+                            try {
+                                if(localFocused(owner)) {
+                                    if(chars.isEmpty()) notice="Not set"
+                                    else {
+                                        value.setText(chars,0,chars.size)
+                                        shown{value.text.clear()}
+                                        timer.postDelayed(hideLater,30_000L)
+                                    }
+                                }
+                            } finally {chars.fill('\u0000')}
+                        }
+                    }
+                    icon(line,"Copy ${field.label.lowercase()}",MaterialRoundedIcon.ContentCopy){
+                        if(localFocused(owner)) runLocalTask(owner,sensitive=true,job={session.revealLocal(row,field)}){chars ->
+                            try {
+                                if(localFocused(owner)) {
+                                    if(chars.isEmpty()) notice="Not set" else copySecret(chars)
+                                }
+                            } finally {chars.fill('\u0000')}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private class LocalSecretField(val editor:EditText,val mode:()->LocalSecretMode)
+
+    /** Reuse the shared segmented choice and compact field; explicit Keep,
+     * Replace and Clear changes only the selected secret field. */
+    private fun localSecretField(title:String,hint:String,fresh:Boolean,allowClear:Boolean):LocalSecretField {
+        section(title)
+        var mode=if(fresh)LocalSecretMode.Set else LocalSecretMode.Keep
+        val values=if(allowClear) listOf(LocalSecretMode.Keep,LocalSecretMode.Set,LocalSecretMode.Clear)
+            else listOf(LocalSecretMode.Keep,LocalSecretMode.Set)
+        val choices=values.map{item -> NativeChoice(item.wire,
+            if(item==LocalSecretMode.Set)"Replace" else item.name,semantics=NativeChoiceSemantics.RADIO)}
+        val choice=if(fresh)null else NativeSegmentedChoice(this,colors.settingsControls,
+            appearance.settingsSelectors.segmented.choiceStyle,activateOnFocusNavigation=false).also {
+            it.bind(choices,mode.wire);form().append(it,false);controls.add(it)
+        }
+        val inputPanel=form()
+        val editor=field(hint,sensitive=true,panel=inputPanel)
+        val face=editor.typeface
+        editor.inputType=InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        editor.typeface=face
+        editor.transformationMethod=android.text.method.PasswordTransformationMethod.getInstance()
+        if(!fresh) {
+            inputPanel.visibility=View.GONE
+            val selector=checkNotNull(choice)
+            selector.onSelectionRequest={id ->
+                val selected=values.firstOrNull{it.wire==id}
+                if(busy||selected==null) false
+                else {
+                    if(mode!=selected) {hide();editor.text.clear();mode=selected}
+                    inputPanel.visibility=if(mode==LocalSecretMode.Set) View.VISIBLE else View.GONE
+                    selector.bind(choices,mode.wire)
+                    true
+                }
+            }
+        }
+        return LocalSecretField(editor){if(fresh && allowClear && editor.text.isEmpty())LocalSecretMode.Clear else mode}
+    }
+
+    private fun editLocalItem(kind:LocalKind,row:LocalRow?,details:LocalEditFields?,previous:()->Unit) {
+        if(row!=null && (row.kind!=kind ||
+            (if(kind==LocalKind.Card)details !is LocalEditFields.Card else details !is LocalEditFields.Identity))){
+            details?.clear();return
+        }
+        screen(previous=previous)
+        val owner=localOwner()
+        heading(if(row==null)"New ${kind.singular.lowercase()}" else "Edit ${kind.singular.lowercase()}",previous)
+        section("Details")
+        val panel=form()
+        val title=field("Title",row?.title.orEmpty(),panel=panel)
+        if(kind==LocalKind.Card) {
+            val old=details as? LocalEditFields.Card
+            val holder=field("Cardholder",sensitive=true,panel=panel)
+            val month=field("Month",old?.month?.toString().orEmpty(),panel=panel).apply{inputType=InputType.TYPE_CLASS_NUMBER}
+            val year=field("Year",old?.year?.toString().orEmpty(),panel=panel).apply{inputType=InputType.TYPE_CLASS_NUMBER}
+            try {old?.holder?.let{holder.setText(it,0,it.size)}} finally {details?.clear()}
+            val number=localSecretField(old?.lastFour?.let{"Card number •••• $it"}?:"Card number",
+                if(row==null)"Card number" else "New card number",row==null,false)
+            val cvv=localSecretField("Security code","Security code",row==null,true)
+            action("Save",true) {
+                if(!localFocused(owner)) return@action
+                val mm=month.text.toString().toIntOrNull()
+                val yy=year.text.toString().toIntOrNull()
+                val nm=number.mode();val cm=cvv.mode()
+                val n=number.editor.text;val c=cvv.editor.text
+                if(title.text.isBlank()||title.length()>512||holder.length()>512||mm==null||mm !in 1..12||
+                    yy==null||yy !in 1000..9999||
+                    (nm==LocalSecretMode.Set&&(n.length !in 8..19||n.any{it !in '0'..'9'}))||
+                    (cm==LocalSecretMode.Set&&(c.length !in setOf(3,4)||c.any{it !in '0'..'9'}))) {
+                    notice="Check the card fields.";return@action
+                }
+                val draft=LocalDraft.card(title.text,holder.text,if(nm==LocalSecretMode.Set)n else "",mm,yy,
+                    if(cm==LocalSecretMode.Set)c else "",nm,cm)
+                number.editor.text.clear();cvv.editor.text.clear()
+                runLocalTask(owner,secret=draft.input,job={session.saveLocal(row,draft)}){result ->
+                    if(result==null) notice="Check the card fields." else showLocalItems(kind,result)
+                }
+            }
+        } else {
+            val old=details as? LocalEditFields.Identity
+            val name=field("Full name",sensitive=true,panel=panel)
+            val email=field("Email",sensitive=true,panel=panel)
+            val phone=field("Phone",sensitive=true,panel=panel)
+            val address=field("Address",sensitive=true,panel=panel).apply {
+                val face=typeface
+                inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                typeface=face
+                setSingleLine(false);maxLines=4
+                transformationMethod=android.text.method.PasswordTransformationMethod.getInstance()
+            }
+            try {
+                if(old!=null) for((view,chars) in listOf(name to old.name,email to old.email,phone to old.phone,address to old.address))
+                    view.setText(chars,0,chars.size)
+            } finally {details?.clear()}
+            action("Save",true) {
+                if(!localFocused(owner)) return@action
+                if(title.text.isBlank()||title.length()>512||name.length()>512||email.length()>512||
+                    phone.length()>128||address.length()>4096){notice="Check the identity fields.";return@action}
+                val draft=LocalDraft.identity(title.text,name.text,email.text,phone.text,address.text)
+                runLocalTask(owner,secret=draft.input,job={session.saveLocal(row,draft)}){result ->
+                    if(result==null) notice="Check the identity fields." else showLocalItems(kind,result)
+                }
+            }
+        }
+        title.requestFocus()
     }
 
     private fun openCodes() {

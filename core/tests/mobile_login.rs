@@ -251,3 +251,138 @@ fn code_bad_ref_and_different_disk_snapshot_still_terminate() {
     assert_eq!(fingerprint(&path),current);
     other.close();
 }
+
+fn local(request: Value) -> Value { json!({"op":"local","local":request}) }
+fn local_list(kind: &str) -> Value { local(json!({"list":{"kind":kind,"offset":0}})) }
+fn page_rows(page:&Value,kind:&str)->Value {
+    let p=&page.as_array().unwrap()[0];assert_eq!(page.as_array().unwrap().len(),1);
+    let fields=p.as_object().unwrap();assert_eq!(fields.len(),5);
+    let cursor=p["cursor"].as_str().unwrap();
+    assert!(cursor.len()==32 && cursor.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+        && cursor.bytes().any(|b|b!=b'0'));
+    assert_eq!(p["kind"],kind);assert_eq!(p["offset"],0);
+    assert_eq!(p["total"].as_u64().unwrap() as usize,p["rows"].as_array().unwrap().len());
+    p["rows"].clone()
+}
+fn card(title: &str, holder: &str, number: Value, cvv: Value) -> Value {
+    json!({"card":{"title":title,"holder":holder,"number":number,
+        "expiry_month":12,"expiry_year":2030,"cvv":cvv}})
+}
+fn identity(title: &str) -> Value {
+    json!({"identity":{"title":title,"name":"Synthetic Person","email":"fixture@example.test",
+        "phone":"000000","address":"Synthetic Address"}})
+}
+fn local_row(rows: &Value, kind: &str, title: &str, deleted: bool) -> String {
+    let rows=page_rows(rows,kind);let row=rows.as_array().unwrap();assert_eq!(row.len(),1);
+    let id=row[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(row[0],json!({"id":id,"kind":kind,"title":title,"deleted":deleted,"conflict":false}));
+    id
+}
+fn local_reveal(id: &str,kind: &str,field: &str) -> Value {
+    local(json!({"reveal":{"id":id,"kind":kind,"field":field}}))
+}
+
+#[test]
+fn typed_local_card_identity_keep_clear_reveal_and_trash_never_leak_into_login_sync() {
+    let d=tempfile::tempdir().unwrap();
+    let a_dir=d.path().join("a");let b_dir=d.path().join("b");
+    for dir in [&a_dir,&b_dir] {fs::DirBuilder::new().mode(0o700).create(dir).unwrap();}
+    let path=a_dir.join("personal.mypass");
+    let account="c".repeat(64);let a="a".repeat(64);let b="b".repeat(64);
+    let mut left=create(&a_dir,&account);let mut right=create(&b_dir,&account);
+    assert_eq!(page_rows(&left.request(local_list("card")),"card"),json!([]));
+    assert_eq!(page_rows(&left.request(local_list("identity")),"identity"),json!([]));
+    let invalid=json!([{"error":"invalid_local"}]);let stale=json!([{"error":"stale_local"}]);
+    let before=fingerprint(&path);
+    assert_eq!(left.request(local(json!({"create":{"item":card("Invalid","Fixture",json!("keep"),json!("clear"))}}))),invalid);
+    assert_eq!(fingerprint(&path),before);
+    let cards=left.request(local(json!({"create":{"item":card("Fixture card","Fixture Holder",
+        json!({"set":{"value":"0000000000000001"}}),json!({"set":{"value":"123"}}))}})));
+    let old=local_row(&cards,"card","Fixture card",false);
+    assert_eq!(page_rows(&left.request(local_list("card")),"card"),page_rows(&cards,"card"));
+    let identities=left.request(local(json!({"create":{"item":identity("Fixture identity")}})));
+    let identity_id=local_row(&identities,"identity","Fixture identity",false);
+    let before=fingerprint(&path);
+    assert_eq!(left.request(local(json!({"edit_fields":{"id":old,"kind":"card"}}))),
+        json!([{"kind":"card","title":"Fixture card","holder":"Fixture Holder",
+            "expiry_month":12,"expiry_year":2030,"last_four":"0001","has_cvv":true}]));
+    assert_eq!(left.request(local_reveal(&old,"card","number")),json!([{"field":"number","value":"0000000000000001"}]));
+    assert_eq!(left.request(local_reveal(&old,"card","cvv")),json!([{"field":"cvv","value":"123"}]));
+    assert_eq!(left.request(local_reveal(&identity_id,"identity","email")),json!([{"field":"email","value":"fixture@example.test"}]));
+    assert_eq!(left.request(local_reveal(&old,"identity","email")),stale);
+    assert_eq!(left.request(local(json!({"edit":{"id":old,"item":identity("Wrong kind")}}))),stale);
+    assert_eq!(left.request(local(json!({"edit":{"id":old,"item":card("Invalid","Fixture",json!("keep"),
+        json!({"set":{"value":""}}))}}))),invalid);
+    assert_eq!(fingerprint(&path),before);
+    let cards=left.request(local(json!({"edit":{"id":old,"item":card("Renamed","Updated Holder",json!("keep"),json!("keep"))}})));
+    let kept=local_row(&cards,"card","Renamed",false);
+    assert_ne!(kept,old);assert_eq!(&kept[..32],&old[..32]);
+    let before=fingerprint(&path);
+    assert_eq!(left.request(local_reveal(&old,"card","number")),stale);
+    assert_eq!(left.request(local_reveal(&kept,"card","number")),json!([{"field":"number","value":"0000000000000001"}]));
+    assert_eq!(left.request(local_reveal(&kept,"card","cvv")),json!([{"field":"cvv","value":"123"}]));
+    assert_eq!(fingerprint(&path),before);
+    let revised=left.request(local(json!({"edit":{"id":kept,"item":card("Renamed","Updated Holder",
+        json!({"set":{"value":"0000000000000002"}}),json!("clear"))}})));
+    let live=local_row(&revised,"card","Renamed",false);
+    assert_eq!(left.request(local_reveal(&live,"card","number")),json!([{"field":"number","value":"0000000000000002"}]));
+    assert_eq!(left.request(local_reveal(&live,"card","cvv")),json!([{"field":"cvv","value":""}]));
+    let deleted=left.request(local(json!({"trash":{"id":live,"kind":"card"}})));
+    let tomb=local_row(&deleted,"card","Renamed",true);let before=fingerprint(&path);
+    assert_eq!(left.request(local_reveal(&tomb,"card","number")),stale);
+    assert_eq!(left.request(local(json!({"restore":{"id":live,"kind":"card"}}))),stale);
+    assert_eq!(left.request(local(json!({"restore":{"id":tomb,"kind":"identity"}}))),stale);
+    assert_eq!(fingerprint(&path),before);
+    let restored=left.request(local(json!({"restore":{"id":tomb,"kind":"card"}})));
+    let current=local_row(&restored,"card","Renamed",false);
+    assert_eq!(left.request(local_reveal(&current,"card","number")),json!([{"field":"number","value":"0000000000000002"}]));
+    let edited_identity=left.request(local(json!({"edit":{"id":identity_id,"item":identity("Identity revised")}})));
+    let identity_current=local_row(&edited_identity,"identity","Identity revised",false);
+    assert_eq!(left.request(local_reveal(&identity_current,"identity","name")),json!([{"field":"name","value":"Synthetic Person"}]));
+    // The old explicit login command family and existing encrypted login-only
+    // projection remain isolated from these local card/identity records.
+    let login=left.request(save("","synthetic-login"));
+    let login_id=item(&login,false);let before=fingerprint(&path);
+    assert_eq!(left.request(local_reveal(&login_id,"card","number")),stale);
+    assert_eq!(left.request(json!({"op":"reveal","id":current})),json!([{"error":"stale_login"}]));
+    assert_eq!(fingerprint(&path),before);
+    let (frame,rows)=left.exchange(&account,&a,&[]);assert_eq!(rows,login);
+    let (_,peer_rows)=right.exchange(&account,&b,&[(&a,&frame)]);assert_eq!(peer_rows,login);
+    assert_eq!(page_rows(&right.request(local_list("card")),"card"),json!([]));
+    assert_eq!(page_rows(&right.request(local_list("identity")),"identity"),json!([]));
+    assert_eq!(page_rows(&left.request(local_list("card")),"card"),page_rows(&restored,"card"));
+    assert_eq!(page_rows(&left.request(local_list("identity")),"identity"),page_rows(&edited_identity,"identity"));
+    left.close();right.close();
+}
+
+#[test]
+fn local_item_malformed_field_and_external_writer_stay_terminal() {
+    let d=tempfile::tempdir().unwrap();let path=d.path().join("personal.mypass");
+    let mut unauthenticated=Mobile::open(d.path());unauthenticated.send(local_list("card"));
+    let mut line=String::new();assert_eq!(unauthenticated.output.read_line(&mut line).unwrap(),0);
+    assert!(!unauthenticated.child.wait().unwrap().success());assert!(!path.exists());
+    let mut first=create(d.path(),&"c".repeat(64));
+    let identities=first.request(local(json!({"create":{"item":identity("Fixture identity")}})));
+    let old=local_row(&identities,"identity","Fixture identity",false);first.close();
+    let before=fingerprint(&path);
+    for command in [
+        local_reveal(&old,"identity","number"),
+        local(json!({"reveal":{"id":"0".repeat(64),"kind":"identity","field":"name"}})),
+        json!({"op":"save","local":{"list":{"kind":"identity","offset":0}}}),
+        json!({"op":"local","local":null}),
+        local(json!({"list":{"kind":"login","offset":0}})),
+        local(json!({"create":{"item":{"card":{"title":"test","holder":"x","number":"keep",
+            "expiry_month":1,"expiry_year":2030,"cvv":"clear","extra":"invalid"}}}})),
+    ] {
+        let mut h=Mobile::open(d.path());h.request(json!({"op":"unlock","password":PASS}));
+        h.send(command);let mut line=String::new();assert_eq!(h.output.read_line(&mut line).unwrap(),0);
+        assert!(!h.child.wait().unwrap().success());assert_eq!(fingerprint(&path),before);
+    }
+    let mut stale=Mobile::open(d.path());stale.request(json!({"op":"unlock","password":PASS}));
+    let mut other=Mobile::open(d.path());other.request(json!({"op":"unlock","password":PASS}));
+    other.request(local(json!({"trash":{"id":old,"kind":"identity"}})));
+    let current=fingerprint(&path);stale.send(local_reveal(&old,"identity","name"));
+    let mut line=String::new();assert_eq!(stale.output.read_line(&mut line).unwrap(),0);
+    assert!(!stale.child.wait().unwrap().success());assert_eq!(fingerprint(&path),current);
+    other.close();
+}

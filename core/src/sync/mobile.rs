@@ -6,6 +6,8 @@ use data_encoding::HEXLOWER;
 use serde_json::json;
 use std::io::BufRead;
 
+mod local_items;
+
 #[derive(Deserialize, Default, Zeroize)]
 #[serde(deny_unknown_fields)]
 #[zeroize(drop)]
@@ -33,6 +35,12 @@ struct Command {
     digits: u8,
     #[serde(default = "default_period")]
     period: u32,
+    #[serde(default, deserialize_with = "parse_local")]
+    local: Option<local_items::Request>,
+}
+
+fn parse_local<'de,D: serde::Deserializer<'de>>(d:D) -> std::result::Result<Option<local_items::Request>,D::Error> {
+    local_items::Request::deserialize(d).map(Some)
 }
 
 fn default_algorithm() -> String { "SHA1".into() }
@@ -172,7 +180,17 @@ fn read_command(input: &mut impl BufRead) -> Result<Command> {
     if bytes.last() != Some(&b'\n') {
         return Err(Error::Closed);
     }
-    serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)
+    let command: Command = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    // Dedicated local-only command family; never silently accept its typed
+    // payload on a login, authenticator, account or provider operation.
+    if command.op == "local" {
+        if command.local.is_none() || !command.id.is_empty() || !command.title.is_empty() ||
+            !command.user.is_empty() || !command.origin.is_empty() || !command.password.is_empty() ||
+            !command.account.is_empty() || !command.issuer.is_empty() || !command.seed.is_empty() ||
+            command.algorithm != "SHA1" || command.digits != default_digits() ||
+            command.period != default_period() { return Err(Error::Invalid); }
+    } else if command.local.is_some() { return Err(Error::Invalid); }
+    Ok(command)
 }
 fn authenticators(engine: &Engine, out: &mut impl Write) -> Result<()> {
     let mut rows = Vec::new();
@@ -212,7 +230,7 @@ fn stale_login(engine: &Engine, path: &std::path::Path, out: &mut impl Write) ->
 }
 
 // Code rows are also exact references, not historical seed access.
-fn code_reference(key: &str) -> Result<ItemRef> {
+fn nonzero_reference(key: &str) -> Result<ItemRef> {
     let item = reference(key)?;
     if item.id == [0;16] || item.revision == [0;16] { return Err(Error::Invalid); }
     Ok(item)
@@ -269,6 +287,7 @@ fn session() -> Result<()> {
         None
     };
     drop(cmd);
+    let mut local_pages=local_items::Pages::default();
     loop {
         storage::confirm(&path, &engine.snapshot())?;
         let mut rows = Vec::new();
@@ -289,11 +308,16 @@ fn session() -> Result<()> {
         send(&mut out, &rows)?;
         loop {
             let mut cmd = read_command(&mut input)?;
+            if cmd.op != "local" {local_pages.retire();}
             let change = match cmd.op.as_str() {
                 "logins" => break, // Read-only refresh through the checked outer list.
+                "local" => {
+                    local_items::execute(cmd.local.as_mut().ok_or(Error::Invalid)?,&mut local_pages,&mut engine,&path,&mut out)?;
+                    continue;
+                }
                 "code" => {
                     storage::confirm(&path, &engine.snapshot())?;
-                    let Some(item) = current_code(&engine,code_reference(&cmd.id)?,View::Live) else {
+                    let Some(item) = current_code(&engine,nonzero_reference(&cmd.id)?,View::Live) else {
                         stale_code(&engine,&path,&mut out)?;
                         continue;
                     };
@@ -321,7 +345,7 @@ fn session() -> Result<()> {
                         }
                         engine.change_totp(&path, token()?, Change::Insert(item), || Ok(()))?;
                     } else if cmd.op != "authenticators" {
-                        let id = code_reference(&cmd.id)?;
+                        let id = nonzero_reference(&cmd.id)?;
                         let restore = cmd.op == "restoreCode";
                         let view = if restore { View::Trash } else { View::Live };
                         if current_code(&engine,id,view).is_none() {
