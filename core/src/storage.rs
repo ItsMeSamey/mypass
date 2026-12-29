@@ -37,12 +37,44 @@ fn read_open(path: &Path, max: usize) -> Result<(File, Vec<u8>)> {
     Ok((file, bytes))
 }
 
-fn matching_file(path: &Path, expected: &[u8]) -> Result<File> {
-    match read_open(path, expected.len()) {
-        Ok((file, current)) if current == expected => Ok(file),
-        Ok(_) | Err(Error::TooLarge) => Err(Error::Conflict),
-        Err(err) => Err(err),
+// Only the exact same opened regular descriptor is returned. Bound the
+// extra working memory independently of vault size; never acknowledge a
+// prefix comparison, even if the file changes size after metadata().
+const COMPARE_CHUNK: usize = 32 * 1024;
+fn matching_reader(reader: impl Read, expected: &[u8]) -> Result<()> {
+    let mut reader = reader.take((expected.len() as u64).saturating_add(1));
+    let mut scratch = [0u8; COMPARE_CHUNK];
+    let mut offset = 0usize;
+    let mut equal = true;
+    loop {
+        let n = match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(Error::Io),
+        };
+        // Continue reading a mismatching file through the original
+        // expected+1 bound so a later I/O error retains its old priority.
+        if n > expected.len().saturating_sub(offset) {
+            return Err(Error::Conflict);
+        }
+        equal &= scratch[..n] == expected[offset..offset + n];
+        offset += n;
     }
+    if equal && offset == expected.len() { Ok(()) } else { Err(Error::Conflict) }
+}
+
+fn matching_file(path: &Path, expected: &[u8]) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|_| Error::Io)?;
+    let meta = file.metadata().map_err(|_| Error::Io)?;
+    if !meta.is_file() { return Err(Error::Io); }
+    if meta.len() > expected.len() as u64 { return Err(Error::Conflict); }
+    matching_reader(&file, expected)?;
+    Ok(file)
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -271,6 +303,73 @@ mod tests {
         thread,
     };
 
+    #[test]
+    fn exact_stream_matches_large_and_chunk_boundary_ciphertext() {
+        let expected: Vec<u8> = (0..32 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        assert_eq!(matching_reader(expected.as_slice(), &expected), Ok(()));
+        let mut actual = expected.clone();
+        for index in [0, COMPARE_CHUNK - 1, COMPARE_CHUNK, COMPARE_CHUNK + 1, expected.len() - 1] {
+            actual[index] ^= 1;
+            assert_eq!(matching_reader(actual.as_slice(), &expected), Err(Error::Conflict));
+            actual[index] ^= 1;
+        }
+        assert_eq!(matching_reader(&actual[..actual.len() - 1], &expected), Err(Error::Conflict));
+        actual.push(0);
+        assert_eq!(matching_reader(actual.as_slice(), &expected), Err(Error::Conflict));
+        assert_eq!(matching_reader(&[][..], &[]), Ok(()));
+        assert_eq!(matching_reader(&[1][..], &[]), Err(Error::Conflict));
+    }
+    #[test]
+    fn matching_file_retains_exact_descriptor_and_rejects_nonregular() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic");
+        let old = dir.path().join("old");
+        let link = dir.path().join("link");
+        let fifo = dir.path().join("fifo");
+        fs::write(&path, b"old bytes").unwrap();
+        let file = matching_file(&path, b"old bytes").unwrap();
+        let original = file.metadata().unwrap();
+        fs::rename(&path, &old).unwrap();
+        fs::write(&path, b"new bytes").unwrap();
+        assert_eq!(file.metadata().unwrap().ino(), original.ino());
+        assert_eq!(fs::metadata(&old).unwrap().ino(), original.ino());
+        assert_ne!(fs::metadata(&path).unwrap().ino(), original.ino());
+        assert_eq!(matching_file(&path, b"old bytes").unwrap_err(), Error::Conflict);
+        symlink(&old, &link).unwrap();
+        assert_eq!(matching_file(&link, b"old bytes").unwrap_err(), Error::Io);
+        assert_eq!(matching_file(dir.path(), b"").unwrap_err(), Error::Io);
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(matching_file(&fifo, b"").unwrap_err(), Error::Io);
+    }
+    #[test]
+    fn exact_stream_partial_reads_and_late_error_preserve_old_priority() {
+        struct Fault { sent: bool, interrupted: bool }
+        impl Read for Fault {
+            fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if self.sent { return Err(io::ErrorKind::Other.into()); }
+                self.sent = true;
+                into[0] = 99;
+                Ok(1)
+            }
+        }
+        assert_eq!(matching_reader(Fault { sent: false, interrupted: false }, &[1, 2]), Err(Error::Io));
+        struct One<'a>(&'a [u8]);
+        impl Read for One<'_> {
+            fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() || into.is_empty() { return Ok(0); }
+                into[0] = self.0[0]; self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+        assert_eq!(matching_reader(One(b"123"), b"123"), Ok(()));
+        assert_eq!(matching_reader(One(b"1234"), b"123"), Err(Error::Conflict));
+    }
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[test]
     fn rename_new_preserves_existing_files_and_dangling_links() {
