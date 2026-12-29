@@ -11,7 +11,11 @@ parent=$(dirname "$(dirname "$source_root")")
 if [[ $# -ge 3 ]];then
   fixture=$(realpath "$3")
   [[ $(dirname "$fixture") == "$parent" && $(basename "$fixture") == mypass-check.* && $(stat -c '%u:%a' "$fixture") == 1000:700 ]]
-  [[ ! -e "$fixture/runtime/portable-fixture-ready" ]]
+  # A previous synthetic completion terminates the next actual server in
+  # its first 100ms poll. Require an explicit clean fixture generation.
+  if [[ -e "$fixture/runtime/portable-fixture-ready" || -e "$fixture/runtime/portable-fixture-done" ]];then
+    echo "Retire the previous owned synthetic ready/done markers before retry." >&2;exit 1
+  fi
   if [[ $# == 5 ]];then
     [[ ($5 == --verify-only || $5 == --browser-only) && -f "$fixture/data/mypass/personal/vault.mypass" && $(stat -c '%u:%a' "$fixture/data/mypass/personal/vault.mypass") == 1000:600 ]]
     [[ -f "$fixture/portable-tty-import.receipt" && $(sha256sum "$fixture/data/mypass/personal/vault.mypass"|cut -d' ' -f1) == $(cat "$fixture/portable-tty-import.receipt") ]]
