@@ -26,7 +26,7 @@ android {
         applicationId = 'dev.mypass'
         minSdk = 34
         targetSdk = 37
-        versionCode = 4
+        versionCode = 5
         versionName = '0.1.0'
     }
     // Reuse the one authoritative Java JNI declaration, not a copied V1 API.
