@@ -1,7 +1,7 @@
 # Maintainer: ItsMeSamey
 pkgname=itsmesamey.mypass
 pkgver=0.1.0
-pkgrel=12
+pkgrel=13
 pkgdesc='Local personal password manager with encrypted Rust vault and Qt desktop'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
@@ -74,6 +74,8 @@ package(){
     make -C "$startdir/browser" -f Companion.mk stage DESTDIR="$pkgdir" || return 1
     _mypass_approved || return 1
     DESTDIR="$pkgdir" cmake --install "$srcdir/qt" || return 1
+    # Desktop artwork can be updated without rebuilding the tested Qt binary.
+    install -Dm644 "$startdir/desktop/qt/org.smallthingz.MyPass.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.smallthingz.MyPass.svg" || return 1
     install -Dm755 "$srcdir/target/release/mypass-sync" "$pkgdir/usr/bin/mypass-sync" || return 1
     install -Dm755 "$srcdir/target/release/mypassd" "$pkgdir/usr/lib/mypass/mypassd" || return 1
     install -Dm644 "$startdir/desktop/service/mypass.socket" "$pkgdir/usr/lib/systemd/user/mypass.socket" || return 1
