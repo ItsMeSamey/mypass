@@ -383,6 +383,7 @@ struct Worker<'a> {
     path: &'a Path,
     bound: Option<Id>,
     engine: Option<Engine>,
+    edit_grant:Option<crate::portable_edit::Grant>,
     #[cfg(all(feature = "centeral",target_os = "linux"))]
     sync: Option<(String,crate::crypto::Session)>,
     #[cfg(all(feature = "centeral",target_os = "linux"))]
@@ -417,6 +418,7 @@ fn current_change(engine:&Engine,change:&crate::history::Change,totp:bool) -> Re
 impl Worker<'_> {
     fn execute(&mut self, r: Request, fence: impl FnOnce() -> Result<()> + Send, _live: impl Fn() -> bool + Sync)
         -> Result<(Secret, Option<Id>, Option<crate::totp::Window>)> {
+        if !matches!(&r.op,Op::PortableEditCommit(..)){self.edit_grant=None;}
         let payload = match r.op {
             Op::Create(pass) => {
                 if self.bound.is_some() { return Err(Error::Conflict); }
@@ -445,6 +447,10 @@ impl Worker<'_> {
             }
             other => {
                 let engine = self.engine.as_mut().ok_or(Error::Locked)?;
+                #[cfg(all(feature="centeral",target_os="linux"))]
+                let linked=self.sync.as_ref().map(|(account,_)|account.as_str());
+                #[cfg(not(all(feature="centeral",target_os="linux")))]
+                let linked:Option<&str>=None;
                 match other {
                     #[cfg(all(feature = "centeral",target_os = "linux"))]
                     Op::Exchange(expected) => {
@@ -485,6 +491,21 @@ impl Worker<'_> {
                     Op::PortablePreview(item,view)=>{
                         let Some(crate::Item::Portable{entry})=engine.history().current_head(item,view) else{return stale_item(engine,self.path);};
                         crate::portable_local::preview(entry)?
+                    }
+                    Op::PortableEditPrepare(item,selector,proof)=>{
+                        let (grant,view)=crate::portable_edit::Grant::prepare(engine,self.path,item,selector,proof.as_deref().map(Vec::as_slice))?;
+                        self.edit_grant=Some(grant);view
+                    }
+                    Op::PortableEditCommit(item,id,edit)=>{
+                        let grant=self.edit_grant.take().ok_or(Error::StaleItem)?;
+                        grant.admit(engine,item,id,&edit.selector())?;
+                        wire::receipt(engine.edit_portable(self.path,r.durable,item,&edit,linked,fence)?)
+                    }
+                    Op::PortableUndo(item,proof)=>{
+                        let Some(crate::Item::Portable{entry})=engine.history().current_head(item,crate::history::View::Live) else{return stale_item(engine,self.path);};
+                        if entry.reprompt {engine.verify_local_password(self.path,proof.as_deref().ok_or(Error::Authentication)?)?;}
+                        else if proof.is_some(){return Err(Error::Invalid);}
+                        wire::receipt(engine.undo_portable(self.path,r.durable,item,linked,fence)?)
                     }
                     Op::PortableField(item,field,proof)=>{
                         let Some(crate::Item::Portable{entry})=engine.history().current_head(item,crate::history::View::Live) else{return stale_item(engine,self.path);};
@@ -573,7 +594,7 @@ impl Worker<'_> {
 }
 
 fn run(shared: &Shared, path: &Path) -> Result<()> {
-    let mut w = Worker { path, bound: None, engine: None,
+    let mut w = Worker { path, bound: None, engine: None, edit_grant:None,
         #[cfg(all(feature = "centeral",target_os = "linux"))]
         sync: None,
         #[cfg(all(feature = "centeral",target_os = "linux"))]
@@ -591,7 +612,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         if s.generation != generation {
             generation = s.generation;
             drop(s);
-            w.engine = None;
+            w.engine = None;w.edit_grant=None;
             #[cfg(all(feature = "centeral",target_os = "linux"))]
             { w.sync = None; w.portable_key=None; w.portable_ready=None; }
             continue;
@@ -601,8 +622,8 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let id = r.id;
         let deadline = r.deadline;
         let skip = s.canceled || r.expected != s.session || deadline <= wire::now();
-        let needs_snapshot = matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::ImportPlan(_) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
-        let disclosure = matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
+        let needs_snapshot = matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::ImportPlan(_) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
+        let disclosure = matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
         drop(s);
         let result = if skip { Err(Error::Canceled) } else {
             w.execute(r, || shared.fence(generation,deadline), || {
@@ -623,13 +644,13 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let storage_failure = matches!(&result, Err(Error::Uncertain | Error::Io | Error::Conflict));
         if storage_failure {
             s.storage_failed()?;
-            w.engine = None;
+            w.engine = None;w.edit_grant=None;
         }
         let canceled = !storage_failure && !published && (s.canceled || wire::now() >= deadline);
         let (code, payload, promote, code_window) = match result {
             _ if canceled => {
                 if !s.active {
-                    w.engine = None;
+                    w.engine = None;w.edit_grant=None;
                     #[cfg(all(feature = "centeral",target_os = "linux"))]
                     { w.sync = None; w.portable_key=None; w.portable_ready=None; }
                 }
@@ -738,7 +759,7 @@ mod recovery_tests {
     fn request(token:Id,n:u8,op:Op) -> Request {
         Request {
             id:[n;16],expected:token,deadline:wire::now()+120000,
-            durable:if matches!(&op, Op::Create(_) | Op::Edit(_)) { [n+100;16] } else { [0;16] },
+            durable:if matches!(&op, Op::Create(_) | Op::Edit(_) | Op::PortableEditCommit(..) | Op::PortableUndo(..)) { [n+100;16] } else { [0;16] },
             op,
         }
     }
@@ -847,6 +868,29 @@ mod recovery_tests {
         let code=call(&c,request(session,9,Op::PortableTotp(item,Some(pass()))),0);
         assert_eq!(code.len(),36+23);
         assert!(!code.windows(16).any(|x|x==b"JBSWY3DPEHPK3PXP"));
+        use crate::portable_edit::{Edit,Selector};
+        let selector=Selector::Field{kind:3,index:0};
+        let grant_from=|bytes:&[u8]|->Id{
+            let object:serde_json::Value=serde_json::from_slice(&bytes[36..]).unwrap();
+            assert!(object["view"]["value"].is_null());
+            data_encoding::BASE64URL_NOPAD.decode(object["grant"].as_str().unwrap().as_bytes()).unwrap().try_into().unwrap()
+        };
+        call(&c,request(session,10,Op::PortableEditPrepare(item,selector.clone(),None)),Error::Authentication as i32);
+        let prepared=call(&c,request(session,11,Op::PortableEditPrepare(item,selector.clone(),Some(pass()))),0);
+        let grant=grant_from(&prepared);
+        call(&c,request(session,12,Op::PortableEditCommit(item,grant,Edit::Title{value:"wrong selector".into()})),Error::StaleItem as i32);
+        call(&c,request(session,13,Op::PortableEditCommit(item,grant,Edit::Field{kind:3,index:0,value:Some("new".into())})),Error::StaleItem as i32);
+        let prepared=call(&c,request(session,14,Op::PortableEditPrepare(item,selector.clone(),Some(pass()))),0);
+        let grant=grant_from(&prepared);let before=std::fs::read(&path).unwrap();
+        let reply=call(&c,request(session,15,Op::PortableEditCommit(item,grant,Edit::Field{kind:3,index:0,value:Some("synthetic imported password".into())})),0);
+        assert_eq!(reply.len(),36);assert_eq!(std::fs::read(&path).unwrap(),before);
+        let prepared=call(&c,request(session,16,Op::PortableEditPrepare(item,selector,Some(pass()))),0);
+        let grant=grant_from(&prepared);
+        let receipt=call(&c,request(session,17,Op::PortableEditCommit(item,grant,Edit::Field{kind:3,index:0,value:Some("new".into())})),2);
+        let updated=crate::history::ItemRef{id:receipt[52..68].try_into().unwrap(),revision:receipt[68..84].try_into().unwrap()};
+        assert_eq!(updated.id,item.id);assert_ne!(updated.revision,item.revision);
+        call(&c,request(session,18,Op::PortableUndo(updated,None)),Error::Authentication as i32);
+        call(&c,request(session,19,Op::PortableUndo(updated,Some(pass()))),2);
         c.close().unwrap();
     }
 
@@ -924,7 +968,7 @@ mod normal_item_selection_tests {
         let s=std::fs::metadata(path).unwrap(); (s.ino(),s.mtime(),s.mtime_nsec())
     }
     fn worker(path:&Path,e:Engine)->Worker<'_> {
-        Worker{path,bound:Some(e.id()),engine:Some(e),#[cfg(target_os="linux")] sync:None,
+        Worker{path,bound:Some(e.id()),engine:Some(e),edit_grant:None,#[cfg(target_os="linux")] sync:None,
             #[cfg(target_os="linux")] portable_key:None,#[cfg(target_os="linux")] portable_ready:None}
     }
     fn supplemental_card(title:&str)->Item {

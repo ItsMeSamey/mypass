@@ -66,7 +66,8 @@ struct Buffer {
 };
 inline bool itemTargetOperation(int op) {
   return op == MYPASS_READ_LOCAL || op == MYPASS_TOTP_CODE || op==MYPASS_PORTABLE_PREVIEW ||
-         op==MYPASS_PORTABLE_FIELD || op==MYPASS_PORTABLE_TOTP ||
+         op==MYPASS_PORTABLE_FIELD || op==MYPASS_PORTABLE_TOTP || op==MYPASS_PORTABLE_EDIT_PREPARE ||
+         op==MYPASS_PORTABLE_EDIT_COMMIT || op==MYPASS_PORTABLE_UNDO ||
          op == MYPASS_REPLACE || op == MYPASS_DELETE ||
          op == MYPASS_RESTORE || op == MYPASS_REPLACE_TOTP ||
          op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
@@ -146,7 +147,7 @@ inline bool parsePreview(const QByteArray &b, bool trash, quint32 offset,
     row.kind = quint8(b[pos+41]); pos += 42;
     const Row *previous = !next.isEmpty() ? &next.last() :
                           !rows.isEmpty() ? &rows.last() : nullptr;
-    if (row.kind > (portable ? 6 : totp ? 5 : 4) || (previous &&
+    if (row.kind > (portable ? 13 : totp ? 5 : 4) || (previous &&
         (previous->ref.id > row.ref.id ||
          (previous->ref.id == row.ref.id && previous->ref.revision >= row.ref.revision)))) return false;
     const int limits[]{512,1024,2048};
@@ -271,6 +272,8 @@ public:
     case MYPASS_REPLACE_SUPPLEMENTAL:
     case MYPASS_DELETE:
     case MYPASS_RESTORE:
+    case MYPASS_PORTABLE_EDIT_COMMIT:
+    case MYPASS_PORTABLE_UNDO:
       persistent = true;
       break;
     case MYPASS_UNLOCK_LINKED:
@@ -287,6 +290,7 @@ public:
     case MYPASS_SUPPLEMENTAL_FIELD:
     case MYPASS_SUPPLEMENTAL_EDIT_PREVIEW:
     case MYPASS_PORTABLE_PREVIEW:
+    case MYPASS_PORTABLE_EDIT_PREPARE:
     case MYPASS_PORTABLE_FIELD:
     case MYPASS_PORTABLE_TOTP:
     case MYPASS_PREVIEW_PORTABLE_LIVE:
@@ -319,7 +323,7 @@ public:
       std::memcpy(b + 59, payload.constData(), size_t(payload.size()));
     if (persistent && beforeWrite) {
       const auto target = (op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP || op == MYPASS_REPLACE_SUPPLEMENTAL || op == MYPASS_DELETE ||
-                           op == MYPASS_RESTORE) &&
+                           op == MYPASS_RESTORE || op==MYPASS_PORTABLE_EDIT_COMMIT || op==MYPASS_PORTABLE_UNDO) &&
                                   payload.size() >= 32
                               ? readId(payload.constData())
                               : Id{};
@@ -431,7 +435,8 @@ public:
     }
     if ((op==MYPASS_PORTABLE_PREVIEW&&payload.size()==33)||
         (op==MYPASS_PORTABLE_FIELD&&payload.size()>=35)||
-        (op==MYPASS_PORTABLE_TOTP&&payload.size()>=32)) {
+        (op==MYPASS_PORTABLE_TOTP&&payload.size()>=32)||
+        (op==MYPASS_PORTABLE_EDIT_PREPARE&&payload.size()>=35)) {
       a.readItem=readId(payload.constData());a.readRevision=readId(payload.constData()+16);
       if(op==MYPASS_PORTABLE_FIELD){a.portableKind=quint8(payload[32]);a.portableIndex=qFromLittleEndian<quint16>(payload.constData()+33);}
       if(op==MYPASS_PORTABLE_TOTP)a.portableKind=8;
@@ -443,7 +448,7 @@ public:
       a.supplementalKind=quint8(payload[32]);
       if(op==MYPASS_SUPPLEMENTAL_FIELD) a.supplementalField=quint8(payload[33]);
     }
-    if ((op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP || op==MYPASS_REPLACE_SUPPLEMENTAL) &&
+    if ((op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP || op==MYPASS_REPLACE_SUPPLEMENTAL ||op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO) &&
         payload.size() >= 32)
       a.target = readId(payload.constData());
     a.deadline = p.deadline;
@@ -493,12 +498,16 @@ public:
       // Canceled is emitted only before publication or at the precommit fence.
       // Only an exact copied terminal error reaches this branch, even if late.
       a.definitelyNotCommitted =
-          code == MYPASS_TOO_LARGE || code == MYPASS_CANCELED || code == MYPASS_STALE_ITEM;
+          code == MYPASS_TOO_LARGE || code == MYPASS_CANCELED || code == MYPASS_STALE_ITEM ||
+          ((op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO)&&
+           (code==MYPASS_INVALID||code==MYPASS_AUTHENTICATION||code==MYPASS_UNAVAILABLE||code==MYPASS_MISSING||code==MYPASS_CLOCK));
       return a;
     }
     if (op == MYPASS_EXCHANGE && l.length != 36) return a;
     if (op==MYPASS_EXCHANGE_PORTABLE && (l.length!=37 || quint8(b[36])>1)) return a;
-    if (!((op == MYPASS_EXCHANGE || op==MYPASS_EXCHANGE_PORTABLE) && code == MYPASS_COMMITTED) &&
+    const bool portableMutation=op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO;
+    const bool noChange=portableMutation&&code==MYPASS_OK&&l.length==36;
+    if (!noChange&&!((op == MYPASS_EXCHANGE || op==MYPASS_EXCHANGE_PORTABLE) && code == MYPASS_COMMITTED) &&
         code != (p.durable == Id{} ? MYPASS_OK : MYPASS_COMMITTED))
       return a;
     const bool promote = op == MYPASS_CREATE || op == MYPASS_UNLOCK || op == MYPASS_UNLOCK_LINKED;
@@ -507,7 +516,7 @@ public:
                             op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH ||
                             op == MYPASS_TOTP_CODE || op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE ||
                             op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
-                            op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
+                            op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_EDIT_PREPARE||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
                             op==MYPASS_PREVIEW_PORTABLE_LIVE||op==MYPASS_PREVIEW_PORTABLE_TRASH||
                             op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED;
     // Rust Reply.deadline is nonzero only for promotion or successful
@@ -540,10 +549,10 @@ public:
     if (op == MYPASS_INSERT || op == MYPASS_REPLACE || op == MYPASS_INSERT_TOTP ||
         op == MYPASS_INSERT_SUPPLEMENTAL || op == MYPASS_REPLACE_SUPPLEMENTAL ||
         op == MYPASS_REPLACE_TOTP || op == MYPASS_DELETE ||
-        op == MYPASS_RESTORE) {
-      if (l.length != 85 || readId(b + 36) != p.durable ||
+        op == MYPASS_RESTORE || portableMutation) {
+      if (!noChange&&(l.length != 85 || readId(b + 36) != p.durable ||
           readId(b + 52) == Id{} || readId(b + 68) == Id{} ||
-          quint8(b[84]) > 1 || (a.target != Id{} && readId(b + 52) != a.target))
+          quint8(b[84]) > 1 || (a.target != Id{} && readId(b + 52) != a.target)))
         return a;
     }
     a.status = code;

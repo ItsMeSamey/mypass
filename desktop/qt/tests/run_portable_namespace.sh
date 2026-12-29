@@ -17,7 +17,7 @@ if [[ $# -ge 3 ]];then
     echo "Retire the previous owned synthetic ready/done markers before retry." >&2;exit 1
   fi
   if [[ $# == 5 ]];then
-    [[ ($5 == --verify-only || $5 == --browser-only) && -f "$fixture/data/mypass/personal/vault.mypass" && $(stat -c '%u:%a' "$fixture/data/mypass/personal/vault.mypass") == 1000:600 ]]
+    [[ ($5 == --verify-only || $5 == --browser-only || $5 == --edit-only) && -f "$fixture/data/mypass/personal/vault.mypass" && $(stat -c '%u:%a' "$fixture/data/mypass/personal/vault.mypass") == 1000:600 ]]
     [[ -f "$fixture/portable-tty-import.receipt" && $(sha256sum "$fixture/data/mypass/personal/vault.mypass"|cut -d' ' -f1) == $(cat "$fixture/portable-tty-import.receipt") ]]
   else [[ ! -e "$fixture/data/mypass" ]];fi
   [[ -f "$fixture/synthetic/bw" && -f "$fixture/synthetic/bitwarden-cli.sha256" ]]
@@ -43,6 +43,8 @@ if [[ $# == 5 ]];then
     grep -Fxq 'Portable native fill verified: ordinary=1 imported=1' "$fixture"/native-namespace*.log
     grep -Fxq 'Portable native passkey verified: callback=1 signature=1' "$fixture"/native-namespace*.log
     verify_only=2
+  elif [[ $5 == --edit-only ]];then
+    verify_only=3
   fi
 fi
 # Exact bytes copied into a removable owned test directory, not host system paths.

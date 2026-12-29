@@ -10,6 +10,7 @@ mod totp;
 mod supplemental;
 mod portable_import;
 mod portable_local;
+mod portable_edit;
 mod portable_ceremony;
 mod portable_web_login;
 #[cfg(target_os = "linux")]

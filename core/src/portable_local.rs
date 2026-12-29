@@ -17,15 +17,15 @@ struct Passkey<'a>{rp_id:&'a str,username:Option<&'a str>,display_name:Option<&'
 #[derive(Serialize)]
 struct Preview<'a>{
     category:&'a str,title:&'a str,folder:Option<&'a str>,reprompt:bool,
-    favorite:bool,archived:bool,totp:bool,totp_present:bool,fields:Vec<Field<'a>>,passkeys:Vec<Passkey<'a>>,
+    favorite:bool,archived:bool,totp:bool,totp_present:bool,fields:Vec<Field<'a>>,passkeys:Vec<Passkey<'a>>,editors:Vec<crate::portable_edit::Editor<'a>>,
 }
-type Value<'a>=(&'a str,Option<&'a str>,bool);
+pub(crate) type Value<'a>=(&'a str,Option<&'a str>,bool);
 macro_rules! values {
     ($obj:ident; $($label:literal,$field:ident,$secret:literal);* $(;)?)=>{
         vec![$(($label,$obj.$field.as_deref(),$secret),)*]
     }
 }
-fn supplemental(entry:&PortableEntry)->Vec<Value<'_>>{
+pub(crate) fn supplemental(entry:&PortableEntry)->Vec<Value<'_>>{
     match entry.supplement.as_ref(){
         Some(PortableSupplement::Card(v))=>values!(v;
             "Cardholder",cardholder_name,false;"Brand",brand,false;"Number",number,true;
@@ -57,7 +57,7 @@ fn supplemental(entry:&PortableEntry)->Vec<Value<'_>>{
         None=>Vec::new(),
     }
 }
-fn category(entry:&PortableEntry)->&'static str {
+pub(crate) fn category(entry:&PortableEntry)->&'static str {
     if entry.login.is_some(){return "login";}
     match &entry.supplement{
         None=>"note",Some(PortableSupplement::Card(_))=>"card",
@@ -92,12 +92,12 @@ pub(crate) fn preview(entry:&PortableEntry)->Result<Secret>{
     }}
     let view=Preview{category:category(entry),title:&entry.title,folder:entry.folder_name.as_deref(),
         reprompt:entry.reprompt,favorite:entry.favorite,archived:entry.archived.is_some(),
-        totp:totp_item(entry).is_ok(),totp_present:entry.login.as_ref().is_some_and(|l|l.totp.is_some()),fields,passkeys};
-    // Fixed bounded reply buffer; no generic complete item serialization.
-    let mut bytes=Zeroizing::new(vec![0;crate::wire::MAX_REQUEST]);
-    let mut writer=std::io::Cursor::new(&mut bytes[..]);
-    serde_json::to_writer(&mut writer,&view).map_err(|_|Error::TooLarge)?;
-    let n=writer.position() as usize;bytes.truncate(n);Ok(bytes)
+        totp:totp_item(entry).is_ok(),totp_present:entry.login.as_ref().is_some_and(|l|l.totp.is_some()),fields,passkeys,editors:crate::portable_edit::editors(entry)};
+    // Exact-sized bounded metadata output, no maximum-sized allocation for
+    // a short selected record and no generic complete item serialization.
+    let n=crate::history::serialized_size(&view)?;if n>crate::wire::MAX_REQUEST{return Err(Error::TooLarge);}
+    let mut bytes=Zeroizing::new(Vec::new());bytes.try_reserve_exact(n).map_err(|_|Error::Resource)?;
+    serde_json::to_writer(&mut *bytes,&view).map_err(|_|Error::Invalid)?;if bytes.len()!=n{return Err(Error::Invalid);}Ok(bytes)
 }
 pub(crate) fn field(entry:&PortableEntry,id:FieldId,reauthenticated:bool)->Result<Secret>{
     // Source re-prompt survives import; only the actor's exact one-operation
@@ -159,6 +159,7 @@ fn totp_item(entry:&PortableEntry)->Result<crate::Item>{
         secret_base32:seed.to_string(),algorithm,digits,period};
     item.validate()?;Ok(item)
 }
+pub(crate) fn validate_totp_replacement(entry:&PortableEntry)->Result<()>{totp_item(entry).map(|_|())}
 pub(crate) fn totp(entry:&PortableEntry,reauthenticated:bool)->Result<(Secret,crate::totp::Window)>{
     if entry.reprompt&&!reauthenticated{return Err(Error::Authentication);}
     crate::totp::current(&totp_item(entry)?)

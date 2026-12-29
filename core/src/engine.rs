@@ -1,5 +1,5 @@
 use crate::{
-    crypto::{Session, MAX_FILE}, history::{History, Change, Receipt},
+    crypto::{Session, MAX_FILE}, history::{History, Change, Receipt, ItemRef},
     storage, Error, Id, Result, token,
 };
 use serde::{Deserialize, Serialize};
@@ -189,6 +189,37 @@ impl Engine {
             self.publish(path, next, fence)?;
         }
         Ok(receipt)
+    }
+
+    pub(crate) fn edit_portable(&mut self,path:&Path,request:Id,base:ItemRef,edit:&crate::portable_edit::Edit,
+        linked:Option<&str>,fence:impl FnOnce()->Result<()>)->Result<Option<Receipt>>{
+        let selected=self.history().edit_portable(base,edit)?;
+        self.portable_mutation(path,request,base,selected,linked,fence)
+    }
+    pub(crate) fn undo_portable(&mut self,path:&Path,request:Id,base:ItemRef,
+        linked:Option<&str>,fence:impl FnOnce()->Result<()>)->Result<Option<Receipt>>{
+        let selected=self.history().undo_portable(base)?;
+        self.portable_mutation(path,request,base,selected,linked,fence)
+    }
+    fn portable_mutation(&mut self,path:&Path,request:Id,base:ItemRef,
+        selected:Option<crate::portable_import::PortableEntry>,linked:Option<&str>,
+        fence:impl FnOnce()->Result<()>)->Result<Option<Receipt>>{
+        if request==[0;16]||self.known_request(request){return Err(Error::Conflict);}
+        // Exact no-op never clones the complete vault, generates ciphertext,
+        // consumes a history slot, changes inode, or fsyncs a new document.
+        let Some(selected)=selected else{storage::confirm(path,&self.committed)?;return Ok(None);};
+        let mut next=self.document.clone();
+        let receipt=next.history.append_portable(request,base,selected)?;
+        #[cfg(feature="centeral")]
+        if let Some(account)=linked{
+            // The real owner is always 64 canonical ASCII hex; placeholder
+            // has identical serialized size, not used as a peer identity.
+            const OWNER_LENGTH:&str="0000000000000000000000000000000000000000000000000000000000000000";
+            crate::sync::portable::check_size(account,OWNER_LENGTH,self.id(),&next.history.portable_records()?)?;
+        }
+        #[cfg(not(feature="centeral"))]
+        if linked.is_some(){return Err(Error::Unavailable);}
+        self.publish(path,next,fence)?;Ok(Some(receipt))
     }
 
     // Known replay/collision is adjudicated by the original mutation path,

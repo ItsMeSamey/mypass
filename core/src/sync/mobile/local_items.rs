@@ -32,16 +32,16 @@ struct Row<'a> {
     conflict: bool,
 }
 
-fn parse_cursor<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<String>,D::Error>{
+pub(super) fn parse_cursor<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<String>,D::Error>{
     String::deserialize(d).map(Some)
 }
 
-const PAGE_ROWS: usize = 128;
+pub(super) const PAGE_ROWS: usize = 128;
 const MAX_REPLY: usize = 512*1024;
 
 // Keep even temporary sensitive reply bytes bounded and wiped. The storage
 // lock covers serialization of the selected snapshot, not a blocking pipe.
-struct Frame(Zeroizing<Vec<u8>>);
+pub(super) struct Frame(Zeroizing<Vec<u8>>);
 impl Write for Frame {
     fn write(&mut self,bytes:&[u8])->io::Result<usize> {
         if bytes.len()>MAX_REPLY-self.0.len(){return Err(io::Error::from(io::ErrorKind::WriteZero));}
@@ -49,16 +49,16 @@ impl Write for Frame {
     }
     fn flush(&mut self)->io::Result<()> {Ok(())}
 }
-fn encode(value:&impl Serialize)->Result<Frame> {
+pub(super) fn encode(value:&impl Serialize)->Result<Frame> {
     let mut frame=Frame(Zeroizing::new(Vec::new()));
     serde_json::to_writer(&mut frame,value).map_err(|_|Error::TooLarge)?;
     Ok(frame)
 }
-fn output(out:&mut impl Write,frame:Frame)->Result<()> {
+pub(super) fn output(out:&mut impl Write,frame:Frame)->Result<()> {
     out.write_all(frame.0.as_slice()).and_then(|_|out.write_all(b"\n"))
         .and_then(|_|out.flush()).map_err(|_|Error::Io)
 }
-fn protected_send(engine:&Engine,path:&std::path::Path,out:&mut impl Write,value:&impl Serialize)->Result<()> {
+pub(super) fn protected_send(engine:&Engine,path:&std::path::Path,out:&mut impl Write,value:&impl Serialize)->Result<()> {
     let snapshot=engine.snapshot();
     let lock=storage::current(path,&snapshot)?;
     let frame=encode(value)?;
@@ -103,37 +103,43 @@ fn page(history: &History, kind: Kind, offset: u32,cursor: String) -> Result<Pag
 
 // One nonsecret process-owned page sequence. Arc identity, not just a
 // matching count, proves the exact immutable authenticated generation.
-struct Cursor { token: Id, kind: Kind, next_offset: u32, snapshot: Arc<Vec<u8>> }
-#[derive(Default)]
-pub(super) struct Pages { active: Option<Cursor> }
-impl Pages {
+struct Cursor<K> { token: Id, kind: K, next_offset: u32, snapshot: Arc<Vec<u8>> }
+pub(super) struct PageGate<K> { active: Option<Cursor<K>> }
+impl<K> Default for PageGate<K> { fn default()->Self { Self{active:None} } }
+impl<K:Copy+PartialEq> PageGate<K> {
     pub(super) fn retire(&mut self){self.active=None;}
+    pub(super) fn admit(&mut self,kind:K,offset:u32,supplied:Option<&str>,snapshot:&Arc<Vec<u8>>)->Result<Option<Id>> {
+        if offset==0 {
+            self.retire();
+            if supplied.is_some(){return Err(Error::Invalid);}
+            return Ok(Some(token()?));
+        }
+        let raw=HEXLOWER.decode(supplied.ok_or(Error::Invalid)?.as_bytes()).map_err(|_|Error::Invalid)?;
+        let asked:Id=raw.as_slice().try_into().map_err(|_|Error::Invalid)?;
+        if asked==[0;16]||offset as usize>LIMIT{return Err(Error::Invalid);}
+        Ok(self.active.take().filter(|c| c.token==asked && c.kind==kind &&
+            c.next_offset==offset && Arc::ptr_eq(&c.snapshot,snapshot)).map(|cursor|cursor.token))
+    }
+    pub(super) fn advance(&mut self,token:Id,kind:K,next:u32,total:u32,snapshot:Arc<Vec<u8>>) {
+        if next<total {self.active=Some(Cursor{token,kind,next_offset:next,snapshot});}
+    }
+}
+#[derive(Default)]
+pub(super) struct Pages { gate: PageGate<Kind> }
+impl Pages {
+    pub(super) fn retire(&mut self){self.gate.retire();}
     fn list(&mut self,engine:&Engine,path:&std::path::Path,kind:Kind,offset:u32,supplied:Option<&str>,
             out:&mut impl Write)->Result<()> {
         let snapshot=engine.snapshot();
         let lock=storage::current(path,&snapshot)?;
-        let token=if offset==0 {
-            self.retire();
-            if supplied.is_some(){return Err(Error::Invalid);}
-            token()?
-        } else {
-            let raw=HEXLOWER.decode(supplied.ok_or(Error::Invalid)?.as_bytes()).map_err(|_|Error::Invalid)?;
-            let asked:Id=raw.as_slice().try_into().map_err(|_|Error::Invalid)?;
-            if asked==[0;16]||offset as usize>LIMIT{return Err(Error::Invalid);}
-            let cursor=self.active.take();
-            let Some(cursor)=cursor.filter(|c| c.token==asked && c.kind==kind &&
-                c.next_offset==offset && Arc::ptr_eq(&c.snapshot,&snapshot)) else {
-                let frame=encode(&[json!({"error":"stale_local_page"})])?;
-                drop(lock);return output(out,frame);
-            };
-            cursor.token
+        let Some(token)=self.gate.admit(kind,offset,supplied,&snapshot)? else {
+            let frame=encode(&[json!({"error":"stale_local_page"})])?;
+            drop(lock);return output(out,frame);
         };
         let page=page(engine.history(),kind,offset,HEXLOWER.encode(&token))?;
         let next=offset+page.rows.len() as u32;
         let frame=encode(&[&page])?;
-        if next<page.total {
-            self.active=Some(Cursor{token,kind,next_offset:next,snapshot});
-        }
+        self.gate.advance(token,kind,next,page.total,snapshot);
         drop(lock);
         output(out,frame)
     }

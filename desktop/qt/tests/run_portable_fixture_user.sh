@@ -10,6 +10,10 @@ test -O "$XDG_DATA_HOME" && test -O "$XDG_RUNTIME_DIR"
 if [[ "$verify_only" != 0 ]];then
   [[ $(sha256sum "$root/data/mypass/personal/vault.mypass"|cut -d' ' -f1) == $(cat "$root/portable-tty-import.receipt") ]]
   if [[ "$verify_only" == 1 ]];then "$check" --portable-verify -platform offscreen;fi
+  if [[ "$verify_only" == 3 ]];then
+    "$check" --portable-edit-only -platform offscreen
+    exit 0
+  fi
 else
   python3 -I -B /qa/browser/tests/unified-native-host.py /usr/bin/mypass
   # Actual installed path is the exact verified root-owned candidate.

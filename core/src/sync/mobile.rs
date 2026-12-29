@@ -7,6 +7,7 @@ use serde_json::json;
 use std::io::BufRead;
 
 mod local_items;
+mod portable_items;
 
 #[derive(Deserialize, Default, Zeroize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +38,8 @@ struct Command {
     period: u32,
     #[serde(default, deserialize_with = "parse_local")]
     local: Option<local_items::Request>,
+    #[serde(default, rename="portableLocal", deserialize_with="parse_portable_local")]
+    portable_local: Option<portable_items::Request>,
     #[serde(default,rename="portableRequest")]
     portable_request:String,
     #[serde(default,rename="portableItem")]
@@ -51,6 +54,10 @@ struct Command {
 
 fn parse_local<'de,D: serde::Deserializer<'de>>(d:D) -> std::result::Result<Option<local_items::Request>,D::Error> {
     local_items::Request::deserialize(d).map(Some)
+}
+
+fn parse_portable_local<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<portable_items::Request>,D::Error>{
+    portable_items::Request::deserialize(d).map(Some)
 }
 
 fn default_algorithm() -> String { "SHA1".into() }
@@ -220,6 +227,12 @@ fn read_command(input: &mut impl BufRead) -> Result<Command> {
             command.algorithm != "SHA1" || command.digits != default_digits() ||
             command.period != default_period() { return Err(Error::Invalid); }
     } else if command.local.is_some() { return Err(Error::Invalid); }
+    if command.op=="portable_local" {
+        if command.portable_local.is_none()||!command.id.is_empty()||!command.title.is_empty()||
+            !command.user.is_empty()||!command.origin.is_empty()||!command.password.is_empty()||
+            !command.account.is_empty()||!command.issuer.is_empty()||!command.seed.is_empty()||
+            command.algorithm!="SHA1"||command.digits!=default_digits()||command.period!=default_period(){return Err(Error::Invalid);}
+    }else if command.portable_local.is_some(){return Err(Error::Invalid);}
     if command.op=="portable_unlock" && (command.password.is_empty()||!command.id.is_empty()||!command.title.is_empty()||
         !command.user.is_empty()||!command.origin.is_empty()||!command.account.is_empty()||!command.issuer.is_empty()||!command.seed.is_empty()||
         command.algorithm!="SHA1"||command.digits!=default_digits()||command.period!=default_period()){return Err(Error::Invalid);}
@@ -355,6 +368,8 @@ fn session() -> Result<()> {
     };
     drop(cmd);
     let mut local_pages=local_items::Pages::default();
+    let mut portable_pages=portable_items::Pages::default();
+    let mut portable_edit_grant:Option<crate::portable_edit::Grant>=None;
     let mut portable_discovery:Option<PortableDiscovery>=None;
     let mut web_discovery:Option<PortableDiscovery>=None;
     loop {
@@ -386,6 +401,7 @@ fn session() -> Result<()> {
             let mut cmd = read_command(&mut input)?;
             if portable_only!=matches!(cmd.op.as_str(),"portable_discover"|"portable_assert"){return Err(Error::Invalid);}
             if cmd.op != "local" {local_pages.retire();}
+            if cmd.op != "portable_local" {portable_pages.retire();portable_edit_grant=None;}
             if cmd.op!="portable_assert" {portable_discovery=None;}
             if cmd.op!="portable_web_reveal" {web_discovery=None;}
             let change = match cmd.op.as_str() {
@@ -430,6 +446,10 @@ fn session() -> Result<()> {
                     portable_reply(&mut out,&result,true)?;continue;
                 }
                 "logins" => break, // Read-only refresh through the checked outer list.
+                "portable_local" => {
+                    portable_items::execute(cmd.portable_local.as_mut().ok_or(Error::Invalid)?,&mut portable_pages,&mut portable_edit_grant,&mut engine,&path,sync.as_ref().map(|(a,_,_)|a.as_str()),&mut out)?;
+                    continue;
+                }
                 "local" => {
                     local_items::execute(cmd.local.as_mut().ok_or(Error::Invalid)?,&mut local_pages,&mut engine,&path,&mut out)?;
                     continue;

@@ -26,7 +26,8 @@ enum mypass_local_op {
     MYPASS_PORTABLE_PREVIEW=26, MYPASS_PORTABLE_FIELD=27, MYPASS_EXCHANGE_PORTABLE=28,
     MYPASS_PREVIEW_PORTABLE_LIVE=29, MYPASS_PREVIEW_PORTABLE_TRASH=30, MYPASS_PORTABLE_TOTP=31,
     MYPASS_DESKTOP_PASSKEY_DISCOVER=32, MYPASS_DESKTOP_PASSKEY_ASSERT=33,
-    MYPASS_DESKTOP_FILL_DISCOVER=34, MYPASS_DESKTOP_FILL_SELECTED=35
+    MYPASS_DESKTOP_FILL_DISCOVER=34, MYPASS_DESKTOP_FILL_SELECTED=35,
+    MYPASS_PORTABLE_EDIT_PREPARE=36, MYPASS_PORTABLE_EDIT_COMMIT=37, MYPASS_PORTABLE_UNDO=38
 };
 enum mypass_local_status {
     MYPASS_OK = 0, MYPASS_PENDING = 1, MYPASS_COMMITTED = 2,
@@ -52,7 +53,7 @@ int32_t mypass_desktop_command(int32_t argc,const char *const *argv);
  * Request header (59 bytes, no padding): LE u16 major 2, admission ID16,
  * expected session16, LE u64 deadline ms, opcode u8, durable operation ID16,
  * then payload. The operation ID must be nonzero and distinct from admission
- * for opcodes 1, 6, 7, 8, 9, 16, 17, 24 and 25; all zero otherwise.
+ * for opcodes 1, 6, 7, 8, 9, 16, 17, 24, 25, 37 and 38; all zero otherwise.
  * TOTP code (15): exact item and revision IDs32; payload reply only LE u64
  * step start and end Unix seconds, digit count u8, ASCII digits. The core
  * checks wall-clock step validity on copy. Check expiry again before display.

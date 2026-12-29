@@ -384,6 +384,12 @@ impl History {
                     {
                         return Err(Error::Authentication);
                     }
+                    match (&prior.item,&row.item) {
+                        (Item::Portable{entry:a},Item::Portable{entry:b}) if
+                            crate::portable_edit::same_lineage(a,b)=>{},
+                        (Item::Portable{..},_)|(_,Item::Portable{..})=>return Err(Error::Authentication),
+                        _=>{},
+                    }
                     if !parents.insert(id) {
                         branched.insert(row.id);
                     }
@@ -469,6 +475,42 @@ impl History {
     }
 
     /// Reusing a request is idempotent only for the same action, base and data.
+    /// Only the selected, current unconflicted portable record can be
+    /// changed by this native typed path. No generic replacement API.
+    pub(crate) fn edit_portable(&self,base:ItemRef,edit:&crate::portable_edit::Edit)->Result<Option<crate::portable_import::PortableEntry>>{
+        let Some(Item::Portable{entry})=self.current_head(base,View::Live) else{return Err(Error::StaleItem);};
+        let mut next=entry.clone();
+        crate::portable_edit::apply(&mut next,edit)?;
+        if &next==entry{return Ok(None);}
+        Ok(Some(next))
+    }
+
+    pub(crate) fn undo_portable(&self,base:ItemRef)->Result<Option<crate::portable_import::PortableEntry>>{
+        let Some(Item::Portable{entry})=self.current_head(base,View::Live) else{return Err(Error::StaleItem);};
+        let selected=self.find(base)?;
+        let parent=selected.parent.ok_or(Error::Unavailable)?;
+        let prior=self.find(ItemRef{id:base.id,revision:parent})?;
+        if prior.record.deleted.is_some(){return Err(Error::Unavailable);}
+        let Item::Portable{entry:previous}=&prior.record.item else{return Err(Error::Authentication);};
+        let next=crate::portable_edit::undo(entry,previous)?;
+        if &next==entry{return Ok(None);}
+        Ok(Some(next))
+    }
+
+    pub(crate) fn append_portable(&mut self,request:Id,base:ItemRef,next:crate::portable_import::PortableEntry)->Result<Receipt>{
+        if request==ZERO||self.receipt(request).is_some(){return Err(Error::Conflict);}
+        if self.revisions.len()>=LIMIT{return Err(Error::TooLarge);}
+        let Some(Item::Portable{entry:prior})=self.current_head(base,View::Live) else{return Err(Error::StaleItem);};
+        if !crate::portable_edit::same_lineage(prior,&next){return Err(Error::Authentication);}
+        let revision=fresh()?;
+        if self.revisions.iter().any(|r|r.revision==revision){return Err(Error::Random);}
+        let row=Revision{request,revision,parent:Some(base.revision),conflict:false,
+            record:Record{id:base.id,deleted:None,item:Item::Portable{entry:next}}};
+        let receipt=row.receipt();self.revisions.push(row);
+        if let Err(e)=self.check_size(){self.revisions.pop();return Err(e);}
+        Ok(receipt)
+    }
+
     pub(crate) fn apply(&mut self, request: Id, change: Change) -> Result<Receipt> {
         self.apply_inner(request,change,false)
     }

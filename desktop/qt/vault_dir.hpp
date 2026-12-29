@@ -175,7 +175,7 @@ class VaultDir {
     if (out.op == MYPASS_CREATE || out.op == MYPASS_INSERT || out.op == MYPASS_INSERT_TOTP || out.op == MYPASS_INSERT_SUPPLEMENTAL)
       return out.target == Id{};
     return (out.op == MYPASS_DELETE || out.op == MYPASS_RESTORE ||
-            out.op == MYPASS_REPLACE || out.op == MYPASS_REPLACE_TOTP || out.op == MYPASS_REPLACE_SUPPLEMENTAL) &&
+            out.op == MYPASS_REPLACE || out.op == MYPASS_REPLACE_TOTP || out.op == MYPASS_REPLACE_SUPPLEMENTAL || out.op==MYPASS_PORTABLE_EDIT_COMMIT || out.op==MYPASS_PORTABLE_UNDO) &&
            out.target != Id{};
   }
 

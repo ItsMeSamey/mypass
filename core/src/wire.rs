@@ -28,6 +28,9 @@ pub enum Op {
     PortablePreview(ItemRef,View), PortableField(ItemRef,crate::portable_local::FieldId,Option<Secret>),
     PortableTotp(ItemRef,Option<Secret>),
     PreviewPortable(View,usize),
+    PortableEditPrepare(ItemRef,crate::portable_edit::Selector,Option<Secret>),
+    PortableEditCommit(ItemRef,Id,crate::portable_edit::Edit),
+    PortableUndo(ItemRef,Option<Secret>),
     DesktopPasskeyDiscover(crate::portable_ceremony::DesktopRequest),
     DesktopFillDiscover(crate::portable_web_login::Query),
     DesktopFillSelected(crate::portable_web_login::Query,ItemRef,Option<Secret>),
@@ -107,7 +110,7 @@ impl Request {
         let request = id(&b[2..18])?;
         let expected = id(&b[18..34])?;
         let durable: Id = b[43..59].try_into().map_err(|_| Error::Invalid)?;
-        let persistent = matches!(b[42], 1 | 6..=9 | 16 | 17 | 24 | 25);
+        let persistent = matches!(b[42], 1 | 6..=9 | 16 | 17 | 24 | 25 | 37 | 38);
         if persistent != (durable != [0;16]) || durable == request {
             return Err(Error::Invalid);
         }
@@ -195,6 +198,16 @@ impl Request {
                 let item=reference(&p[4+n..36+n])?;
                 Op::DesktopFillSelected(query,item,(p.len()>36+n).then(||Zeroizing::new(p[36+n..].to_vec())))
             }
+            36 if p.len()>=35=>{
+                let n=u16::from_le_bytes([p[32],p[33]]) as usize;
+                if !(1..=256).contains(&n)||p.len()<34+n||p.len()>34+n+1024{return Err(Error::Invalid);}
+                Op::PortableEditPrepare(reference(&p[..32])?,crate::portable_edit::Selector::parse(&p[34..34+n])?,
+                    (p.len()>34+n).then(||Zeroizing::new(p[34+n..].to_vec())))
+            }
+            37 if p.len()>48=>Op::PortableEditCommit(reference(&p[..32])?,id(&p[32..48])?,
+                crate::portable_edit::Edit::parse(&p[48..])?),
+            38 if (32..=1056).contains(&p.len())=>Op::PortableUndo(reference(&p[..32])?,
+                (p.len()>32).then(||Zeroizing::new(p[32..].to_vec()))),
             _ => return Err(Error::Invalid),
         };
         Ok(Self { id: request, durable, expected, deadline, op })
@@ -242,7 +255,11 @@ fn previews_inner(values:Vec<(Summary,&Item)>,offset:usize,totp:bool,portable:bo
             Item::Card { title, .. } => (3, title, "", ""),
             Item::Identity { title, .. } => (4, title, "", ""),
             Item::Totp { title, account, issuer, .. } if totp => (5,title,account,issuer),
-            Item::Portable {entry} if portable=>(6,&entry.title,"",""),
+            Item::Portable {entry} if portable=>(
+                match crate::portable_local::category(entry){
+                    "login"=>6,"note"=>7,"card"=>8,"identity"=>9,"ssh"=>10,"bank"=>11,
+                    "driver_license"=>12,"passport"=>13,_=>return Err(Error::Invalid),
+                },&entry.title,"",""),
             _ => (0, "", "", ""),
         };
         b.push(kind);

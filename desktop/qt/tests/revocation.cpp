@@ -373,6 +373,13 @@ static void portablePreviewAdapter(){
   quint32 total=0;QList<Row> rows;
   REQUIRE(parsePreview(frame,false,0,total,rows,true,true)&&total==1&&rows.size()==1&&rows[0].kind==6&&rows[0].title=="Imported"&&rows[0].username.isEmpty()&&rows[0].origin.isEmpty());
   rows.clear();total=0;REQUIRE(!parsePreview(frame,false,0,total,rows,true,false)&&rows.isEmpty());
+  for(int kind=6;kind<=13;++kind){
+    rows.clear();total=0;frame[49]=char(kind);
+    // 8-byte page header + 41-byte exact summary precedes category.
+    REQUIRE(parsePreview(frame,false,0,total,rows,true,true)&&rows[0].kind==kind);
+  }
+  rows.clear();total=0;frame[49]=char(14);
+  REQUIRE(!parsePreview(frame,false,0,total,rows,true,true));
 }
 int main(int argc, char **argv) {
   QApplication app(argc, argv);

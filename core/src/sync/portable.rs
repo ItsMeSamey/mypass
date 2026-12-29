@@ -247,6 +247,37 @@ mod tests {
         let opened=Engine::unlock(&right,pass,Some(reader.id())).unwrap();assert!(opened.history().portable_records().unwrap().identical(&history));
     }
     #[test]
+    fn typed_peer_selected_edit_undo_preserves_original_fido_and_rejects_lineage_forgery(){
+        use crate::{history::View,portable_edit::Edit};
+        let dir=tempfile::tempdir().unwrap();let left=dir.path().join("left");let right=dir.path().join("right");
+        let pass=b"synthetic typed edit peer";let account="c".repeat(64);let a="a".repeat(64);let b="b".repeat(64);
+        let session=key(&account,pass).unwrap();let mut writer=Engine::create(&left,pass,[1;16],||Ok(())).unwrap();
+        let mut reader=Engine::create(&right,pass,[3;16],||Ok(())).unwrap();
+        let plan=rich_plan("original note",false);writer.import_portable(&left,&plan,||Ok(())).unwrap();
+        let root=writer.history().summaries(View::Live)[0].item;
+        let original=match writer.history().current_head(root,View::Live).unwrap(){Item::Portable{entry}=>entry.clone(),_=>panic!("wrong type")};
+        let changed=writer.edit_portable(&left,[4;16],root,&Edit::Field{kind:3,index:0,value:Some("new-password".into())},Some(&account),||Ok(())).unwrap().unwrap();
+        let undone=writer.undo_portable(&left,[5;16],changed.item,Some(&account),||Ok(())).unwrap().unwrap();
+        let projected=writer.history().portable_records().unwrap();assert_eq!(projected.count(),3);
+        let bytes=encode(&account,&a,writer.id(),&projected,&session).unwrap();
+        let wire=frame(&b,&[&a,&b],&[(&a,&bytes)]);
+        let committed=prepare(&account,&session,&reader,&mut wire.as_slice()).unwrap().commit(&right,&mut reader,||Ok(())).unwrap();
+        assert!(committed.acknowledge(&reader,1).unwrap().is_some());
+        let received=match reader.history().current_head(undone.item,View::Live).unwrap(){Item::Portable{entry}=>entry,_=>panic!("wrong type")};
+        let old=original.login.as_ref().unwrap();let new=received.login.as_ref().unwrap();
+        assert!(old.passkeys==new.passkeys);assert_eq!(old.password,new.password);
+        assert_eq!(received.password_history.len(),2);
+        let before=reader.snapshot();
+        let mut tamper=serde_json::to_value(&projected).unwrap();
+        tamper["revisions"][1]["record"]["item"]["portable"]["entry"]["source_account"]=serde_json::json!(vec![8u8;32]);
+        assert!(serde_json::from_value::<History>(tamper).is_err());
+        assert!(Arc::ptr_eq(&before,&reader.snapshot()));
+        let wire=frame(&b,&[&a,&b],&[(&a,&bytes)]);
+        let committed=prepare(&account,&session,&reader,&mut wire.as_slice()).unwrap().commit(&right,&mut reader,||Ok(())).unwrap();
+        committed.acknowledge(&reader,1).unwrap();
+        assert!(Arc::ptr_eq(&before,&reader.snapshot()));
+    }
+    #[test]
     fn competing_same_original_revision_refuses_all_mutation() {
         let dir=tempfile::tempdir().unwrap();let left=dir.path().join("left");let right=dir.path().join("right");
         let pass=b"synthetic peer conflict fixture";let account="c".repeat(64);let a="a".repeat(64);let b="b".repeat(64);

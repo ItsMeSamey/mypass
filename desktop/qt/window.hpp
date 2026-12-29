@@ -752,8 +752,13 @@ class Window final : public QWidget {
   QBoxLayout *passwordSlot{}, *codeSlot{};
   QLabel loginUser, loginSite, masked{"••••••••"};
   smallthingz::IconButton *copyUser=nullptr;
+  static int categoryIndex(int kind) {
+    if(kind<6)return kind;
+    if(kind<=9)return kind-5;
+    return kind-4;
+  }
   static QString typeSymbol(int kind) {
-    static const QStringList icons{"view-grid","dialog-password","document-properties","wallet","user-identity","clock"};
+    static const QStringList icons{"view-grid","dialog-password","document-properties","wallet","user-identity","clock","dialog-password","wallet","user-identity","document-properties"};
     return icons.value(kind,"document-properties");
   }
   QIcon glyph(const QString &name) const {
@@ -805,6 +810,7 @@ class Window final : public QWidget {
   quint8 portableKind=0;
   quint16 portableIndex=0;
   bool portableCopy=false;
+  QJsonObject portableEditSelector;
   int index() const {
     auto item = tree.currentItem();
     return item && !item->isHidden() ? item->data(0, Qt::UserRole).toInt() : -1;
@@ -824,7 +830,14 @@ class Window final : public QWidget {
     case 3: return "Card";
     case 4: return "Identity";
     case 5: return "Authenticator";
-    case 6: return "Imported entry";
+    case 6: return "Login";
+    case 7: return "Secure note";
+    case 8: return "Card";
+    case 9: return "Identity";
+    case 10: return "SSH key";
+    case 11: return "Bank account";
+    case 12: return "Driver licence";
+    case 13: return "Passport";
     default: return "Unsupported item";
     }
   }
@@ -867,7 +880,7 @@ class Window final : public QWidget {
     }
     const auto &r = rows.at(i);
     detailTitle.setText(r.title.isEmpty() ? kindName(r.kind) : r.title);
-    detailMark->setPixmap(glyph(typeSymbol(r.kind)).pixmap(26));
+    detailMark->setPixmap(glyph(typeSymbol(categoryIndex(r.kind))).pixmap(26));
     const bool login = r.kind == 1 && !r.conflict;
     auto slot = login ? passwordSlot : codeSlot;
     if (slot->indexOf(&revealed) < 0) {
@@ -918,7 +931,7 @@ class Window final : public QWidget {
       } else if(next==ReadIntent::View) showDetail();
       return;
     }
-    if(kind==6){
+    if(kind>=6){
       if(next==ReadIntent::View||next==ReadIntent::Edit){
         auto body=reference(rows.at(i).ref);body.append(char(0));
         request(MYPASS_PORTABLE_PREVIEW,std::move(body));
@@ -1063,12 +1076,76 @@ class Window final : public QWidget {
     if(accepted&&!text.isEmpty())proof=text.toUtf8();
     wipeText(text);return accepted&&!proof.isEmpty()&&proof.size()<=1024;
   }
+  void editPortableSelected(const QByteArray &bytes,Ref expected) {
+    if(!portableDialog||!portableDialog->isActiveWindow()||!selectedRef(expected)||
+       portableRef.id!=expected.id||portableRef.revision!=expected.revision||portableEditSelector.isEmpty())return;
+    const auto selector=std::exchange(portableEditSelector,QJsonObject{});
+    const auto body=QJsonDocument::fromJson(bytes).object(),v=body.value("view").toObject();
+    const auto encoded=body.value("grant").toString().toLatin1();
+    auto grant=QByteArray::fromBase64(encoded,QByteArray::Base64UrlEncoding|QByteArray::AbortOnBase64DecodingErrors);
+    if(body.size()!=2||v.size()!=9||grant.size()!=16||
+       grant.toBase64(QByteArray::Base64UrlEncoding|QByteArray::OmitTrailingEquals)!=encoded||
+       !v.value("label").isString()||!v.value("present").isBool()||!v.value("concealed").isBool())return;
+    const auto type=selector.value("type").toString();
+    const bool website=type=="website",custom=type=="custom",flag=type=="favorite";
+    const bool present=v.value("present").toBool(),concealed=v.value("concealed").toBool();
+    QDialog editor(portableDialog);editor.setWindowTitle(v.value("label").toString());
+    auto layout=new QFormLayout(&editor);
+    SecretLineEdit value{QString()};value.setEchoMode(concealed?QLineEdit::Password:QLineEdit::Normal);
+    QTextEdit multiline;multiline.setAcceptRichText(false);
+    const bool notes=type=="field"&&selector.value("kind").toInt()==1;
+    const auto initial=v.value("value").toString();
+    if(notes){multiline.setPlainText(initial);layout->addRow("Notes",&multiline);}
+    else if(!flag){value.setText(initial);layout->addRow("Value",&value);}
+    QCheckBox favorite("Favorite"),remove(custom||website?"Remove this field":"Clear this value"),keep("Keep current protected value");
+    if(flag){favorite.setChecked(v.value("flag").toBool());layout->addRow(&favorite);}
+    if(present&&type!="title"&&!flag)layout->addRow(&remove);
+    if(custom&&present&&concealed){keep.setChecked(true);layout->addRow(&keep);}
+    QLineEdit name;QComboBox mode,kind;
+    if(custom){name.setText(v.value("name").toString());kind.addItems({"Text","Hidden","Boolean"});
+      kind.setCurrentIndex(v.value("field_type").toInt(0));layout->addRow("Name",&name);layout->addRow("Type",&kind);}
+    if(website){mode.addItems({"Account default","Domain","Host","Starts with","Exact","Regular expression","Never"});
+      mode.setCurrentIndex(v.value("match_mode").isNull()?0:v.value("match_mode").toInt()+1);
+      if(v.value("default_match").isNull()&&mode.currentIndex()==0)mode.setCurrentIndex(4);
+      layout->addRow("Match",&mode);}
+    QDialogButtonBox buttons(QDialogButtonBox::Save|QDialogButtonBox::Cancel);
+    layout->addRow(&buttons);
+    auto refresh=[&]{const bool clear=remove.isChecked(),retaining=keep.isChecked()&&custom&&present&&concealed;
+      value.setEnabled(!clear&&!retaining);multiline.setEnabled(!clear);name.setEnabled(!clear);kind.setEnabled(!clear);mode.setEnabled(!clear);
+      buttons.button(QDialogButtonBox::Save)->setEnabled(flag||clear||retaining||!concealed||!value.text().isEmpty());};
+    connect(&remove,&QCheckBox::toggled,&editor,[&]{refresh();});connect(&keep,&QCheckBox::toggled,&editor,[&]{refresh();});
+    connect(&value,&QLineEdit::textChanged,&editor,[&]{refresh();});
+    connect(&buttons,&QDialogButtonBox::accepted,&editor,&QDialog::accept);
+    connect(&buttons,&QDialogButtonBox::rejected,&editor,&QDialog::reject);
+    connect(qApp,&QGuiApplication::applicationStateChanged,&editor,[&](Qt::ApplicationState state){if(state!=Qt::ApplicationActive)editor.reject();});
+    refresh();
+    const bool accepted=editor.exec()==QDialog::Accepted;
+    auto text=notes?multiline.toPlainText():value.text();multiline.clear();value.clear();
+    auto fieldName=name.text();name.clear();
+    if(!accepted||!portableDialog||!selectedRef(expected)||QApplication::activeModalWidget()!=portableDialog){wipeText(text);wipeText(fieldName);wipe(grant);return;}
+    QJsonObject change=selector;
+    if(flag)change["value"]=favorite.isChecked();
+    else if(website){
+      change["uri"]=remove.isChecked()?QJsonValue(QJsonValue::Null):QJsonValue(text);
+      change["match_mode"]=remove.isChecked()||mode.currentIndex()==0?QJsonValue(QJsonValue::Null):QJsonValue(mode.currentIndex()-1);
+    }else if(custom){
+      const bool clear=remove.isChecked(),retaining=keep.isChecked()&&present&&concealed&&!clear;
+      change["remove"]=clear;change["preserve_value"]=retaining;
+      change["name"]=clear?QJsonValue(QJsonValue::Null):QJsonValue(fieldName);
+      change["field_type"]=clear?QJsonValue(QJsonValue::Null):QJsonValue(kind.currentIndex());
+      change["value"]=clear||retaining?QJsonValue(QJsonValue::Null):QJsonValue(text);
+    }else change["value"]=remove.isChecked()?QJsonValue(QJsonValue::Null):QJsonValue(text);
+    Buffer payload;payload.bytes=reference(expected);payload.bytes.append(grant);
+    payload.bytes.append(QJsonDocument(change).toJson(QJsonDocument::Compact));
+    change={};wipeText(text);wipeText(fieldName);wipe(grant);
+    request(MYPASS_PORTABLE_EDIT_COMMIT,std::move(payload.bytes));portableDialog->accept();
+  }
   void openPortable(const QByteArray &bytes,Ref expected) {
     if(!selectedRef(expected)||!isActiveWindow())return;
     QJsonParseError error;const auto doc=QJsonDocument::fromJson(bytes,&error);
     const auto object=doc.object();
     const auto fields=object.value("fields").toArray(),keys=object.value("passkeys").toArray();
-    if(error.error!=QJsonParseError::NoError||object.size()!=10||!object.value("title").isString()||
+    if(error.error!=QJsonParseError::NoError||object.size()!=11||!object.value("title").isString()||
        !object.value("category").isString()||!object.value("reprompt").isBool()||
        !object.value("totp").isBool()||!object.value("totp_present").isBool()||!object.value("fields").isArray()||!object.value("passkeys").isArray()||
        fields.size()>4096||keys.size()>64)return;
@@ -1099,6 +1176,15 @@ class Window final : public QWidget {
       auto item=new QTreeWidgetItem(list,{"Passkey · "+key.value("rp_id").toString()});
       item->setData(0,Qt::UserRole,0);item->setDisabled(true);
     }
+    const auto editors=object.value("editors").toArray();
+    if(!object.value("editors").isArray()||editors.size()>4096)valid=false;
+    auto editChoice=new QComboBox(&dialog);
+    for(const auto &row:editors){const auto f=row.toObject(),selector=f.value("selector").toObject();
+      if(f.size()!=2||!f.value("label").isString()||selector.isEmpty()||!selector.value("type").isString()){valid=false;break;}
+      QString label=f.value("label").toString();
+      if(selector.contains("index")&&(selector.value("type").toString()=="website"||selector.value("type").toString()=="custom"))
+        label+=QString(" · %1").arg(selector.value("index").toInt()+1);
+      editChoice->addItem(label,QVariant::fromValue(selector));}
     if(!valid){portableDialog.clear();setVaultEditor(nullptr);return;}
     layout->addWidget(list,1);
     auto value=new QLabel("••••••••",&dialog);value->setTextFormat(Qt::PlainText);value->setWordWrap(true);
@@ -1126,12 +1212,33 @@ class Window final : public QWidget {
     };
     connect(show,&QPushButton::clicked,&dialog,[&]{access(false);});
     connect(copyField,&QPushButton::clicked,&dialog,[&]{access(true);});
+    auto edits=new QHBoxLayout;auto editField=new QPushButton(&dialog),undoField=new QPushButton(&dialog);
+    symbol(*editField,"document-edit","Edit selected field");symbol(*undoField,"edit-undo","Undo previous edit");
+    edits->addWidget(editChoice,1);edits->addWidget(editField);edits->addWidget(undoField);layout->addLayout(edits);
+    connect(editField,&QPushButton::clicked,&dialog,[&,expected]{
+      if(!dialog.isActiveWindow()||busy||!selectedRef(expected)||editChoice->currentIndex()<0)return;
+      Buffer proof;if(reprompt&&!portableReauth(proof.bytes))return;
+      if(!selectedRef(expected)||QApplication::activeModalWidget()!=&dialog)return;
+      portableEditSelector=editChoice->currentData().value<QJsonObject>();
+      const auto encoded=QJsonDocument(portableEditSelector).toJson(QJsonDocument::Compact);
+      if(encoded.isEmpty()||encoded.size()>256)return;
+      auto body=reference(expected);char size[2];qToLittleEndian<quint16>(quint16(encoded.size()),size);
+      body.append(size,2).append(encoded).append(proof.bytes);
+      request(MYPASS_PORTABLE_EDIT_PREPARE,std::move(body));
+    });
+    connect(undoField,&QPushButton::clicked,&dialog,[&,expected]{
+      if(!dialog.isActiveWindow()||busy||!selectedRef(expected))return;
+      if(QMessageBox::question(&dialog,"Undo edit","Restore the previous revision?")!=QMessageBox::Yes)return;
+      Buffer proof;if(reprompt&&!portableReauth(proof.bytes))return;
+      if(!selectedRef(expected)||QApplication::activeModalWidget()!=&dialog)return;
+      auto body=reference(expected);body.append(proof.bytes);request(MYPASS_PORTABLE_UNDO,std::move(body));dialog.accept();
+    });
     connect(qApp,&QGuiApplication::applicationStateChanged,&dialog,[&](Qt::ApplicationState state){
       if(state!=Qt::ApplicationActive){hideReveal();dialog.reject();}
     });
     QShortcut lockEditor(QKeySequence("Ctrl+L"),&dialog);connect(&lockEditor,&QShortcut::activated,this,[this]{seal();});
     if(list->topLevelItemCount())list->setCurrentItem(list->topLevelItem(0));else select();
-    dialog.resize(460,360);dialog.exec();hideReveal();portableValue.clear();portableDialog.clear();portableRef={};
+    dialog.resize(460,360);dialog.exec();hideReveal();portableValue.clear();portableDialog.clear();portableRef={};portableEditSelector={};
     setVaultEditor(nullptr);
   }
 
@@ -1229,7 +1336,7 @@ class Window final : public QWidget {
     addIdentity.setEnabled(ready && !trash);
     addTotp.setEnabled(ready && !trash);
     const auto kind = selected ? rows.at(i).kind : 0;
-    edit.setEnabled(ready && !trash && selected && kind && kind!=5 && kind!=6);
+    edit.setEnabled(ready && !trash && selected && kind && kind!=5);
     view.setEnabled(ready && !trash && selected && kind && kind!=5);
     reveal.setEnabled(ready && !trash && selected && kind == 1);
     copy.setEnabled(reveal.isEnabled());
@@ -1237,8 +1344,8 @@ class Window final : public QWidget {
     for(auto *b:{&showCode,&copyCode,&replaceSeed}) {
       b->setVisible(authenticator); b->setEnabled(ready&&authenticator);
     }
-    edit.setVisible(selected && !authenticator && !trash && kind!=6);
-    view.setVisible(selected && !authenticator && !trash && (kind==2||kind==6));
+    edit.setVisible(selected && !authenticator && !trash);
+    view.setVisible(selected && !authenticator && !trash && (kind==2||kind>=6));
     updateSupplemental(kind,selected,ready);
     copyUser->setEnabled(ready && kind==1 && !trash && !rows.at(i).username.isEmpty());
     for(auto *b:{&reveal,&copy}) b->setVisible(selected && kind == 1 && !trash);
@@ -1266,7 +1373,7 @@ class Window final : public QWidget {
                          r.username.contains(query, Qt::CaseInsensitive) ||
                          r.origin.contains(query, Qt::CaseInsensitive) ||
                          (r.kind == 0 && kindName(0).contains(query, Qt::CaseInsensitive));
-      it->setHidden(!match || (kinds.currentIndex() > 0 && r.kind != kinds.currentIndex()));
+      it->setHidden(!match || (kinds.currentIndex() > 0 && categoryIndex(r.kind) != kinds.currentIndex()));
       if (restore != Id{} && r.ref.id == restore && !r.conflict && !it->isHidden())
         restoreItem = it;
 
@@ -1303,7 +1410,7 @@ class Window final : public QWidget {
           &tree, {r.title.isEmpty() ? kindName(r.kind) : r.title,
                   r.conflict ? "Conflict" : kindName(r.kind), r.username});
       item->setData(0, Qt::UserRole, i);
-      item->setIcon(0,glyph(typeSymbol(r.kind)));
+      item->setIcon(0,glyph(typeSymbol(categoryIndex(r.kind))));
       QString subtitle = r.conflict ? QString("Conflict") : !r.username.isEmpty() ? r.username :
                          !r.origin.isEmpty() ? r.origin : kindName(r.kind);
       if (r.kind == 1 && !r.conflict && !r.username.isEmpty() && !r.origin.isEmpty()) {
@@ -1940,6 +2047,13 @@ class Window final : public QWidget {
       if(portableValue)portableValue->setText(a.status==MYPASS_AUTHENTICATION?"Verification failed":"Unavailable");
       return;
     }
+    if((op==MYPASS_PORTABLE_EDIT_PREPARE||op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO)&&
+       (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_INVALID||
+       a.status==MYPASS_MISSING||a.status==MYPASS_TOO_LARGE||a.status==MYPASS_CLOCK||a.status==MYPASS_CANCELED)){
+      wipe(a.payload.bytes);busy=false;portableEditSelector={};controls();
+      status.setText(a.status==MYPASS_AUTHENTICATION?"Verification failed":"Edit not applied");
+      if(portableValue)portableValue->setText(status.text());return;
+    }
     if((op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT)&&
        (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_MISSING||
         a.status==MYPASS_STALE_ITEM||a.status==MYPASS_CANCELED||a.status==MYPASS_TOO_LATE||a.status==MYPASS_INVALID)){
@@ -1969,7 +2083,7 @@ class Window final : public QWidget {
                                  op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
                                  op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH ||
                                  op==MYPASS_PREVIEW_PORTABLE_LIVE||op==MYPASS_PREVIEW_PORTABLE_TRASH||
-                                 op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
+                                 op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_EDIT_PREPARE||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
                                  op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED;
     if (expiringSuccess && mypass_local_v2_now_ms() >= a.deadline) {
       wipe(a.payload.bytes);
@@ -2051,6 +2165,13 @@ class Window final : public QWidget {
       if(selectedRef(expected))openPortable(b,expected);
       wipe(a.payload.bytes);return;
     }
+    case MYPASS_PORTABLE_EDIT_PREPARE:{
+      const Ref expected{a.readItem,a.readRevision};controls();editPortableSelected(b,expected);wipe(a.payload.bytes);return;
+    }
+    case MYPASS_PORTABLE_EDIT_COMMIT:
+    case MYPASS_PORTABLE_UNDO:
+      if(a.status==MYPASS_COMMITTED&&!linked.isEmpty())return exchange();
+      return reload();
     case MYPASS_PORTABLE_FIELD:
     case MYPASS_PORTABLE_TOTP:{
       const Ref expected{a.readItem,a.readRevision};controls();
@@ -2625,7 +2746,9 @@ class Window final : public QWidget {
           expectedOrigin = {};
         return result;
       }
-      if (result.status != MYPASS_COMMITTED ||
+      const bool noChange=(op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO)&&
+          result.status==MYPASS_OK&&result.payload.bytes.isEmpty();
+      if ((!noChange&&result.status != MYPASS_COMMITTED) ||
           (op != MYPASS_CREATE && !directory->confirmed(reserved))) {
         pending = reserved;
         result.definitelyNotCommitted = false;
@@ -2863,7 +2986,7 @@ private:
     tabs.addTab(glyph("view-grid"),"All items");
     tabs.addTab(glyph("edit-delete"),"Trash");
     tabs.setShape(QTabBar::RoundedNorth);
-    kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities", "Authenticators", "Imported"});
+    kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities", "Authenticators", "SSH keys", "Bank accounts", "Driver licences", "Passports"});
     kinds.setObjectName("types");
     tree.setHeaderLabels({"Item", "Type", "Username"});
     tree.setRootIsDecorated(false);

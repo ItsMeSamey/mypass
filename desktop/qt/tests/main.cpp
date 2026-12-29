@@ -399,7 +399,7 @@ inline bool priorMarkerWindowTest(const QString &root) {
 // Private standalone fixture only. It never uses the real user's data root,
 // runtime, session keyring or browser. Seed and verify are separate processes
 // around the actual unified foreground import command.
-static bool portableNativeFixture(bool verify,bool serve=false){
+static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=false){
   using namespace mp;
   auto fail=[](const char *stage){std::fprintf(stderr,"Portable native fixture stage failed: %s\n",stage);return false;};
   if(qgetenv("MYPASS_TEST_PORTABLE_NATIVE")!="1")return fail("fixture opt-in");
@@ -438,6 +438,77 @@ static bool portableNativeFixture(bool verify,bool serve=false){
     window->deactivate();return wait([&]{return window->canSwitch();})||fail("seed retirement");
   }
   if(tree->topLevelItemCount()!=2)return fail("imported and ordinary list count");
+  if(editOnly){
+    auto *types=window->findChild<QComboBox*>("types");auto *edit=window->findChild<QPushButton*>("edit");
+    if(!types||!edit)return fail("category/edit controls");
+    types->setCurrentIndex(1);if(tree->topLevelItem(0)->isHidden()||tree->topLevelItem(1)->isHidden())return fail("ordinary and imported login category");
+    auto select=[&](const QString &title){
+      for(int i=0;i<tree->topLevelItemCount();++i){auto row=tree->topLevelItem(i);
+        if(row->text(0)==title){tree->setCurrentItem(row);return row->text(1)=="Login";}}
+      return false;
+    };
+    auto contents=[&]{QFile f(QString::fromUtf8(vaultPath));return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray();};
+    const auto before=contents();struct stat beforeStat{},afterStat{};
+    if(before.isEmpty()||stat(vaultPath.constData(),&beforeStat))return fail("owned ciphertext receipt");
+    auto perform=[&](const QString &title,const QString &replacement,bool undo){
+      if(!select(title)||!edit->isEnabled())return false;
+      int phase=0;bool malformed=false;QTimer poll,timeout;timeout.setSingleShot(true);
+      auto reject=[&]{
+        std::fprintf(stderr,"Portable edit fixture timed out/rejected at phase %d\n",phase);
+        malformed=true;poll.stop();
+        // Only dialogs in this private synthetic VaultShell are retired.
+        while(auto d=qobject_cast<QDialog*>(QApplication::activeModalWidget())){
+          if(!shell.isAncestorOf(d))break;
+          d->reject();
+          if(QApplication::activeModalWidget()==d)break;
+        }
+        for(auto *d:shell.findChildren<QDialog*>())if(d->isVisible())d->reject();
+      };
+      auto queuedClick=[](QAbstractButton *button,QWidget *parent=nullptr){
+        QPointer<QWidget> restore=parent;
+        QTimer::singleShot(0,button,[button,restore]{button->click();if(restore)QApplication::setActiveWindow(restore);});
+      };
+      QObject::connect(&timeout,&QTimer::timeout,window,reject);timeout.start(15000);
+      QObject::connect(&poll,&QTimer::timeout,window,[&]{
+        auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+        if(phase==0&&dialog->windowTitle()==title){
+          auto combo=dialog->findChild<QComboBox*>();QPushButton *action=nullptr;
+          for(auto *button:dialog->findChildren<QPushButton*>())if(button->accessibleName()==(undo?"Undo previous edit":"Edit selected field"))action=button;
+          if(!combo||!action||combo->findText("Title")<0){reject();return;}
+          combo->setCurrentIndex(combo->findText("Title"));phase=undo?1:2;std::fprintf(stderr,"Portable edit fixture detail selected\n");queuedClick(action);return;
+        }
+        if(phase==1&&undo&&dialog->windowTitle()=="Undo edit"){
+          auto *box=qobject_cast<QMessageBox*>(dialog);if(!box||!box->button(QMessageBox::Yes)){reject();return;}
+          phase=2;std::fprintf(stderr,"Portable edit fixture undo confirmed\n");queuedClick(box->button(QMessageBox::Yes));return;
+        }
+        if(phase==2&&dialog->windowTitle()=="Verify password"){
+          auto *input=dialog->findChild<QLineEdit*>();auto *buttons=dialog->findChild<QDialogButtonBox*>();
+          if(!input||!buttons||!buttons->button(QDialogButtonBox::Ok)){reject();return;}
+          input->setText("synthetic-native-import-password");auto *parent=dialog->parentWidget();
+          phase=undo?4:3;std::fprintf(stderr,"Portable edit fixture reprompt supplied\n");queuedClick(buttons->button(QDialogButtonBox::Ok),parent);return;
+        }
+        if(phase==3&&!undo&&dialog->windowTitle()=="Title"){
+          auto *input=dialog->findChild<QLineEdit*>();auto *buttons=dialog->findChild<QDialogButtonBox*>();
+          if(!input||!buttons||!buttons->button(QDialogButtonBox::Save)||input->text()!=title){reject();return;}
+          input->setText(replacement);auto *parent=dialog->parentWidget();phase=4;
+          std::fprintf(stderr,"Portable edit fixture editor save\n");queuedClick(buttons->button(QDialogButtonBox::Save),parent);return;
+        }
+      });
+      QApplication::setActiveWindow(&shell);poll.start(20);edit->click();
+      const bool complete=wait([&]{return malformed||(phase==4&&window->settled()&&!QApplication::activeModalWidget());},16000);
+      poll.stop();timeout.stop();std::fprintf(stderr,"Portable edit fixture completion phase=%d complete=%d malformed=%d\n",phase,int(complete),int(malformed));return complete&&!malformed&&phase==4&&select(replacement);
+    };
+    const QString title="imported",changed="imported edited";
+    if(!perform(title,title,false))return fail("native no-op modal");
+    if(contents()!=before||stat(vaultPath.constData(),&afterStat)||beforeStat.st_ino!=afterStat.st_ino||
+       beforeStat.st_mtim.tv_sec!=afterStat.st_mtim.tv_sec||beforeStat.st_mtim.tv_nsec!=afterStat.st_mtim.tv_nsec)return fail("native no-op wrote vault");
+    if(!perform(title,changed,false)||contents()==before)return fail("native committed title");
+    const auto revision=contents();
+    if(!perform(changed,title,true)||contents()==revision||contents()==before)return fail("native append-only undo");
+    if(QFileInfo::exists(QString::fromUtf8(vaultPath).section('/',0,-2)+"/pending"))return fail("native receipt sidecar not retired");
+    std::fprintf(stderr,"PASS portable native category, original reprompt, exact no-op inode/bytes, committed edit and append-only undo\n");
+    window->deactivate();return wait([&]{return window->canSwitch();});
+  }
   if(serve){
     BrowserServer browser(shell);PasskeyServer passkeys(shell);
     QTimer poll;int approved=0;QObject::connect(&poll,&QTimer::timeout,window,[&]{
@@ -518,9 +589,9 @@ int main(int argc, char **argv) {
   if (app.platformName() != "offscreen")
     return 2;
   smallthingz::DesktopUi uiTheme(app);
-  if(app.arguments().contains("--portable-seed")||app.arguments().contains("--portable-verify")||app.arguments().contains("--portable-serve")){
-    const bool serve=app.arguments().contains("--portable-serve");
-    const bool ok=portableNativeFixture(serve||app.arguments().contains("--portable-verify"),serve);
+  if(app.arguments().contains("--portable-seed")||app.arguments().contains("--portable-verify")||app.arguments().contains("--portable-serve")||app.arguments().contains("--portable-edit-only")){
+    const bool serve=app.arguments().contains("--portable-serve"),editOnly=app.arguments().contains("--portable-edit-only");
+    const bool ok=portableNativeFixture(serve||editOnly||app.arguments().contains("--portable-verify"),serve,editOnly);
     std::fprintf(stderr,"MYPASS private portable native fixture: %s\n",ok?"PASS":"FAIL");return ok?0:1;
   }
   QTemporaryDir temp(QDir::tempPath() + "/mypass-qt-XXXXXX");
