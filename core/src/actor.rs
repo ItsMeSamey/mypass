@@ -325,6 +325,33 @@ impl Worker<'_> {
                         }
                         wire::local_copy(engine.history().reveal(item)?)?
                     }
+                    Op::SupplementalField(item,kind,field) => {
+                        let Some(selected)=engine.history().current_head(item,crate::history::View::Live)
+                            .filter(|selected|kind.matches(selected)) else { return stale_item(engine,self.path); };
+                        crate::supplemental::with_field(selected,field,|value|wire::supplemental_copy(&[value]))?
+                    }
+                    Op::SupplementalPreview(item,kind) => {
+                        let Some(selected)=engine.history().current_head(item,crate::history::View::Live)
+                            .filter(|selected|kind.matches(selected)) else { return stale_item(engine,self.path); };
+                        wire::supplemental_copy(&[crate::supplemental::EditFields::from_item(selected)?])?
+                    }
+                    Op::SupplementalEdit(base,mut edit) => {
+                        use crate::history::Change;
+                        // Like separately typed TOTP, never resubmit a
+                        // secret-bearing durable request or compare its raw
+                        // fields with a previous revision. Reconcile by the
+                        // existing authenticated nonsecret receipt instead.
+                        if engine.known_request(r.durable) {
+                            crate::storage::confirm(self.path,&engine.snapshot())?;
+                            return Err(Error::Conflict);
+                        }
+                        let change=if let Some(base)=base {
+                            let Some(prior)=engine.history().current_head(base,crate::history::View::Live)
+                                .filter(|prior|edit.kind().matches(prior)) else {return stale_item(engine,self.path);};
+                            Change::Replace(base,edit.materialize(Some(prior))?)
+                        } else {Change::Insert(edit.materialize(None)?)};
+                        wire::receipt(Some(engine.change(self.path,r.durable,change,fence)?))
+                    }
                     Op::TotpCode(item) => {
                         if engine.history().current_head(item,crate::history::View::Live).is_none() {
                             return stale_item(engine,self.path);
@@ -382,8 +409,8 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let id = r.id;
         let deadline = r.deadline;
         let skip = s.canceled || r.expected != s.session || deadline <= wire::now();
-        let needs_snapshot = matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_));
-        let disclosure = matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_));
+        let needs_snapshot = matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..));
+        let disclosure = matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..));
         drop(s);
         let result = if skip { Err(Error::Canceled) } else {
             w.execute(r, || shared.fence(generation,deadline), || {
@@ -615,6 +642,115 @@ mod normal_item_selection_tests {
     }
     fn worker(path:&Path,e:Engine)->Worker<'_> {
         Worker{path,bound:Some(e.id()),engine:Some(e),#[cfg(target_os="linux")] sync:None}
+    }
+    fn supplemental_card(title:&str)->Item {
+        Item::Card{title:title.into(),holder:"Synthetic Holder".into(),number:"0000000012345678".into(),
+            expiry_month:12,expiry_year:2030,cvv:"913".into()}
+    }
+    fn supplemental_identity()->Item {
+        Item::Identity{title:"Owned identity".into(),name:"Synthetic identity".into(),email:"owned@example.test".into(),
+            phone:"0001".into(),address:"Synthetic line one\nSynthetic line two".into()}
+    }
+    fn local_target(item:ItemRef,kind:u8,field:Option<u8>)->Vec<u8> {
+        let mut body=reference(item);body.push(kind);if let Some(field)=field{body.push(field);}body
+    }
+    #[test]
+    fn desktop_typed_supplemental_current_only_and_never_copies_other_fields() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("owned");
+        let mut e=Engine::create(&path,PASS,[2;16],||Ok(())).unwrap();
+        let first=e.change(&path,[3;16],Change::Insert(supplemental_card("Prior card")),||Ok(())).unwrap().item;
+        let card=e.change(&path,[4;16],Change::Replace(first,supplemental_card("Current card")),||Ok(())).unwrap().item;
+        let identity=e.change(&path,[5;16],Change::Insert(supplemental_identity()),||Ok(())).unwrap().item;
+        let old_identity=e.change(&path,[6;16],Change::Insert(supplemental_identity()),||Ok(())).unwrap().item;
+        let tomb=e.change(&path,[7;16],Change::Delete(old_identity),||Ok(())).unwrap().item;
+        drop(e);
+        let (client,locked)=Client::open(path.clone()).unwrap();
+        let auth=call(&client,request(locked,10,2,[0;16],PASS),0);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let before=std::fs::read(&path).unwrap();let inode=stat(&path);
+        // Explicit old compatibility path returns generic card data. New
+        // ordinary selected field/preview must not reproduce that exposure.
+        let legacy=call(&client,request(session,11,5,[0;16],&reference(card)),0);
+        assert!(legacy[36..].windows(16).any(|s|s==b"0000000012345678"));
+        assert!(legacy[36..].windows(3).any(|s|s==b"913"));
+        let pan=call(&client,request(session,12,22,[0;16],&local_target(card,3,Some(2))),0);
+        assert_eq!(&pan[36..],br#"[{"field":"number","value":"0000000012345678"}]"#);
+        let cvv=call(&client,request(session,13,22,[0;16],&local_target(card,3,Some(4))),0);
+        assert_eq!(&cvv[36..],br#"[{"field":"cvv","value":"913"}]"#);
+        let expiry=call(&client,request(session,14,22,[0;16],&local_target(card,3,Some(3))),0);
+        assert_eq!(&expiry[36..],br#"[{"field":"expiry","value":"12/2030"}]"#);
+        let preview=call(&client,request(session,15,23,[0;16],&local_target(card,3,None)),0);
+        assert_eq!(&preview[36..],br#"[{"kind":"card","title":"Current card","holder":"Synthetic Holder","expiry_month":12,"expiry_year":2030,"last_four":"5678","has_cvv":true}]"#);
+        let address=call(&client,request(session,16,22,[0;16],&local_target(identity,4,Some(8))),0);
+        assert_eq!(&address[36..],br#"[{"field":"address","value":"Synthetic line one\nSynthetic line two"}]"#);
+        for (n,opcode,target) in [
+            (17,22,local_target(first,3,Some(2))), (18,23,local_target(first,3,None)),
+            (19,22,local_target(tomb,4,Some(8))), (20,23,local_target(tomb,4,None)),
+            (21,22,local_target(identity,3,Some(2))), (22,23,local_target(card,4,None))] {
+            let error=call(&client,request(session,n,opcode,[0;16],&target),STALE);
+            assert_eq!(error.len(),36);assert!(error[20..].iter().all(|x|*x==0));
+        }
+        unchanged(&path,&before,inode);
+        // Refusal leaves the current original actor usable for a deliberate new read.
+        let again=call(&client,request(session,23,22,[0;16],&local_target(identity,4,Some(6))),0);
+        assert_eq!(&again[36..],br#"[{"field":"email","value":"owned@example.test"}]"#);
+        unchanged(&path,&before,inode);client.close().unwrap();
+    }
+    #[test]
+    fn desktop_typed_supplemental_keep_clear_and_reconcile_no_resubmit() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("owned");
+        let mut e=Engine::create(&path,PASS,[2;16],||Ok(())).unwrap();
+        let card=e.change(&path,[3;16],Change::Insert(supplemental_card("Prior card")),||Ok(())).unwrap().item;
+        drop(e);
+        let (client,locked)=Client::open(path.clone()).unwrap();
+        let auth=call(&client,request(locked,10,2,[0;16],PASS),0);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let prior=std::fs::read(&path).unwrap();let prior_inode=stat(&path);
+        let body=br#"{"card":{"title":"Renamed card","holder":"Synthetic Holder","number":"keep","expiry_month":12,"expiry_year":2030,"cvv":"clear"}}"#;
+        // Keep cannot construct a new card without a prior current item.
+        let invalid=call(&client,request(session,11,24,[41;16],body),Error::Invalid as i32);
+        assert_eq!(invalid.len(),36);unchanged(&path,&prior,prior_inode);
+        let mut edit=reference(card);edit.extend(body);
+        let success=call(&client,request(session,12,25,[42;16],&edit),2);
+        let current=ItemRef{id:success[52..68].try_into().unwrap(),revision:success[68..84].try_into().unwrap()};
+        assert_eq!(current.id,card.id);assert_ne!(current.revision,card.revision);
+        let after=std::fs::read(&path).unwrap();let after_inode=stat(&path);
+        let pan=call(&client,request(session,13,22,[0;16],&local_target(current,3,Some(2))),0);
+        assert_eq!(&pan[36..],br#"[{"field":"number","value":"0000000012345678"}]"#);
+        let cvv=call(&client,request(session,14,22,[0;16],&local_target(current,3,Some(4))),0);
+        assert_eq!(&cvv[36..],br#"[{"field":"cvv","value":""}]"#);
+        let stale=call(&client,request(session,15,25,[43;16],&edit),STALE);assert_eq!(stale.len(),36);
+        unchanged(&path,&after,after_inode);
+        // Exact duplicate and conflicting payload alike are never materialized.
+        // The original durable ID is the only nonsecret reconciliation basis.
+        let duplicate=call(&client,request(session,16,25,[42;16],&edit),Error::Conflict as i32);
+        assert_eq!(duplicate.len(),36);unchanged(&path,&after,after_inode);
+        let auth=call(&client,request(session,17,2,[0;16],PASS),0);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let receipt=call(&client,request(session,18,10,[0;16],&[42;16]),0);
+        assert_eq!(&receipt[36..],&success[36..]);unchanged(&path,&after,after_inode);
+        let conflict=call(&client,request(session,19,24,[42;16],body),Error::Conflict as i32);
+        assert_eq!(conflict.len(),36);unchanged(&path,&after,after_inode);
+        client.close().unwrap();
+    }
+    #[test]
+    fn desktop_typed_supplemental_ready_copy_rechecks_external_storage() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("owned");
+        let mut e=Engine::create(&path,PASS,[2;16],||Ok(())).unwrap();
+        let card=e.change(&path,[3;16],Change::Insert(supplemental_card("Prior")),||Ok(())).unwrap().item;
+        drop(e);
+        let (client,locked)=Client::open(path.clone()).unwrap();
+        let auth=call(&client,request(locked,10,2,[0;16],PASS),0);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let r=request(session,11,22,[0;16],&local_target(card,3,Some(2)));let id=r.id;
+        client.submit(r).unwrap();let start=Instant::now();
+        let (lease,len)=loop {if let Some(reply)=client.poll(session,id,[61;16]).unwrap(){break reply;}
+            assert!(start.elapsed()<Duration::from_secs(125));thread::sleep(Duration::from_millis(1));};
+        let mut other=Engine::unlock(&path,PASS,None).unwrap();
+        other.change(&path,[4;16],Change::Replace(card,supplemental_card("Successor")),||Ok(())).unwrap();
+        let after=other.snapshot();let inode=stat(&path);
+        assert_eq!(client.copy(lease,len,|_|panic!("stale typed disclosure")),Err(Error::Conflict));
+        unchanged(&path,&after,inode);client.close().unwrap();
     }
     #[test]
     fn desktop_normal_read_of_conflicted_live_sibling_is_stale() {

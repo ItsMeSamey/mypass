@@ -20,7 +20,9 @@ enum mypass_local_op {
     /* Linux centeral builds only. Unlock with account (64 lowercase hex),
        creation receipt (16 raw bytes), password (1..1024 bytes).
        Exchange repeats the account and returns OK or COMMITTED after a merge. */
-    MYPASS_UNLOCK_LINKED, MYPASS_EXCHANGE
+    MYPASS_UNLOCK_LINKED, MYPASS_EXCHANGE,
+    MYPASS_SUPPLEMENTAL_FIELD, MYPASS_SUPPLEMENTAL_EDIT_PREVIEW,
+    MYPASS_INSERT_SUPPLEMENTAL, MYPASS_REPLACE_SUPPLEMENTAL
 };
 enum mypass_local_status {
     MYPASS_OK = 0, MYPASS_PENDING = 1, MYPASS_COMMITTED = 2,
@@ -43,7 +45,7 @@ extern "C" {
  * Request header (59 bytes, no padding): LE u16 major 2, admission ID16,
  * expected session16, LE u64 deadline ms, opcode u8, durable operation ID16,
  * then payload. The operation ID must be nonzero and distinct from admission
- * for opcodes 1, 6, 7, 8, 9, 12, 16 and 17; all zero for every other opcode.
+ * for opcodes 1, 6, 7, 8, 9, 12, 16, 17, 24 and 25; all zero otherwise.
  * TOTP code (15): exact item and revision IDs32; payload reply only LE u64
  * step start and end Unix seconds, digit count u8, ASCII digits. The core
  * checks wall-clock step validity on copy. Check expiry again before display.
@@ -54,6 +56,19 @@ extern "C" {
  * to any existing seed: reconcile by nonsecret receipt instead.
  * Preview 18/19 opts into kind5 metadata (title, account, issuer); legacy
  * preview 13/14 remains compatible and does not expose that metadata.
+ * Typed supplemental read 22: exact item/revision IDs32, kind u8 (3 card,
+ * 4 identity), field u8 (1 holder/2 PAN/3 expiry/4 CVV, or 5 name/6 email/
+ * 7 phone/8 address). Reply is one JSON element {field,value}, selected only.
+ * Typed edit preview 23: exact IDs32 and kind u8; one JSON element with kind
+ * plus editable metadata, card last_four/has_cvv only (never PAN/CVV prefill).
+ * Both use zero durable ID, current live nonconflicted head and normal
+ * snapshot/owner/deadline copy fences. No old opcode changes.
+ * Typed supplemental mutation 24/25: externally tagged strict Card/Identity
+ * JSON as in mobile; 25 prepends exact item/revision IDs32. Card number uses
+ * explicit "keep" or {"set":{"value":...}}; CVV additionally "clear".
+ * Keep requires the exact current live item of the same kind. Known durable
+ * ID is never re-submitted or compared to an old secret; reconcile by its
+ * authenticated receipt (10). No changes to old generic mutation behavior.
  * Each session allows 4096 single-use admission IDs. Poll and cancel with
  * the same expected session token and admission ID used for submit.
  * Poll without a matching request returns MYPASS_MISSING. A successful poll

@@ -67,7 +67,9 @@ struct Buffer {
 inline bool itemTargetOperation(int op) {
   return op == MYPASS_READ_LOCAL || op == MYPASS_TOTP_CODE ||
          op == MYPASS_REPLACE || op == MYPASS_DELETE ||
-         op == MYPASS_RESTORE || op == MYPASS_REPLACE_TOTP;
+         op == MYPASS_RESTORE || op == MYPASS_REPLACE_TOTP ||
+         op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
+         op == MYPASS_REPLACE_SUPPLEMENTAL;
 }
 struct Answer {
   int status = MYPASS_INVALID;
@@ -75,6 +77,7 @@ struct Answer {
   bool definitelyNotCommitted = false;
   Id durable{}, target{}, queried{}, readItem{}, readRevision{}, verifiedOrigin{};
   quint64 deadline = 0;
+  quint8 supplementalKind=0, supplementalField=0;
   // TOTP only: anchor at successful native disclosure, not queued UI receipt.
   qint64 totpWallAtCopy = -1, totpBootAtCopy = -1;
   Buffer payload;
@@ -262,6 +265,8 @@ public:
     case MYPASS_REPLACE:
     case MYPASS_INSERT_TOTP:
     case MYPASS_REPLACE_TOTP:
+    case MYPASS_INSERT_SUPPLEMENTAL:
+    case MYPASS_REPLACE_SUPPLEMENTAL:
     case MYPASS_DELETE:
     case MYPASS_RESTORE:
       persistent = true;
@@ -277,6 +282,8 @@ public:
     case MYPASS_PREVIEW_TOTP_TRASH:
     case MYPASS_TOTP_CODE:
     case MYPASS_READ_LOCAL:
+    case MYPASS_SUPPLEMENTAL_FIELD:
+    case MYPASS_SUPPLEMENTAL_EDIT_PREVIEW:
     case MYPASS_RECONCILE:
       break;
     default:
@@ -299,7 +306,7 @@ public:
     if (!payload.isEmpty())
       std::memcpy(b + 59, payload.constData(), size_t(payload.size()));
     if (persistent && beforeWrite) {
-      const auto target = (op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP || op == MYPASS_DELETE ||
+      const auto target = (op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP || op == MYPASS_REPLACE_SUPPLEMENTAL || op == MYPASS_DELETE ||
                            op == MYPASS_RESTORE) &&
                                   payload.size() >= 32
                               ? readId(payload.constData())
@@ -366,7 +373,14 @@ public:
       a.readItem = readId(payload.constData());
       a.readRevision = readId(payload.constData() + 16);
     }
-    if ((op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP) &&
+    if ((op == MYPASS_SUPPLEMENTAL_FIELD && payload.size()==34) ||
+        (op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW && payload.size()==33)) {
+      a.readItem = readId(payload.constData());
+      a.readRevision = readId(payload.constData()+16);
+      a.supplementalKind=quint8(payload[32]);
+      if(op==MYPASS_SUPPLEMENTAL_FIELD) a.supplementalField=quint8(payload[33]);
+    }
+    if ((op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP || op==MYPASS_REPLACE_SUPPLEMENTAL) &&
         payload.size() >= 32)
       a.target = readId(payload.constData());
     a.deadline = p.deadline;
@@ -427,7 +441,8 @@ public:
     const bool disclosure = op == MYPASS_LIVE || op == MYPASS_TRASH ||
                             op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
                             op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH ||
-                            op == MYPASS_TOTP_CODE || op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE;
+                            op == MYPASS_TOTP_CODE || op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE ||
+                            op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW;
     // Rust Reply.deadline is nonzero only for promotion or successful
     // disclosure. Keep exact nonpromotion COMMITTED receipts after a clock
     // boundary; do not use a late promotion or display a late disclosure.
@@ -456,6 +471,7 @@ public:
       session = next;
     }
     if (op == MYPASS_INSERT || op == MYPASS_REPLACE || op == MYPASS_INSERT_TOTP ||
+        op == MYPASS_INSERT_SUPPLEMENTAL || op == MYPASS_REPLACE_SUPPLEMENTAL ||
         op == MYPASS_REPLACE_TOTP || op == MYPASS_DELETE ||
         op == MYPASS_RESTORE) {
       if (l.length != 85 || readId(b + 36) != p.durable ||

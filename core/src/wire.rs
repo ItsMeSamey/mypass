@@ -3,6 +3,7 @@ use crate::{Secret, Error, Id, Item, Result, model::WireItem,
 use std::{path::PathBuf, time::Instant, sync::OnceLock, io::Cursor};
 
 use zeroize::Zeroizing;
+use crate::supplemental::{Kind,Field,Edit};
 
 pub const MAX_REQUEST: usize = 512 * 1024;
 pub const MAX_REPLY: usize = MAX_REQUEST + 64;
@@ -18,6 +19,8 @@ pub enum Op {
     #[cfg(all(feature = "centeral",target_os = "linux"))]
     Exchange(String),
     TotpCode(ItemRef), EditTotp(Change), PreviewTotp(View, usize),
+    SupplementalField(ItemRef,Kind,Field), SupplementalPreview(ItemRef,Kind),
+    SupplementalEdit(Option<ItemRef>,Edit),
 }
 pub struct Request {
     pub id: Id, pub durable: Id, pub expected: Id, pub deadline: u64, pub op: Op,
@@ -93,7 +96,7 @@ impl Request {
         let request = id(&b[2..18])?;
         let expected = id(&b[18..34])?;
         let durable: Id = b[43..59].try_into().map_err(|_| Error::Invalid)?;
-        let persistent = matches!(b[42], 1 | 6..=9 | 12 | 16 | 17);
+        let persistent = matches!(b[42], 1 | 6..=9 | 12 | 16 | 17 | 24 | 25);
         if persistent != (durable != [0;16]) || durable == request {
             return Err(Error::Invalid);
         }
@@ -135,6 +138,14 @@ impl Request {
                 Op::Preview(if b[42] == 13 { View::Live } else { View::Trash }, offset)
             }
             15 => Op::TotpCode(reference(p)?),
+            22 if p.len()==34 => {
+                let kind=Kind::local_byte(p[32])?;
+                Op::SupplementalField(reference(&p[..32])?,kind,Field::local_byte(kind,p[33])?)
+            }
+            23 if p.len()==33 => Op::SupplementalPreview(reference(&p[..32])?,Kind::local_byte(p[32])?),
+            24 => Op::SupplementalEdit(None,serde_json::from_slice(p).map_err(|_|Error::Invalid)?),
+            25 if p.len()>32 => Op::SupplementalEdit(Some(reference(&p[..32])?),
+                serde_json::from_slice(&p[32..]).map_err(|_|Error::Invalid)?),
             16 => Op::EditTotp(Change::Insert(totp_item(p)?)),
             17 if p.len() > 32 => Op::EditTotp(Change::Replace(reference(&p[..32])?,totp_item(&p[32..])?)),
             18 | 19 if p.len() == 4 => {
@@ -204,6 +215,15 @@ pub fn receipt(r: Option<Receipt>) -> Secret {
     }
     b
 }
+// The largest validated typed identity projection is 5760 UTF-8 bytes,
+// at worst 6x JSON-escaped plus fixed keys. Avoid reallocating a secret buffer.
+pub fn supplemental_copy(value:&impl serde::Serialize)->Result<Secret> {
+    let mut b=Zeroizing::new(vec![0;36*1024]);
+    let mut cursor=Cursor::new(&mut b[..]);
+    serde_json::to_writer(&mut cursor,value).map_err(|_|Error::TooLarge)?;
+    let n=cursor.position() as usize;b.truncate(n);Ok(b)
+}
+
 pub fn local_copy(item: &Item) -> Result<Secret> {
     if matches!(item, Item::Totp {..} | Item::Passkey {..} | Item::Ssh {..}) {
         return Err(Error::Unavailable);
@@ -220,6 +240,31 @@ pub fn local_copy(item: &Item) -> Result<Secret> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn supplemental_frames_are_exact_and_reject_other_kind_or_durable_id() {
+        let mut frame=vec![1;59];frame[..2].copy_from_slice(&[2,0]);
+        frame[18..34].fill(2);frame[34..42].copy_from_slice(&(now()+10_000).to_le_bytes());frame[43..59].fill(0);
+        frame[42]=22;frame.extend([3;32]);frame.extend([3,2]);
+        assert!(matches!(Request::parse(&frame).unwrap().op,Op::SupplementalField(_,Kind::Card,Field::Number)));
+        frame[92]=6;assert!(Request::parse(&frame).is_err()); // card with identity email
+        frame[91]=4;assert!(matches!(Request::parse(&frame).unwrap().op,Op::SupplementalField(_,Kind::Identity,Field::Email)));
+        frame[91]=1;assert!(Request::parse(&frame).is_err()); // generic login kind
+        frame[91]=4;frame[43]=1;assert!(Request::parse(&frame).is_err());frame[43]=0;
+        frame[59..75].fill(0);assert!(Request::parse(&frame).is_err());frame[59..75].fill(3);
+        frame.push(0);assert!(Request::parse(&frame).is_err());frame.pop();
+        frame[42]=23;frame.pop();assert!(matches!(Request::parse(&frame).unwrap().op,Op::SupplementalPreview(_,Kind::Identity)));
+        frame.push(0);assert!(Request::parse(&frame).is_err());
+        frame.truncate(59);frame[42]=24;frame[43..59].fill(8);
+        let edit=br#"{"card":{"title":"Owned","holder":"","number":{"set":{"value":"00000001"}},"expiry_month":12,"expiry_year":2030,"cvv":"clear"}}"#;
+        frame.extend_from_slice(edit);
+        assert!(matches!(Request::parse(&frame).unwrap().op,Op::SupplementalEdit(None,_)));
+        frame[43..59].fill(0);assert!(Request::parse(&frame).is_err());frame[43..59].fill(8);
+        frame.push(b'x');assert!(Request::parse(&frame).is_err());frame.pop();
+        frame.truncate(59);frame[42]=25;frame.extend([3;32]);frame.extend_from_slice(edit);
+        assert!(matches!(Request::parse(&frame).unwrap().op,Op::SupplementalEdit(Some(_),_)));
+        frame[59..75].fill(0);assert!(Request::parse(&frame).is_err());frame[59..75].fill(3);
+        frame.truncate(91);frame.extend(br#"{"login":{"title":"Owned"}}"#);assert!(Request::parse(&frame).is_err());
+    }
     #[test]
     fn preview_frames_are_bounded_and_never_serialize_secret_fields() {
         let login = Item::Login {title:"Human title".into(), username:"User name".into(),

@@ -7,6 +7,7 @@ mod engine;
 mod wire;
 mod actor;
 mod totp;
+mod supplemental;
 pub mod mypass_local_v2;
 
 use model::Item;

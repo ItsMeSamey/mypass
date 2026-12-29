@@ -615,6 +615,13 @@ inline bool uiTest(Window &w) {
                        const std::function<bool(QDialog *)> &edit) {
     auto row = find(id);
     if (!row) return false;
+    // Offscreen after a previous modal, explicitly restore the ordinary
+    // Window's actual active state before invoking its foreground-only edit.
+    const bool previouslyActive=w.isActiveWindow();
+    QApplication::setActiveWindow(&w);
+    QCoreApplication::processEvents();
+    qInfo() << "supplemental edit focus" << previouslyActive << w.isActiveWindow();
+    if (!w.isActiveWindow()) return false;
     tree->setCurrentItem(row);
     bool edited = false;
     QTimer waiter;
@@ -634,6 +641,7 @@ inline bool uiTest(Window &w) {
     button("edit")->click();
     const bool settled = wait();
     waiter.stop();
+    qInfo() << "supplemental edit result" << settled << edited;
     return settled && edited;
   };
   CHECK(openExtra(cardId, "cardEditor", [&](QDialog *dialog) {
@@ -641,13 +649,46 @@ inline bool uiTest(Window &w) {
     auto number = dialog->findChild<QLineEdit *>("cardNumber");
     auto cvv = dialog->findChild<QLineEdit *>("cardCvv");
     auto actions = dialog->findChild<QDialogButtonBox *>();
-    if (!holder || !number || !cvv || !actions || holder->text() != "Fixture holder" ||
-        number->text() != "0000000000000000" || cvv->text() != "000" ||
+    auto nm=dialog->findChild<QComboBox *>("cardNumberMode"),cm=dialog->findChild<QComboBox *>("cardCvvMode");
+    if (!holder || !number || !cvv || !actions || !nm || !cm || holder->text() != "Fixture holder" ||
+        !number->text().isEmpty() || !cvv->text().isEmpty() || number->isVisible() || cvv->isVisible() ||
+        nm->currentIndex()!=0 || cm->currentIndex()!=0 || !nm->currentText().contains("0000") ||
         number->echoMode() != QLineEdit::Password || cvv->echoMode() != QLineEdit::Password) return false;
     holder->setText("Updated fixture holder");
     actions->button(QDialogButtonBox::Save)->click();
     return true;
   }));
+  // Actual ordinary detail controls read only an explicit selected field.
+  QApplication::setActiveWindow(&w);QCoreApplication::processEvents();CHECK(w.isActiveWindow());
+  tree->setCurrentItem(find(cardId));
+  auto panValue=w.findChild<QLabel *>("supplementalValue2"),cvvValue=w.findChild<QLabel *>("supplementalValue4");
+  CHECK(panValue&&cvvValue&&panValue->isVisible()&&cvvValue->isVisible()&&
+        panValue->text()=="••••••••"&&cvvValue->text()=="••••••••");
+  CHECK(button("supplementalReveal2")&&button("supplementalCopy4"));
+  button("supplementalReveal2")->click();
+  CHECK(wait()&&panValue->text()=="0000000000000000"&&cvvValue->text()=="••••••••");
+  button("supplementalCopy4")->click();
+  CHECK(wait()&&clipboard->text()=="000"&&panValue->text()=="••••••••"&&cvvValue->text()=="••••••••");
+  clipboard->setText("owned supplemental sentinel",QClipboard::Clipboard);
+  // The real pending native copy may complete, but the original Window
+  // focus epoch is retired before its queued UI receipt can disclose.
+  button("supplementalCopy2")->click();
+  QEvent supplementalInactive(QEvent::WindowDeactivate);
+  QCoreApplication::sendEvent(&w,&supplementalInactive);
+  CHECK(wait()&&clipboard->text()=="owned supplemental sentinel"&&panValue->text()=="••••••••");
+  QApplication::setActiveWindow(&w);QCoreApplication::processEvents();CHECK(w.isActiveWindow());
+  CHECK(openExtra(cardId,"cardEditor",[&](QDialog *dialog){
+    auto number=dialog->findChild<QLineEdit *>("cardNumber"),cvv=dialog->findChild<QLineEdit *>("cardCvv");
+    auto mode=dialog->findChild<QComboBox *>("cardCvvMode");auto actions=dialog->findChild<QDialogButtonBox *>();
+    if(!number||!cvv||!mode||!actions||!number->text().isEmpty()||!cvv->text().isEmpty())return false;
+    mode->setCurrentIndex(2);if(cvv->isVisible()||!cvv->text().isEmpty())return false;
+    actions->button(QDialogButtonBox::Save)->click();return true;
+  }));
+  QApplication::setActiveWindow(&w);QCoreApplication::processEvents();CHECK(w.isActiveWindow());
+  tree->setCurrentItem(find(cardId));button("supplementalReveal2")->click();
+  CHECK(wait()&&panValue->text()=="0000000000000000");
+  button("supplementalCopy4")->click();
+  CHECK(wait()&&clipboard->text()=="owned supplemental sentinel"&&panValue->text()=="••••••••");
   // Model a valid imported identity with presentation-normalized fields.
   // This test-only request uses the same production actor/receipt path.
   tree->setCurrentItem(find(identityId));
@@ -692,7 +733,9 @@ inline bool uiTest(Window &w) {
     auto number = dialog->findChild<QLineEdit *>("cardNumber");
     auto reveal = dialog->findChild<QPushButton *>("cardRevealNumber");
     auto shown = dialog->findChild<QLabel *>("cardRevealed");
-    if (!number || !reveal || !shown) return false;
+    auto mode=dialog->findChild<QComboBox *>("cardNumberMode");
+    if (!number || !reveal || !shown || !mode || !number->text().isEmpty()||number->isVisible()) return false;
+    mode->setCurrentIndex(1);if(!number->isVisible()||!number->text().isEmpty())return false;
     number->setText("1111111111111111");
     QMetaObject::invokeMethod(reveal, "pressed");
     if (!shown->isVisible() || shown->text() != number->text()) return false;
@@ -828,7 +871,7 @@ inline bool productPathTest(const QString &root) {
         CHECK(card.value("title").toString() == "Synthetic card" &&
               card.value("holder").toString() == "Updated fixture holder" &&
               card.value("number").toString() == "0000000000000000" &&
-              card.value("cvv").toString() == "000" && card.value("expiry_month").toInt() == 12 &&
+              card.value("cvv").toString().isEmpty() && card.value("expiry_month").toInt() == 12 &&
               card.value("expiry_year").toInt() == 2030);
         ++matchingCards;
       } else if (obj.contains("identity")) {

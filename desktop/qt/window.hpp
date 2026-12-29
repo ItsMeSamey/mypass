@@ -5,6 +5,7 @@
 #include "session_policy.hpp"
 #include <QtWidgets>
 #include <QDate>
+#include <QJsonArray>
 #include <QFileSystemWatcher>
 #include <memory>
 #include <functional>
@@ -286,15 +287,17 @@ struct TotpCode {
   }
 };
 enum class SupplementalKind { Card, Identity };
+enum class SupplementalSecretMode { Keep, Replace, Clear };
 struct SupplementalData {
   SupplementalKind kind;
-  QString title, holder, number, cvv, name, email, phone, address;
+  QString title, holder, number, cvv, name, email, phone, address, lastFour;
+  bool hasCvv=false;
   int month = 1, year = QDate::currentDate().year();
   explicit SupplementalData(SupplementalKind k) : kind(k) {}
   SupplementalData(const SupplementalData &) = delete;
   SupplementalData &operator=(const SupplementalData &) = delete;
   ~SupplementalData() {
-    for (auto *field : {&title, &holder, &number, &cvv, &name, &email, &phone, &address})
+    for (auto *field : {&title, &holder, &number, &cvv, &name, &email, &phone, &address, &lastFour})
       wipeText(*field);
   }
   bool card() const { return kind == SupplementalKind::Card; }
@@ -353,6 +356,47 @@ struct SupplementalData {
     }
     title = value.value("title").toString();
     return valid();
+  }
+  bool typedValid(bool fresh,SupplementalSecretMode n,SupplementalSecretMode c) const {
+    if (!card()) return valid();
+    if (title.trimmed().isEmpty() || !fits(title,512) || !fits(holder,512) ||
+        month<1 || month>12 || year<1000 || year>9999) return false;
+    const bool numberOk=n==SupplementalSecretMode::Keep ? !fresh&&number.isEmpty() :
+        n==SupplementalSecretMode::Replace && number.size()>=8&&number.size()<=19&&digits(number);
+    const bool cvvOk=c==SupplementalSecretMode::Keep ? !fresh&&cvv.isEmpty() :
+        c==SupplementalSecretMode::Clear ? cvv.isEmpty() :
+        (cvv.size()==3||cvv.size()==4)&&digits(cvv);
+    return numberOk&&cvvOk;
+  }
+  bool unchangedTyped(const SupplementalData &old,SupplementalSecretMode n,SupplementalSecretMode c) const {
+    return card() ? kind==old.kind && title==old.title && holder==old.holder &&
+        month==old.month && year==old.year && n==SupplementalSecretMode::Keep && c==SupplementalSecretMode::Keep
+        : same(old);
+  }
+  bool decodePreview(const QJsonObject &value) {
+    if (!value.value("kind").isString() || value.value("kind").toString()!=(card()?"card":"identity")) return false;
+    if(!card()) {
+      auto fields=value;fields.remove("kind");return decode(fields);
+    }
+    if(value.size()!=7||!value.value("title").isString()||!value.value("holder").isString()||
+       !value.value("expiry_month").isDouble()||!value.value("expiry_year").isDouble()||
+       !value.value("last_four").isString()||!value.value("has_cvv").isBool()) return false;
+    title=value.value("title").toString();holder=value.value("holder").toString();
+    month=value.value("expiry_month").toInt(-1);year=value.value("expiry_year").toInt(-1);
+    lastFour=value.value("last_four").toString();hasCvv=value.value("has_cvv").toBool();
+    return value.value("expiry_month").toDouble()==month && value.value("expiry_year").toDouble()==year &&
+           lastFour.size()==4&&digits(lastFour)&&typedValid(false,SupplementalSecretMode::Keep,SupplementalSecretMode::Keep);
+  }
+  QByteArray typedEncoded(SupplementalSecretMode n,SupplementalSecretMode c) const {
+    if(!card()) return encoded(); // exact existing externally tagged identity shape
+    auto mode=[](SupplementalSecretMode m,const QString &v)->QJsonValue {
+      if(m==SupplementalSecretMode::Keep)return QJsonValue(QStringLiteral("keep"));
+      if(m==SupplementalSecretMode::Clear)return QJsonValue(QStringLiteral("clear"));
+      return QJsonValue(QJsonObject{{"set",QJsonObject{{"value",v}}}});
+    };
+    return QJsonDocument(QJsonObject{{"card",QJsonObject{{"title",title},{"holder",holder},
+      {"number",mode(n,number)},{"expiry_month",month},{"expiry_year",year},{"cvv",mode(c,cvv)}}}})
+      .toJson(QJsonDocument::Compact);
   }
   QByteArray encoded() const {
     QJsonObject object;
@@ -673,6 +717,22 @@ class Window final : public QWidget {
            browserEligible(rows[i],requestedSite);
   }
   ReadIntent intent = ReadIntent::Edit;
+  quint64 supplementalIntentEpoch=0;
+  struct SupplementalRow {
+    quint8 kind,field;
+    QWidget *panel=nullptr;
+    QLabel *value=nullptr;
+    QPushButton *show=nullptr,*copy=nullptr;
+  };
+  QList<SupplementalRow> supplementalRows;
+  QWidget *supplementalPanel=nullptr;
+  static QString supplementalName(quint8 field) {
+    switch(field) {
+    case 1:return "holder";case 2:return "number";case 3:return "expiry";case 4:return "cvv";
+    case 5:return "name";case 6:return "email";case 7:return "phone";case 8:return "address";
+    default:return {};
+    }
+  }
   smallthingz::Panel gatePanel{smallthingz::Surface::Content};
   smallthingz::Panel *heading=nullptr;
   smallthingz::IconButton *otherTypes=nullptr;
@@ -755,6 +815,7 @@ class Window final : public QWidget {
     ++revealEpoch;
     revealed.clear();
     revealed.hide(); masked.show();
+    for(const auto &entry:supplementalRows) if(entry.value) entry.value->setText("••••••••");
     revealLease.clear();
     codeTimer.stop(); codeWindow={};
     codeTime.clear(); codeTime.hide();
@@ -767,6 +828,15 @@ class Window final : public QWidget {
     codeTime.show();
     codeTimer.start(qMin(250,left));
   }
+  void updateSupplemental(quint8 kind,bool selected,bool ready) {
+    const bool visible=selected&&(kind==3||kind==4)&&tabs.currentIndex()==0;
+    if(supplementalPanel) supplementalPanel->setVisible(visible);
+    for(const auto &entry:supplementalRows) {
+      entry.panel->setVisible(visible&&entry.kind==kind);
+      entry.show->setEnabled(ready&&visible&&entry.kind==kind);
+      entry.copy->setEnabled(ready&&visible&&entry.kind==kind);
+    }
+  }
   void showDetail() {
     hideReveal();
     loginUser.clear(); loginSite.clear();
@@ -774,6 +844,7 @@ class Window final : public QWidget {
     if (!active || i < 0 || i >= rows.size()) {
       detailTitle.clear();
       detailInfo.clear();
+      updateSupplemental(0,false,false);
       return;
     }
     const auto &r = rows.at(i);
@@ -788,7 +859,9 @@ class Window final : public QWidget {
       revealed.hide();
     }
     loginFields->setVisible(login);
-    detailInfo.setVisible(!login);
+    const bool supplemental=(r.kind==3||r.kind==4)&&!r.conflict&&tabs.currentIndex()==0;
+    detailInfo.setVisible(!login&&!supplemental);
+    updateSupplemental(r.kind,!r.conflict,!busy&&!recovering()&&!failed&&!stop);
     if (login) {
       loginUser.setText(r.username);
       loginSite.setText(r.origin);
@@ -809,7 +882,7 @@ class Window final : public QWidget {
     detailTitle.clear();
     detailInfo.clear();
     loginUser.clear(); loginSite.clear();
-    hideReveal();
+    hideReveal();updateSupplemental(0,false,false);
     previewTotal = 0;
   }
   void readSelected(ReadIntent next) {
@@ -818,11 +891,29 @@ class Window final : public QWidget {
         !rows.at(i).kind || ((next == ReadIntent::Copy || next == ReadIntent::Reveal) && rows.at(i).kind != 1)) return;
     hideReveal();
     intent = next;
+    const auto kind=rows.at(i).kind;
+    if(kind==3||kind==4) {
+      if(next==ReadIntent::Edit&&isActiveWindow()) {
+        supplementalIntentEpoch=revealEpoch;
+        auto body=reference(rows.at(i).ref);body.append(char(kind));
+        request(MYPASS_SUPPLEMENTAL_EDIT_PREVIEW,std::move(body));
+      } else if(next==ReadIntent::View) showDetail();
+      return;
+    }
     if (rows.at(i).kind == 5) {
       if (next == ReadIntent::View) { codeIntentEpoch=revealEpoch; request(MYPASS_TOTP_CODE,reference(rows.at(i).ref)); }
       return;
     }
     request(MYPASS_READ_LOCAL, reference(rows.at(i).ref));
+  }
+  void requestSupplemental(quint8 kind,quint8 field,bool clipboard) {
+    const int i=index();
+    if(i<0||i>=rows.size()||!selectedRef(rows.at(i).ref)||rows.at(i).kind!=kind||
+       supplementalName(field).isEmpty()||!isActiveWindow()) return;
+    if((kind==3&&(field<1||field>4))||(kind==4&&(field<5||field>8))||(kind!=3&&kind!=4))return;
+    hideReveal();intent=clipboard?ReadIntent::Copy:ReadIntent::Reveal;supplementalIntentEpoch=revealEpoch;
+    auto body=reference(rows.at(i).ref);body.append(char(kind));body.append(char(field));
+    request(MYPASS_SUPPLEMENTAL_FIELD,std::move(body));
   }
   void requestCode(bool clipboard) {
     const int i=index();
@@ -918,7 +1009,8 @@ class Window final : public QWidget {
       b->setVisible(authenticator); b->setEnabled(ready&&authenticator);
     }
     edit.setVisible(selected && !authenticator && !trash);
-    view.setVisible(selected && !authenticator && !trash && kind!=1);
+    view.setVisible(selected && !authenticator && !trash && kind==2);
+    updateSupplemental(kind,selected,ready);
     copyUser->setEnabled(ready && kind==1 && !trash && !rows.at(i).username.isEmpty());
     for(auto *b:{&reveal,&copy}) b->setVisible(selected && kind == 1 && !trash);
     move.setVisible(selected);
@@ -1300,7 +1392,20 @@ class Window final : public QWidget {
     QFormLayout layout(&dialog);
     QLineEdit title(original.title), holder(original.holder), name(original.name),
               email(original.email), phone(original.phone);
-    SecretLineEdit number(original.number), cvv(original.cvv);
+    // Existing protected fields are never prefilled, even into a masked editor.
+    SecretLineEdit number(QString{}), cvv(QString{});
+    QComboBox numberMode,cvvMode;
+    numberMode.setObjectName("cardNumberMode");cvvMode.setObjectName("cardCvvMode");
+    if(!fresh&&card) {
+      numberMode.addItem("Keep •••• "+original.lastFour,int(SupplementalSecretMode::Keep));
+      numberMode.addItem("Replace",int(SupplementalSecretMode::Replace));
+      cvvMode.addItem("Keep",int(SupplementalSecretMode::Keep));
+      cvvMode.addItem("Replace",int(SupplementalSecretMode::Replace));
+      cvvMode.addItem("Clear",int(SupplementalSecretMode::Clear));
+    }
+    auto numberChoice=[&]{return fresh?SupplementalSecretMode::Replace:SupplementalSecretMode(numberMode.currentData().toInt());};
+    auto cvvChoice=[&]{return fresh?(cvv.text().isEmpty()?SupplementalSecretMode::Clear:SupplementalSecretMode::Replace)
+        :SupplementalSecretMode(cvvMode.currentData().toInt());};
     QPlainTextEdit address;
     address.setUndoRedoEnabled(false);
     address.setPlainText(original.address);
@@ -1353,8 +1458,9 @@ class Window final : public QWidget {
               if (state != Qt::ApplicationActive)
                 mask();
             });
-    auto secretRow = [&](const QString &label, SecretLineEdit &field, QPushButton &reveal) {
+    auto secretRow = [&](const QString &label, SecretLineEdit &field, QPushButton &reveal,QComboBox &mode) {
       auto *row = new QHBoxLayout;
+      if(!fresh)row->addWidget(&mode);
       symbol(reveal,"view-reveal","Hold to reveal");
       reveal.setAutoDefault(false);
       reveal.setAutoRepeat(false);
@@ -1364,9 +1470,18 @@ class Window final : public QWidget {
       connect(&reveal, &QPushButton::released, &dialog, mask);
       connect(&field, &QLineEdit::textChanged, &dialog, [&](const QString &) { mask(); });
       auto *selected = &field;
+      auto *selector=&mode;auto *button=&reveal;
+      if(!fresh) {
+        selected->hide();button->hide();
+        connect(selector,&QComboBox::currentIndexChanged,&dialog,[&,selected,selector,button] {
+          mask();selected->clear();
+          const bool replacing=SupplementalSecretMode(selector->currentData().toInt())==SupplementalSecretMode::Replace;
+          selected->setVisible(replacing);button->setVisible(replacing);
+        });
+      }
       connect(&reveal, &QPushButton::pressed, &dialog, [&, selected] {
         mask();
-        if (current() && dialog.isActiveWindow() && !selected->text().isEmpty()) {
+        if (current() && dialog.isActiveWindow() && selected->isVisible() && !selected->text().isEmpty()) {
           revealed.setText(selected->text());
           revealed.show();
           hide.start();
@@ -1376,12 +1491,12 @@ class Window final : public QWidget {
     layout.addRow("&Title", &title);
     if (card) {
       layout.addRow("&Cardholder", &holder);
-      secretRow("Card number", number, revealNumber);
+      secretRow("Card number", number, revealNumber,numberMode);
       auto *expiry = new QHBoxLayout;
       expiry->addWidget(&month);
       expiry->addWidget(&year);
       layout.addRow("Expiry month / year", expiry);
-      secretRow("Security code (optional)", cvv, revealCvv);
+      secretRow("Security code (optional)", cvv, revealCvv,cvvMode);
       layout.addRow(&revealed);
     } else {
       layout.addRow("&Name", &name);
@@ -1398,6 +1513,7 @@ class Window final : public QWidget {
     smallthingz::compactForm(layout);
     dialog.setMaximumWidth(qMax(640,dialog.fontMetrics().averageCharWidth()*78));
     SupplementalData accepted(original.kind), displayed(original.kind);
+    SupplementalSecretMode acceptedNumber=SupplementalSecretMode::Keep,acceptedCvv=SupplementalSecretMode::Keep;
     displayed.title = title.text();
     if (card) {
       displayed.holder = holder.text();
@@ -1415,8 +1531,9 @@ class Window final : public QWidget {
       accepted.title = unchangedField(title.text(), displayed.title, original.title);
       if (card) {
         accepted.holder = unchangedField(holder.text(), displayed.holder, original.holder);
-        accepted.number = unchangedField(number.text(), displayed.number, original.number);
-        accepted.cvv = unchangedField(cvv.text(), displayed.cvv, original.cvv);
+        acceptedNumber=numberChoice();acceptedCvv=cvvChoice();
+        accepted.number=acceptedNumber==SupplementalSecretMode::Replace?number.text():QString{};
+        accepted.cvv=acceptedCvv==SupplementalSecretMode::Replace?cvv.text():QString{};
         accepted.month = month.value();
         accepted.year = year.value();
       } else {
@@ -1425,8 +1542,8 @@ class Window final : public QWidget {
         accepted.phone = unchangedField(phone.text(), displayed.phone, original.phone);
         accepted.address = unchangedField(editablePlainText(address), displayed.address, original.address);
       }
-      if (!accepted.valid()) {
-        warning.setText(card ? "Enter a title, 8–19 ASCII digits, and an empty or 3–4 digit security code."
+      if (!accepted.typedValid(fresh,acceptedNumber,acceptedCvv)) {
+        warning.setText(card ? "Enter a title and check the selected card fields."
                              : "Enter a title and fields within supported UTF-8 limits.");
         for (auto *field : {&accepted.title, &accepted.holder, &accepted.number, &accepted.cvv,
                             &accepted.name, &accepted.email, &accepted.phone, &accepted.address})
@@ -1447,12 +1564,13 @@ class Window final : public QWidget {
       field->setText({});
     address.clear();
     setVaultEditor(nullptr);
-    if (!ok || !current() || !accepted.valid() || (!fresh && accepted.same(original)))
+    if (!ok || !current() || !accepted.typedValid(fresh,acceptedNumber,acceptedCvv) ||
+        (!fresh && accepted.unchangedTyped(original,acceptedNumber,acceptedCvv)))
       return;
-    auto data = accepted.encoded();
+    auto data = accepted.typedEncoded(acceptedNumber,acceptedCvv);
     if (!fresh)
       data.prepend(reference(expected));
-    request(fresh ? MYPASS_INSERT : MYPASS_REPLACE, std::move(data));
+    request(fresh ? MYPASS_INSERT_SUPPLEMENTAL : MYPASS_REPLACE_SUPPLEMENTAL, std::move(data));
   }
   void editAuthenticator(bool fresh, Ref expected={}) {
     if (!active || busy || recovering() || failed || stop || tabs.currentIndex()!=0 ||
@@ -1594,6 +1712,7 @@ class Window final : public QWidget {
                                  op == MYPASS_LIVE || op == MYPASS_TRASH ||
                                  op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
                                  op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE ||
+                                 op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
                                  op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH;
     if (expiringSuccess && mypass_local_v2_now_ms() >= a.deadline) {
       wipe(a.payload.bytes);
@@ -1669,6 +1788,63 @@ class Window final : public QWidget {
       }
       return;
     }
+    case MYPASS_SUPPLEMENTAL_FIELD:
+    case MYPASS_SUPPLEMENTAL_EDIT_PREVIEW: {
+      const Ref expected{a.readItem,a.readRevision};
+      const auto i=index();
+      if(!selectedRef(expected)||i<0||rows.at(i).kind!=a.supplementalKind||
+          supplementalIntentEpoch!=revealEpoch||!isActiveWindow()) {
+        wipe(a.payload.bytes);controls();return;
+      }
+      controls();
+      if(op==MYPASS_SUPPLEMENTAL_EDIT_PREVIEW) {
+        if(intent!=ReadIntent::Edit) {wipe(a.payload.bytes);return;}
+        SupplementalData value(a.supplementalKind==3?SupplementalKind::Card:SupplementalKind::Identity);
+        bool valid=false;
+        {
+          QJsonParseError parse;const auto doc=QJsonDocument::fromJson(b,&parse);
+          const auto array=doc.array();
+          valid=parse.error==QJsonParseError::NoError&&doc.isArray()&&array.size()==1&&array.at(0).isObject()&&
+            value.decodePreview(array.at(0).toObject());
+        }
+        wipe(a.payload.bytes);
+        if(!selectedRef(expected)||!isActiveWindow()||supplementalIntentEpoch!=revealEpoch) return;
+        if(valid&&rows.at(index()).kind==a.supplementalKind) editSupplemental(false,value,expected);
+        else status.setText("Entry unavailable.");
+        return;
+      }
+      QString value;bool valid=false;
+      {
+        QJsonParseError parse;const auto doc=QJsonDocument::fromJson(b,&parse);const auto array=doc.array();
+        if(parse.error==QJsonParseError::NoError&&doc.isArray()&&array.size()==1&&array.at(0).isObject()) {
+          const auto obj=array.at(0).toObject();
+          valid=obj.size()==2&&obj.value("field").isString()&&obj.value("field").toString()==supplementalName(a.supplementalField)&&
+                obj.value("value").isString();
+          if(valid)value=obj.value("value").toString();
+        }
+      }
+      wipe(a.payload.bytes);
+      const auto field=a.supplementalField;
+      const qsizetype limit=field==2?19:field==3?7:field==4?4:field==7?128:field==8?4096:512;
+      valid=valid&&SupplementalData::fits(value,limit);
+      if(field==2) valid=valid&&value.size()>=8&&SupplementalData::digits(value);
+      if(field==4) valid=valid&&(value.isEmpty()||value.size()==3||value.size()==4)&&SupplementalData::digits(value);
+      if(field==3) valid=valid&&value.size()==7&&value.at(2)==QLatin1Char('/')&&
+          SupplementalData::digits(value.left(2))&&SupplementalData::digits(value.right(4))&&
+          value.left(2).toInt()>=1&&value.left(2).toInt()<=12&&value.right(4).toInt()>=1000;
+      if(valid&&selectedRef(expected)&&isActiveWindow()&&supplementalIntentEpoch==revealEpoch) {
+        for(const auto &entry:supplementalRows) if(entry.kind==a.supplementalKind&&entry.field==field) {
+          if(value.isEmpty())status.setText("Not set.");
+          else if(intent==ReadIntent::Copy){ClipboardLease::instance().publish(value);copied(*entry.copy);}
+          else if(intent==ReadIntent::Reveal){
+            entry.value->setText(value);const auto owner=revealEpoch;
+            QTimer::singleShot(5000,this,[this,owner]{if(revealEpoch==owner)hideReveal();});
+          }
+          break;
+        }
+      }
+      wipeText(value);return;
+    }
     case MYPASS_READ_LOCAL: {
       const Ref expected{a.readItem, a.readRevision};
       if (!selectedRef(expected)) {
@@ -1680,9 +1856,8 @@ class Window final : public QWidget {
       }
       controls();
       LoginData login;
-      SupplementalData card(SupplementalKind::Card), identity(SupplementalKind::Identity);
       QString title, body;
-      bool isLogin = false, isNote = false, isCard = false, isIdentity = false;
+      bool isLogin = false, isNote = false;
       {
         QJsonParseError parse;
         const auto doc = QJsonDocument::fromJson(b, &parse);
@@ -1697,10 +1872,6 @@ class Window final : public QWidget {
             login.username = value.value("username").toString();
             login.password = value.value("password").toString();
             isLogin = login.valid();
-          } else if (object.contains("card")) {
-            isCard = card.decode(object.value("card").toObject());
-          } else if (object.contains("identity")) {
-            isIdentity = identity.decode(object.value("identity").toObject());
           } else {
             const auto note = object.value("secure_note").toObject();
             if (note.size() == 2 && note.value("title").isString() &&
@@ -1728,18 +1899,11 @@ class Window final : public QWidget {
         } else if (intent == ReadIntent::View) {
           if (isLogin) detailInfo.setText("Login\n\nUsername: " + login.username + "\nWebsite: " + login.origin + "\nPassword: ••••••••");
           else if (isNote) detailInfo.setText("Secure note\n\n" + body);
-          else if (isCard) detailInfo.setText("Card\n\nHolder: " + card.holder + "\nNumber: •••• " + card.number.right(4) +
-              "\nExpires: " + QString::number(card.month) + "/" + QString::number(card.year) + "\nSecurity code: •••");
-          else if (isIdentity) detailInfo.setText("Identity\n\nName: " + identity.name + "\nEmail: " + identity.email + "\nPhone: " + identity.phone + "\nAddress: " + identity.address);
         }
       } else if (isLogin)
         editLogin(false, login, expected);
       else if (isNote)
         editNote(false, title, body, expected);
-      else if (isCard)
-        editSupplemental(false, card, expected);
-      else if (isIdentity)
-        editSupplemental(false, identity, expected);
       else
         status.setText("This entry type is not editable here.");
       wipeText(title);
@@ -2596,6 +2760,30 @@ private:
     secret->addWidget(&copy);
     field("Website",loginSite);
     detailLayout->addWidget(loginFields);
+    supplementalPanel=new QWidget;
+    auto extraFields=new QVBoxLayout(supplementalPanel);
+    extraFields->setContentsMargins(0,4,0,4);extraFields->setSpacing(4);
+    const QStringList captions{"Cardholder","Card number","Expiry","Security code","Full name","Email","Phone","Address"};
+    for(quint8 id=1;id<=8;++id) {
+      const quint8 kind=id<=4?3:4;
+      auto panel=new smallthingz::Panel(smallthingz::Surface::Content);
+      auto row=panel->box();row->setDirection(QBoxLayout::LeftToRight);row->setContentsMargins(9,8,6,8);
+      auto pair=new QVBoxLayout;pair->setSpacing(2);
+      auto label=new QLabel(captions.at(id-1));
+      auto value=new QLabel("••••••••");value->setTextFormat(Qt::PlainText);value->setWordWrap(true);
+      value->setTextInteractionFlags(Qt::NoTextInteraction);value->setAccessibleName(captions.at(id-1));
+      value->setObjectName("supplementalValue"+QString::number(id));value->setMinimumWidth(0);
+      pair->addWidget(label);pair->addWidget(value);row->addLayout(pair,1);
+      auto show=new QPushButton;auto copyField=new QPushButton;
+      symbol(*show,"view-reveal","Reveal "+captions.at(id-1));symbol(*copyField,"edit-copy","Copy "+captions.at(id-1));
+      show->setObjectName("supplementalReveal"+QString::number(id));copyField->setObjectName("supplementalCopy"+QString::number(id));
+      show->setFixedSize(30,30);copyField->setFixedSize(30,30);
+      row->addWidget(show);row->addWidget(copyField);extraFields->addWidget(panel);
+      supplementalRows.append(SupplementalRow{kind,id,panel,value,show,copyField});
+      connect(show,&QPushButton::clicked,this,[this,kind,id]{requestSupplemental(kind,id,false);});
+      connect(copyField,&QPushButton::clicked,this,[this,kind,id]{requestSupplemental(kind,id,true);});
+    }
+    supplementalPanel->hide();detailLayout->addWidget(supplementalPanel);
     detailLayout->addWidget(&detailInfo);
     codeSlot = detailLayout;
     detailLayout->addWidget(&revealed);
