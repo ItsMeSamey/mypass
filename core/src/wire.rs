@@ -239,17 +239,8 @@ pub fn previews_with_totp(values: Vec<(Summary, &Item)>, offset: usize, totp: bo
 pub fn previews_portable(values:Vec<(Summary,&Item)>,offset:usize)->Result<Secret>{
     previews_inner(values,offset,true,true)
 }
-fn previews_inner(values:Vec<(Summary,&Item)>,offset:usize,totp:bool,portable:bool)->Result<Secret>{
-    if offset > values.len() || values.len() > crate::history::LIMIT { return Err(Error::Invalid); }
-    let mut b = Zeroizing::new(Vec::with_capacity(8 + (values.len() - offset).min(PREVIEW_PAGE) * PREVIEW_ROW_MAX));
-    b.extend_from_slice(&(values.len() as u32).to_le_bytes());
-    b.extend_from_slice(&(offset as u32).to_le_bytes());
-    for (s, item) in values.into_iter().skip(offset).take(PREVIEW_PAGE) {
-        b.extend_from_slice(&s.item.id);
-        b.extend_from_slice(&s.item.revision);
-        b.push((s.deleted.is_some() as u8) | ((s.conflict as u8) << 1));
-        b.extend_from_slice(&s.deleted.unwrap_or(0).to_le_bytes());
-        let (kind, title, username, origin): (u8, &str, &str, &str) = match item {
+fn preview_fields(item: &Item, totp: bool, portable: bool) -> Result<(u8, [&str; 3])> {
+    let (kind, title, username, origin): (u8, &str, &str, &str) = match item {
             Item::Login { title, username, origin, .. } => (1, title, username, origin),
             Item::SecureNote { title, .. } => (2, title, "", ""),
             Item::Card { title, .. } => (3, title, "", ""),
@@ -262,13 +253,42 @@ fn previews_inner(values:Vec<(Summary,&Item)>,offset:usize,totp:bool,portable:bo
                 },&entry.title,"",""),
             _ => (0, "", "", ""),
         };
+    let fields = [title, username, origin];
+    if fields.iter().zip([512, 1024, 2048]).any(|(field, limit)| field.len() > limit) {
+        return Err(Error::Invalid);
+    }
+    Ok((kind, fields))
+}
+fn previews_inner(values:Vec<(Summary,&Item)>,offset:usize,totp:bool,portable:bool)->Result<Secret>{
+    if offset > values.len() || values.len() > crate::history::LIMIT { return Err(Error::Invalid); }
+    let total = values.len();
+    let page = &values[offset..offset + (total - offset).min(PREVIEW_PAGE)];
+    // Size exactly before writing any metadata. Zeroizing<Vec<u8>> wipes
+    // its entire capacity and reallocations cannot wipe the old allocation.
+    let mut capacity = 8usize;
+    for (_, item) in page {
+        let (_, fields) = preview_fields(item, totp, portable)?;
+        capacity = capacity.checked_add(41 + 1 + 6).ok_or(Error::TooLarge)?;
+        for field in fields {
+            capacity = capacity.checked_add(field.len()).ok_or(Error::TooLarge)?;
+        }
+    }
+    let mut b = Zeroizing::new(Vec::with_capacity(capacity));
+    b.extend_from_slice(&(total as u32).to_le_bytes());
+    b.extend_from_slice(&(offset as u32).to_le_bytes());
+    for (s, item) in page {
+        b.extend_from_slice(&s.item.id);
+        b.extend_from_slice(&s.item.revision);
+        b.push((s.deleted.is_some() as u8) | ((s.conflict as u8) << 1));
+        b.extend_from_slice(&s.deleted.unwrap_or(0).to_le_bytes());
+        let (kind, fields) = preview_fields(item, totp, portable)?;
         b.push(kind);
-        for (field, limit) in [(title, 512), (username, 1024), (origin, 2048)] {
-            if field.len() > limit { return Err(Error::Invalid); }
+        for field in fields {
             b.extend_from_slice(&(field.len() as u16).to_le_bytes());
             b.extend_from_slice(field.as_bytes());
         }
     }
+    debug_assert_eq!(b.len(), capacity);
     Ok(b)
 }
 pub fn receipt(r: Option<Receipt>) -> Secret {
@@ -351,14 +371,17 @@ mod tests {
         }
         let page = previews(values.clone(),0).unwrap();
         assert_eq!(&page[..8], &[132,0,0,0,0,0,0,0]);
+        assert_eq!(page.capacity(), page.len());
         assert!(page.windows(11).any(|w| w == b"Human title"));
         assert!(!page.windows(16).any(|w| w == b"SYNTHETIC_SECRET"));
         let second = previews(values.clone(),128).unwrap();
         assert_eq!(&second[..8], &[132,0,0,0,128,0,0,0]);
+        assert_eq!(second.capacity(), second.len());
         assert!(!second.windows(9).any(|w| w == b"SYNTHETIC"));
         assert!(!second.windows(16).any(|w| w == b"0000000000000000"));
         let typed = previews_with_totp(values.clone(),131,true).unwrap();
         assert_eq!(typed[49],5);
+        assert_eq!(typed.capacity(), typed.len());
         assert!(typed.windows(20).any(|w|w==b"SYNTHETIC_TOTP_TITLE"));
         assert!(typed.windows(7).any(|w|w==b"Account"));
         assert!(typed.windows(6).any(|w|w==b"Issuer"));
@@ -375,6 +398,49 @@ mod tests {
         assert!(matches!(Request::parse(&frame).unwrap().op,Op::Preview(View::Trash,128)));
         frame[59..].copy_from_slice(&12289u32.to_le_bytes());
         assert!(Request::parse(&frame).is_err());
+    }
+    #[test]
+    fn preview_uses_exact_capacity_for_mixed_pages_and_field_limits() {
+        let summary = |n: u16| Summary { item: ItemRef { id: {
+            let mut x = [1; 16]; x[..2].copy_from_slice(&n.to_be_bytes()); x
+        }, revision: [2; 16] }, deleted: Some(9), conflict: true };
+        let login = Item::Login { title: "Human title".into(), username: "User name".into(),
+            origin: "https://example.invalid".into(), password: "SYNTHETIC_SECRET".into() };
+        let max = Item::Login { title: "x".repeat(512), username: "y".repeat(1024),
+            origin: "z".repeat(2048), password: "SYNTHETIC_SECRET".into() };
+        let invalid = Item::Login { title: "x".repeat(513), username: String::new(),
+            origin: String::new(), password: "SYNTHETIC_SECRET".into() };
+        for item in [&login, &max] {
+            let values: Vec<_> = (0..132).map(|n| (summary(n), item)).collect();
+            for offset in [0, 1, 127, 128, 131, 132] {
+                let page = previews(values.clone(), offset).unwrap();
+                let row = 48 + match item {
+                    Item::Login { title, username, origin, .. } => title.len() + username.len() + origin.len(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(page.len(), 8 + (132 - offset).min(PREVIEW_PAGE) * row);
+                assert_eq!(page.capacity(), page.len());
+                assert_eq!(&page[..4], &(132u32).to_le_bytes());
+                assert_eq!(&page[4..8], &(offset as u32).to_le_bytes());
+                assert!(!page.windows(16).any(|w| w == b"SYNTHETIC_SECRET"));
+                if offset < 132 {
+                    assert_eq!(&page[8..24], &summary(offset as u16).item.id);
+                    assert_eq!(&page[24..40], &[2;16]);
+                    assert_eq!(page[40], 3);
+                    assert_eq!(&page[41..49], &9u64.to_le_bytes());
+                    assert_eq!(page[49], 1);
+                }
+            }
+        }
+        // An invalid later entry must not change the preceding valid page.
+        let mut values: Vec<_> = (0..128).map(|n| (summary(n), &login)).collect();
+        values.push((summary(128), &invalid));
+        assert!(previews(values.clone(), 0).is_ok());
+        assert!(matches!(previews(values.clone(), 1), Err(Error::Invalid)));
+        assert!(matches!(previews(values.clone(), 128), Err(Error::Invalid)));
+        assert_eq!(previews(values.clone(), 129).unwrap().capacity(), 8);
+        assert!(matches!(previews(values, 130), Err(Error::Invalid)));
+        assert!(matches!(previews(vec![(summary(0), &login); crate::history::LIMIT + 1], 0), Err(Error::Invalid)));
     }
     #[test]
     fn typed_totp_frames_and_generic_secret_gate() {
