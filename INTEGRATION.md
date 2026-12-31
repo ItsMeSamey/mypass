@@ -1,13 +1,19 @@
-# Local core and proposed platform integration
+# MyPass integration boundaries
 
-The Rust actor in `core/` manages local encrypted revisions, checks expected revisions on writes and records durable operation receipts. The C interface is defined in `core/bindings/mypass_local_v2.h`. Poll and cancel require the originating session and admission ID. After an uncertain create or edit, unlock the vault again and reconcile the original durable operation ID before retrying. Vaults use authenticated schema 3; the runtime exposes no migration operation. Backup has no durable operation ID. Verify the destination separately before treating a backup as complete.
+| Client | Entry point |
+| --- | --- |
+| Linux Qt | Rust actor through the [local v2 C ABI](core/bindings/mypass_local_v2.h) |
+| Android | `LoginSession` starts the app's bundled `libmypass.so --mobile` worker in private storage. The app registers native autofill. The [passkeys module](android/passkeys/README.md) registers a separate Android Credential Manager provider. |
+| Chromium | [Companion](browser/COMPANION.md) through native messaging to the installed `mypass` executable and the desktop approval UI |
+| MySync | [Encrypted snapshot exchange](Centeral.md) through the desktop library or Android client |
 
-The gated Qt client source targets this boundary, but still requires linked native qualification and release approval. The JNI bridge passed a synthetic Linux host smoke test; Android integration remains unverified. Browser messaging and OS providers must receive only narrowly authorized operations. Keep generic vault access private to the trusted client. The isolated [Centeral test client](Centeral.md) supports login sync. Independent rollback protection remains unavailable.
+## Storage and recovery
 
-The proposed common boundary uses an opaque client and session token bound to provider instance, exact vault and checked owner generation. Every request has a bounded strict versioned operation, request ID, expected session/item revision and deadline. The actor owns state and serializes mutations; caller inputs are copied into bounded zeroizable buffers. Replies are owned, released exactly once, and never borrow a Rust Item over FFI. Lock immediately revokes old admission/result delivery; backend wipe is reported only after completion. Close joins the original owner, not a replacement. Cancellation before commit, durable committed outcome and uncertainty require distinct handling. Never replay an uncertain operation blindly. No secrets in logs, general status, notifications, or browser messaging. Trusted host selects confined storage paths; untrusted callers never choose vault/backup paths or synthesize authority.
+The current field format uses Argon2id and XChaCha20-Poly1305. The core encrypts field values, structural metadata and an index that binds offsets and lengths. Some values, including lists, are encrypted together. File headers and total size remain visible. Unlock authenticates and loads history. Search uses unlocked previews. The public inbox key only permits queuing new logins.
 
-The local store retains encrypted revisions and tombstones without automatic pruning. Restore adds a revision. If a write would exceed capacity, report `MYPASS_TOO_LARGE` and leave the previous state intact. The 45-day merge test uses synthetic history. It does not establish multi-device retention.
+- Keep generic vault operations and storage paths private to the trusted app. Browser and autofill requests receive only approved results. Never log secrets or include them in general status messages.
+- The actor serializes writes against expected revisions. Use the originating session and admission ID for poll and cancel. Copy and release each reply once. Lock revokes delivery. Wait for completion before assuming the backend has cleared state.
+- If a write may have committed, keep its pending record. Unlock and reconcile the original durable operation ID before retrying. Verify backups separately. Backup has no durable operation ID.
+- Trash and restore append revisions. History has no automatic pruning. A capacity failure leaves the prior vault intact. Preserve the complete private directory, including receipt and pending files. Independent rollback detection after total local loss is unavailable.
 
-Synchronization must retain trash for at least 30 days on every peer, including offline devices, and preserve conflicts. Keep key transfer and production Central access disabled until device enrollment, session authorization and independent rollback protection are verified.
-
-This is a source checkpoint, not a release or an accepted production ABI. Implementation and real isolated tests must precede enabling any capability.
+Run `bash core/ci/verify.sh` with the locked dependencies cached. Use the [Linux build guide](desktop/qt/README.md) for linked checks. Test provider and browser integrations separately with synthetic data.

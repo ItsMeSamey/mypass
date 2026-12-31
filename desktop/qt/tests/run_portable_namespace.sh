@@ -5,7 +5,7 @@
 set -euo pipefail
 [[ ($# == 2 || $# == 3 || $# == 4 || $# == 5) && $(id -u) == 1000 ]]
 source_root=$(realpath "$1"); built=$(realpath "$2")
-[[ -f "$built/bin/mypass" && -f "$built/bin/mypass-qt-check" && -f "$built/lib/mypass/libmypass_ui.so" && -f "$built/lib/mypass/libmypass_core.so" ]]
+[[ -f "$built/bin/mypass" && -f "$built/bin/mypass-qt-check" ]]
 [[ -f "$source_root/desktop/qt/tests/synthetic_bitwarden_cli.c" ]]
 parent=$(dirname "$(dirname "$source_root")")
 if [[ $# -ge 3 ]];then
@@ -60,14 +60,13 @@ stage_file(){
 }
 stage_file 755 "$built/bin/mypass" "$stage/qt/bin/mypass"
 stage_file 755 "$built/bin/mypass-qt-check" "$stage/qt/bin/mypass-qt-check"
-for lib in libmypass_core.so libmypass_ui.so;do stage_file 644 "$built/lib/mypass/$lib" "$stage/qt/lib/mypass/$lib";done
 for file in bitwarden-cli.sha256 bitwarden-fixture-items.json bitwarden-fixture-public.pem;do stage_file 644 "$fixture/synthetic/$file" "$stage/share/$file";done
 stage_file 644 "$source_root/desktop/qt/tests/root_resume_denial.py" "$stage/share/root-resume-denial.py"
 stage_file 644 "$source_root/browser/native/dev.itsmesamey.mypass.json" "$stage/share/native-host-manifest.json"
 # The CLI path must sit under the same exact root-owned private lib directory.
 sudo -n install -d -o root -g root -m755 "$stage/qt/lib/mypass/bitwarden"
 stage_file 755 "$fixture/synthetic/bw" "$stage/qt/lib/mypass/bitwarden/bw"
-for file in bin/mypass bin/mypass-qt-check lib/mypass/libmypass_ui.so lib/mypass/libmypass_core.so;do cmp -s "$built/$file" "$stage/qt/$file";done
+for file in bin/mypass bin/mypass-qt-check;do cmp -s "$built/$file" "$stage/qt/$file";done
 # Browser gets only its immutable installed system files and a private profile.
 namespace_fixture="/fixture/$(basename "$fixture")"
 printf 'root:x:0:0:root:/root:/bin/sh\nfixture:x:1000:1000:fixture:%s/home:/bin/sh\n' "$namespace_fixture" >"$fixture/etc/passwd"

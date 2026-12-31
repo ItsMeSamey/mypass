@@ -1,4 +1,4 @@
-//! Deliberate native local access to one imported field. Never serialize the
+//! Selected entry display and deliberate access to one protected field. Never serialize the
 //! imported record, private passkey/SSH key, TOTP seed, or other credentials.
 use crate::{portable_import::{PortableEntry,PortableSupplement},Error,Result,Secret};
 use serde::Serialize;
@@ -11,7 +11,11 @@ impl FieldId {pub(crate) fn parse(b:&[u8])->Result<Self>{
     Ok(Self{kind:b[0],index:u16::from_le_bytes([b[1],b[2]])})
 }}
 #[derive(Serialize)]
-struct Field<'a>{kind:u8,index:u16,label:&'a str,concealed:bool}
+struct Field<'a>{
+    kind:u8,index:u16,label:&'a str,concealed:bool,
+    #[serde(skip_serializing_if="Option::is_none")]
+    value:Option<&'a str>,
+}
 #[derive(Serialize)]
 struct Passkey<'a>{rp_id:&'a str,username:Option<&'a str>,display_name:Option<&'a str>}
 #[derive(Serialize)]
@@ -66,30 +70,36 @@ pub(crate) fn category(entry:&PortableEntry)->&'static str {
         Some(PortableSupplement::Passport(_))=>"passport",
     }
 }
-pub(crate) fn preview(entry:&PortableEntry)->Result<Secret>{
+pub(crate) fn preview<'a>(entry:&'a PortableEntry,live:bool)->Result<Secret>{
     let mut fields=Vec::new();
-    if entry.notes.is_some(){fields.push(Field{kind:1,index:0,label:"Notes",concealed:true});}
+    let show=live && !entry.reprompt;
+    let mut add=|kind,index,label:&'a str,value:Option<&'a str>,secret:bool| {
+        if let Some(text)=value {
+            let concealed=secret || !show;
+            fields.push(Field{kind,index,label,concealed,value:(!concealed).then_some(text)});
+        }
+    };
     let mut passkeys=Vec::new();
     if let Some(login)=&entry.login{
-        if login.username.is_some(){fields.push(Field{kind:2,index:0,label:"Username",concealed:false});}
-        if login.password.is_some(){fields.push(Field{kind:3,index:0,label:"Password",concealed:true});}
-        for (i,u) in login.urls.iter().enumerate(){if u.uri.is_some(){
-            fields.push(Field{kind:4,index:i as u16,label:"Website",concealed:false});
-        }}
-        for key in &login.passkeys{passkeys.push(Passkey{rp_id:&key.rp_id,username:key.username.as_deref(),
-            display_name:key.display_name.as_deref()});}
+        add(2,0,"Username",login.username.as_deref(),false);
+        add(3,0,"Password",login.password.as_deref(),true);
+        for (i,u) in login.urls.iter().enumerate(){
+            add(4,i as u16,"Website",u.uri.as_deref(),false);
+        }
+        for key in &login.passkeys{passkeys.push(Passkey{rp_id:&key.rp_id,
+            username:key.username.as_deref().filter(|_|show),
+            display_name:key.display_name.as_deref().filter(|_|show)});}
     }
-    for (i,f) in entry.fields.iter().enumerate(){if f.value.is_some(){
-        fields.push(Field{kind:5,index:i as u16,label:f.name.as_deref().unwrap_or("Custom field"),concealed:f.kind==1});
-    }}
+    for (i,(label,value,secret)) in supplemental(entry).into_iter().enumerate(){
+        add(7,i as u16,label,value,secret);
+    }
+    add(1,0,"Notes",entry.notes.as_deref(),false);
+    for (i,f) in entry.fields.iter().enumerate(){
+        add(5,i as u16,f.name.as_deref().unwrap_or("Custom field"),f.value.as_deref(),f.kind==1 || f.linked_id.is_some());
+    }
     for (i,p) in entry.password_history.iter().enumerate(){
-        fields.push(Field{kind:6,index:i as u16,label:p.last_used_date.as_deref().unwrap_or("Previous password"),concealed:true});
+        add(6,i as u16,p.last_used_date.as_deref().unwrap_or("Previous password"),Some(p.password.as_str()),true);
     }
-    // Supplement rows use kind7, parsed separately below. Never expose SSH
-    // private-key text or any passkey private key even under deliberate reveal.
-    for (i,(label,value,secret)) in supplemental(entry).into_iter().enumerate(){if value.is_some(){
-        fields.push(Field{kind:7,index:i as u16,label,concealed:secret});
-    }}
     let view=Preview{category:category(entry),title:&entry.title,folder:entry.folder_name.as_deref(),
         reprompt:entry.reprompt,favorite:entry.favorite,archived:entry.archived.is_some(),
         totp:totp_item(entry).is_ok(),totp_present:entry.login.as_ref().is_some_and(|l|l.totp.is_some()),fields,passkeys,editors:crate::portable_edit::editors(entry)};
@@ -135,6 +145,9 @@ fn seed(raw:&str)->Result<Zeroizing<String>>{
 }
 fn totp_item(entry:&PortableEntry)->Result<crate::Item>{
     let raw=entry.login.as_ref().and_then(|l|l.totp.as_deref()).ok_or(Error::Missing)?;
+    setup(raw)
+}
+pub(crate) fn setup(raw:&str)->Result<crate::Item>{
     let mut algorithm="SHA1".to_owned();let mut digits=6u8;let mut period=30u32;
     let seed=if let Some(uri)=raw.strip_prefix("otpauth://totp/"){
         let (_,query)=uri.split_once('?').ok_or(Error::Invalid)?;
@@ -155,7 +168,7 @@ fn totp_item(entry:&PortableEntry)->Result<crate::Item>{
         secret.ok_or(Error::Invalid)?
     } else if raw.contains("://"){return Err(Error::Unavailable);}
     else{seed(raw)?};
-    let item=crate::Item::Totp{title:entry.title.clone(),issuer:String::new(),account:"Imported".into(),
+    let item=crate::Item::Totp{title:"Authenticator".into(),issuer:String::new(),account:"Login".into(),
         secret_base32:seed.to_string(),algorithm,digits,period};
     item.validate()?;Ok(item)
 }
@@ -181,14 +194,23 @@ mod tests{
             prepare_cli(&serde_json::to_vec(&vec![item]).unwrap(),[7;32]).unwrap()
         };
         let p=make(0);assert!(p.complete());let entry=&p.entries[0];
-        let meta=preview(entry).unwrap();
-        for marker in [b"PRIVATE_NOTE_MARKER".as_slice(),b"PRIVATE_CUSTOM_MARKER",b"PRIVATE_PASSWORD_MARKER",b"JBSWY3DPEHPK3PXP"]{
+        let meta=preview(entry,true).unwrap();
+        let data:serde_json::Value=serde_json::from_slice(&meta).unwrap();
+        let fields=data["fields"].as_array().unwrap();
+        for (kind,value) in [(1,"PRIVATE_NOTE_MARKER"),(2,"fake"),(4,"https://rp.invalid")] {
+            assert!(fields.iter().any(|f|f["kind"]==kind && f["value"]==value));
+        }
+        let trash:serde_json::Value=serde_json::from_slice(&preview(entry,false).unwrap()).unwrap();
+        assert!(trash["fields"].as_array().unwrap().iter().all(|f|f.get("value").is_none()));
+        for marker in [b"PRIVATE_CUSTOM_MARKER".as_slice(),b"PRIVATE_PASSWORD_MARKER",b"JBSWY3DPEHPK3PXP"]{
             assert!(!meta.windows(marker.len()).any(|x|x==marker));
         }
         assert_eq!(&*field(entry,FieldId{kind:3,index:0},false).unwrap(),b"PRIVATE_PASSWORD_MARKER");
         assert!(matches!(field(entry,FieldId{kind:8,index:0},false),Err(Error::Invalid)));
         let (code,_)=totp(entry,false).unwrap();assert_eq!(code.len(),23);
         let protected=make(1);let entry=&protected.entries[0];
+        let locked:serde_json::Value=serde_json::from_slice(&preview(entry,true).unwrap()).unwrap();
+        assert!(locked["fields"].as_array().unwrap().iter().all(|f|f.get("value").is_none()));
         assert!(matches!(field(entry,FieldId{kind:3,index:0},false),Err(Error::Authentication)));
         assert!(matches!(totp(entry,false),Err(Error::Authentication)));
         assert_eq!(&*field(entry,FieldId{kind:3,index:0},true).unwrap(),b"PRIVATE_PASSWORD_MARKER");
@@ -199,7 +221,7 @@ mod tests{
           "type":5,"name":"fixture","favorite":false,"sshKey":{"privateKey":"PRIVATE_SSH_MARKER",
           "publicKey":"fixture-public","keyFingerprint":"fixture-fingerprint"}});
         let p=prepare_cli(&serde_json::to_vec(&vec![item]).unwrap(),[7;32]).unwrap();
-        let entry=&p.entries[0];let meta=preview(entry).unwrap();
+        let entry=&p.entries[0];let meta=preview(entry,true).unwrap();
         assert!(!meta.windows(18).any(|x|x==b"PRIVATE_SSH_MARKER"));
         assert_eq!(&*field(entry,FieldId{kind:7,index:0},false).unwrap(),b"fixture-public");
         assert!(matches!(field(entry,FieldId{kind:7,index:2},false),Err(Error::Missing)));

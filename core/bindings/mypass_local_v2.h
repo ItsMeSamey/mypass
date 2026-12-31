@@ -5,6 +5,7 @@
 
 #define MYPASS_LOCAL_ABI_MAJOR 2
 #define MYPASS_LOCAL_HEADER_BYTES 59u
+#define MYPASS_LOCAL_FILE_FRAME 1572864u
 #define MYPASS_LOCAL_MAX_REQUEST 524288u
 #define MYPASS_LOCAL_PASSKEY 0
 #define MYPASS_LOCAL_SSH 0
@@ -27,7 +28,11 @@ enum mypass_local_op {
     MYPASS_PREVIEW_PORTABLE_LIVE=29, MYPASS_PREVIEW_PORTABLE_TRASH=30, MYPASS_PORTABLE_TOTP=31,
     MYPASS_DESKTOP_PASSKEY_DISCOVER=32, MYPASS_DESKTOP_PASSKEY_ASSERT=33,
     MYPASS_DESKTOP_FILL_DISCOVER=34, MYPASS_DESKTOP_FILL_SELECTED=35,
-    MYPASS_PORTABLE_EDIT_PREPARE=36, MYPASS_PORTABLE_EDIT_COMMIT=37, MYPASS_PORTABLE_UNDO=38
+    MYPASS_PORTABLE_EDIT_PREPARE=36, MYPASS_PORTABLE_EDIT_COMMIT=37, MYPASS_PORTABLE_UNDO=38,
+    MYPASS_ATTACHMENTS=39, MYPASS_ATTACH=40, MYPASS_READ_ATTACHMENT=41, MYPASS_ARCHIVE=42, MYPASS_DUPLICATES=43, MYPASS_TRASH_BATCH=44, MYPASS_CLEAN_DUPLICATES=45, MYPASS_LOGIN_NOTES=46,
+    MYPASS_DESKTOP_PASSKEY_CREATE=47,
+    MYPASS_PORTABLE_EDIT_FORM=48, MYPASS_PORTABLE_EDIT_BATCH=49,
+    MYPASS_TOTP_OPTIONS=50, MYPASS_EDIT_TOTP_METADATA=51
 };
 enum mypass_local_status {
     MYPASS_OK = 0, MYPASS_PENDING = 1, MYPASS_COMMITTED = 2,
@@ -53,7 +58,28 @@ int32_t mypass_desktop_command(int32_t argc,const char *const *argv);
  * Request header (59 bytes, no padding): LE u16 major 2, admission ID16,
  * expected session16, LE u64 deadline ms, opcode u8, durable operation ID16,
  * then payload. The operation ID must be nonzero and distinct from admission
- * for opcodes 1, 6, 7, 8, 9, 16, 17, 24, 25, 37 and 38; all zero otherwise.
+ * for opcodes 1, 6, 7, 8, 9, 16, 17, 24, 25, 37, 38, 40, 42, 44, 49 and 51; all zero otherwise.
+ * Imported form (48): item/revision IDs32 and optional UTF-8 vault proof
+ * (1..1024 bytes for reprompt only). Reply JSON {grant,editors:[{selector,
+ * label,view}]}. Concealed values are omitted. Decode grant as base64url.
+ * Batch commit (49): same IDs32, grant ID16, then a UTF-8 JSON array of
+ * tagged edits. One use, 120 seconds, no intervening operations. A changed
+ * item returns a committed receipt. An unchanged item returns OK, no payload.
+ * Linux desktop create (47): zero durable ID, LE32 length of the UTF-8 request
+ * JSON {origin,rpId,challenge,excludeCredentialIds,userHandle,username}, then
+ * that JSON and the raw UTF-8 vault password (1..1024 bytes). COMMITTED
+ * returns {credentialId,clientDataJSON,authenticatorData,attestationObject,
+ * publicKey} as base64url strings. Do not retry an uncertain registration.
+ * 45 recomputes login cleanup. Four LE32 counts: moved, restored, ambiguous, groups.
+ * Atomic Trash (44) takes 1..4096 packed item/revision IDs32 and returns the first receipt.
+ * Duplicate login review (43) takes no payload and returns arrays of item/revision hex IDs.
+ * Archive (42) takes item/revision IDs32 and bool u8. Portable preview flags
+ * add 4 for files, 8 for archive, 16 for linked TOTP, 32 for a visible password slot
+ * and 64 for passkey presence on a live, unrestricted login.
+ * Attachments (39..41) start with the live note item/revision IDs32.
+ * 39 returns JSON [{id,name,size}]. 40 appends JSON {name,data} with
+ * standard padded Base64 (1 MiB decoded maximum) and returns a receipt.
+ * 41 appends the attachment item/revision IDs32 and returns raw bytes.
  * TOTP code (15): exact item and revision IDs32; payload reply only LE u64
  * step start and end Unix seconds, digit count u8, ASCII digits. The core
  * checks wall-clock step validity on copy. Check expiry again before display.
@@ -62,6 +88,11 @@ int32_t mypass_desktop_command(int32_t argc,const char *const *argv);
  * four LE u16 length-prefixed UTF-8 fields (title, issuer, account, canonical
  * uppercase unpadded Base32 seed). A duplicate durable ID is never compared
  * to any existing seed: reconcile by nonsecret receipt instead.
+ * 50 reads standalone TOTP settings for a live item/revision IDs32.
+ * Reply: algorithm byte, digits byte, period LE32, no setup key.
+ * 51 takes the same frame as 17 but requires zero length in the seed field.
+ * Only the exact live revision supplies the unchanged key. 16/17 still
+ * require a new nonempty seed. All three writes return a durable receipt.
  * Preview 18/19 opts into kind5 metadata (title, account, issuer); legacy
  * preview 13/14 remains compatible and does not expose that metadata.
  * Typed supplemental read 22: exact item/revision IDs32, kind u8 (3 card,
@@ -98,11 +129,14 @@ int32_t mypass_local_v2_open(const uint8_t *path, size_t len,
 int32_t mypass_local_v2_submit(const uint8_t *client16, const uint8_t *request, size_t len);
 #if defined(__linux__) && !defined(__ANDROID__)
 /* Native trusted foreground UI only. begin duplicates real terminal fds.
+ * A zero digest selects encrypted local replay only and never launches a client.
+ * Confirm the supported subset explicitly after reviewing any rejected counts.
  * review outputs 15 sanitized counts (records, accepted, passkeys, rejected, default URI count,
  * malformed, unsupported type, organization, attachment, reprompt, unsupported
  * passkey, duplicate item, duplicate passkey, missing folder, bounds).
  * 1=pending. commit consumes exact reviewed generation; poll admission as
  * normal. No source credential bytes cross this ABI. */
+int32_t mypass_local_v2_import_replay(const uint8_t *client16,const uint8_t *session16,uint8_t *job16);
 int32_t mypass_local_v2_import_begin(const uint8_t *client16,const uint8_t *session16,
     const uint8_t *cli,size_t cli_len,const uint8_t *approved_digest32,
     const uint8_t *runtime,size_t runtime_len,int32_t stdin_fd,int32_t stderr_fd,uint8_t *job16);

@@ -43,7 +43,10 @@ impl Mobile {
         self.rows()
     }
     fn exchange(&mut self, account: &str, owner: &str, peers: &[(&str,&[u8])]) -> (Vec<u8>,Value) {
-        self.send(json!({"op":"exchange","account":account}));
+        self.transfer("exchange",account,owner,peers)
+    }
+    fn transfer(&mut self, op:&str, account:&str, owner:&str, peers:&[(&str,&[u8])]) -> (Vec<u8>,Value) {
+        self.send(json!({"op":op,"account":account}));
         let input=self.input.as_mut().unwrap();
         assert_eq!(owner.len(),64); input.write_all(owner.as_bytes()).unwrap();
         for (id,bytes) in peers {
@@ -188,6 +191,8 @@ fn same_actor_stale_authenticator_receipt_preserves_vault_and_allows_current_cod
     let stale=json!([{"error":"stale_code"}]);
     for command in [
         json!({"op":"code","id":original}),json!({"op":"code","id":deleted}),
+        json!({"op":"editCode","id":original}),json!({"op":"editCode","id":deleted}),
+        json!({"op":"editCode","id":wrong}),
         json!({"op":"trashCode","id":original}),json!({"op":"trashCode","id":deleted}),
         json!({"op":"restoreCode","id":original}),json!({"op":"code","id":wrong}),
         json!({"op":"trashCode","id":wrong}),json!({"op":"restoreCode","id":wrong}),
@@ -217,6 +222,91 @@ fn same_actor_stale_authenticator_receipt_preserves_vault_and_allows_current_cod
     assert!((1..=300).contains(&response[0]["remaining"].as_u64().unwrap()));
     assert_eq!(fingerprint(&path),before);
     helper.close();
+}
+
+#[test]
+fn passkey_registration_publishes_without_reopening_the_app() {
+    use data_encoding::BASE64URL_NOPAD as b64;
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let (account, writer, peer) = ("c".repeat(64), "a".repeat(64), "b".repeat(64));
+    create(a.path(), &account).close();
+    let mut other = create(b.path(), &account);
+    let remote = other.request(save("", "synthetic-remote"));
+    let (prior, _) = other.transfer("exchange_fields", &account, &peer, &[]);
+    let mut provider = Mobile::open(a.path());
+    assert_eq!(provider.request(json!({"op":"portable_unlock","account":account,"password":PASS})),json!([]));
+    let request = json!({"origin":"https://login.example.org","rpId":"example.org",
+        "username":"alice-synthetic","userHandle":"AQID","clientDataHash":b64.encode(&[7;32]),
+        "excludeCredentialIds":[]}).to_string();
+    let registered = provider.request(json!({"op":"portable_create","portableRequest":request}));
+    assert_eq!(provider.request(json!({"op":"portable_publish","portableRequest":request})),json!([{"saved":true}]));
+    let input = provider.input.as_mut().unwrap();
+    input.write_all(writer.as_bytes()).unwrap();
+    input.write_all(&(prior.len() as u32).to_be_bytes()).unwrap();
+    input.write_all(peer.as_bytes()).unwrap();
+    input.write_all(&prior).unwrap();
+    input.write_all(&[0;4]).unwrap();
+    input.flush().unwrap();
+    let mut size = [0;4];
+    provider.output.read_exact(&mut size).unwrap();
+    let len = u32::from_be_bytes(size) as usize;
+    assert!((1..=3*1024*1024).contains(&len));
+    let mut packet = vec![0;len];
+    provider.output.read_exact(&mut packet).unwrap();
+    assert!(packet.starts_with(b"MYPASS\x03\x02"));
+    for marker in ["alice-synthetic", "synthetic-remote", PASS, "example.org"] {
+        assert!(!packet.windows(marker.len()).any(|w| w == marker.as_bytes()));
+    }
+    assert_eq!(provider.output.read(&mut [0]).unwrap(),0);
+    provider.close();
+    let (_, rows) = other.transfer("exchange_fields",&account,&peer,&[(&writer,&packet),(&peer,&prior)]);
+    assert_eq!(rows,remote);
+    other.close();
+    let mut check = Mobile::open(b.path());
+    assert_eq!(check.request(json!({"op":"portable_unlock","password":PASS})),json!([]));
+    let query = json!({"origin":"https://login.example.org","rpId":"example.org",
+        "clientDataHash":b64.encode(&[8;32]),"allowCredentialIds":[]}).to_string();
+    let rows = check.request(json!({"op":"portable_discover","portableRequest":query}));
+    assert_eq!(rows.as_array().unwrap().len(),1);
+    assert_eq!(rows[0]["credentialId"],registered[0]["credentialId"]);
+    check.close();
+}
+
+#[test]
+fn authenticator_edits_preserve_the_seed_and_sync_both_ways() {
+    let left_dir = tempfile::tempdir().unwrap();
+    let right_dir = tempfile::tempdir().unwrap();
+    let (account, a, b) = ("c".repeat(64), "a".repeat(64), "b".repeat(64));
+    let mut left = create(left_dir.path(), &account);
+    let mut right = create(right_dir.path(), &account);
+    let seed = "JBSWY3DPEHPK3PXP";
+    let add = left.request(json!({"op":"enroll","title":"One","issuer":"Example","user":"first",
+        "algorithm":"SHA256","digits":8,"period":45,"seed":seed}));
+    let first = item(&add, false);
+    assert!(!add.to_string().contains(seed));
+    let (snapshot, _) = left.transfer("exchange_fields", &account, &a, &[]);
+    assert!(!snapshot.windows(seed.len()).any(|s| s == seed.as_bytes()));
+    let (reply, _) = right.transfer("exchange_fields", &account, &b, &[(&a, &snapshot)]);
+    assert_eq!(right.request(json!({"op":"authenticators"})), add);
+    let edit = right.request(json!({"op":"editCode","id":first,"title":"Two","issuer":"Example",
+        "user":"second","algorithm":"SHA256","digits":8,"period":45}));
+    let updated = item(&edit, false);
+    assert_eq!(&first[..32], &updated[..32]);
+    assert_ne!(first, updated);
+    assert!(!edit.to_string().contains(seed));
+    let (reply, _) = right.transfer("exchange_fields", &account, &b, &[(&a,&snapshot),(&b,&reply)]);
+    left.transfer("exchange_fields", &account, &a, &[(&a,&snapshot),(&b,&reply)]);
+    assert_eq!(left.request(json!({"op":"authenticators"})), edit);
+    assert_eq!(left.request(json!({"op":"code","id":first})), json!([{"error":"stale_code"}]));
+    let request = json!({"op":"code","id":updated});
+    let code = left.request(request.clone());
+    assert_eq!(code[0]["code"].as_str().unwrap().len(), 8);
+    assert_eq!(code[0]["end"].as_u64().unwrap() - code[0]["start"].as_u64().unwrap(), 45);
+    let peer = right.request(request);
+    if peer[0]["start"] == code[0]["start"] { assert_eq!(peer[0]["code"], code[0]["code"]); }
+    left.close();
+    right.close();
 }
 
 #[test]
@@ -385,4 +475,124 @@ fn local_item_malformed_field_and_external_writer_stay_terminal() {
     let mut line=String::new();assert_eq!(stale.output.read_line(&mut line).unwrap(),0);
     assert!(!stale.child.wait().unwrap().success());assert_eq!(fingerprint(&path),current);
     other.close();
+}
+
+#[test]
+fn mobile_notes_keep_bodies_out_of_search_and_reject_stale_reads() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = create(d.path(), "");
+    let body = "synthetic private note\nline two";
+    let saved = app.request(json!({"op":"saveNote","title":"Example","password":body}));
+    let id = item(&saved, false);
+    assert_eq!(app.request(json!({"op":"notes"})), saved);
+    assert_eq!(saved[0].as_object().unwrap().len(), 5);
+    assert_eq!(saved[0]["hasFiles"],false);
+    assert_eq!(app.request(json!({"op":"readNote","id":id})), json!([body]));
+    let trash = item(&app.request(json!({"op":"trashNote","id":id})), true);
+    for old in [&id, &trash] {
+        assert_eq!(app.request(json!({"op":"readNote","id":old})), json!([{"error":"stale_note"}]));
+    }
+    let live = item(&app.request(json!({"op":"restoreNote","id":trash})), false);
+    assert_eq!(app.request(json!({"op":"readNote","id":live})), json!([body]));
+    assert_eq!(app.request(json!({"op":"logins"})), json!([]));
+    app.close();
+}
+
+#[test]
+fn locked_deposit_is_write_only_until_a_real_mobile_unlock() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("personal.mypass");
+    let mut setup = Mobile::open(d.path());
+    assert_eq!(setup.request(json!({"op":"create", "password":PASS})), json!([]));
+    setup.close();
+    let before = fingerprint(&path);
+    let mut append = Mobile::open(d.path());
+    let request = json!({"op":"deposit", "title":"Pending login", "origin":"example.invalid",
+                         "username":"write-only", "password":"synthetic-value"});
+    append.send(request.clone());
+    drop(append.input.take());
+    let mut output = String::new();
+    append.output.read_to_string(&mut output).unwrap();
+    assert!(append.child.wait().unwrap().success());
+    assert_eq!(output, "OK\n");
+    assert_eq!(fingerprint(&path), before);
+    for field in ["id", "op"] {
+        let mut malformed = request.clone();
+        malformed[field] = json!("trash");
+        let mut child = Mobile::open(d.path());
+        child.send(malformed);
+        drop(child.input.take());
+        assert!(!child.child.wait().unwrap().success());
+        assert_eq!(fingerprint(&path), before);
+    }
+    let mut unlocked = Mobile::open(d.path());
+    let rows = unlocked.request(json!({"op":"unlock", "password":PASS}));
+    assert_eq!(rows.as_array().unwrap().len(),1);
+    assert_eq!(rows[0]["title"],"Pending login");
+    assert!(!rows.to_string().contains("synthetic-value"));
+    unlocked.close();
+}
+
+#[test]
+fn note_files_round_trip_as_private_bytes_between_two_writers() {
+    use data_encoding::BASE64;
+    let left_dir=tempfile::tempdir().unwrap();
+    let right_dir=tempfile::tempdir().unwrap();
+    let (account,a,b)=("c".repeat(64),"a".repeat(64),"b".repeat(64));
+    let mut left=create(left_dir.path(),&account);
+    let mut right=create(right_dir.path(),&account);
+    let note=item(&left.request(json!({"op":"saveNote","title":"Test","password":"text"})),false);
+    let list=json!({"op":"attachments","id":note});
+    assert_eq!(left.request(list.clone()),json!([]));
+    let bytes:Vec<_>=(0..=255u8).cycle().take(1024*1024).collect();
+    let body=BASE64.encode(&bytes);
+    let file=left.request(json!({"op":"attach","id":note,"title":"fixture.bin","body":body}));
+    assert_eq!(file[0]["name"],"fixture.bin");
+    let ids=json!([&note[..32]]);
+    assert_eq!(left.request(json!({"op":"archive","id":note,"archived":true})),ids);
+    assert_eq!(file[0]["size"],bytes.len());
+    assert_eq!(left.request(json!({"op":"notes"})).as_array().unwrap().len(),1);
+    let (snapshot,visible)=left.transfer("exchange_fields",&account,&a,&[]);
+    assert_eq!(visible,json!([]));
+    assert!(!snapshot.windows(11).any(|s|s==b"fixture.bin"));
+    let (reply,_)=right.transfer("exchange_fields",&account,&b,&[(&a,&snapshot)]);
+    assert_eq!(right.request(list.clone()),file);
+    assert_eq!(right.request(json!({"op":"notes"}))[0]["hasFiles"],true);
+    assert_eq!(right.request(json!({"op":"archived"})),ids);
+    assert_eq!(right.request(json!({"op":"archive","id":note,"archived":false})),json!([]));
+    let read=json!({"op":"readAttachment","id":note,"attachmentId":file[0]["id"]});
+    assert_eq!(right.request(read.clone())[0]["data"],body);
+    let files=right.request(json!({"op":"attach","id":note,"title":"empty.txt","body":""}));
+    assert_eq!(files.as_array().unwrap().len(),2);
+    let (reply,_)=right.transfer("exchange_fields",&account,&b,&[(&a,&snapshot),(&b,&reply)]);
+    left.transfer("exchange_fields",&account,&a,&[(&a,&snapshot),(&b,&reply)]);
+    assert_eq!(left.request(json!({"op":"archived"})),json!([]));
+    assert_eq!(left.request(list).as_array().unwrap().len(),2);
+    left.request(json!({"op":"trashNote","id":note}));
+    assert_eq!(left.request(json!({"op":"olderTrash"})),json!([]));
+    assert!(left.request(read)[0].get("error").is_some());
+    left.close();right.close();
+}
+
+#[test]
+fn ten_logins_move_together_and_stale_batch_leaves_them_all_live() {
+    let dir=tempfile::tempdir().unwrap();
+    let mut app=create(dir.path(),"");
+    let mut rows=json!([]);
+    for _ in 0..10 { rows=app.request(save("","test-only")); }
+    let refs:Vec<_>=rows.as_array().unwrap().iter().map(|r|r["id"].as_str().unwrap()).collect();
+    assert_eq!(refs.len(),10);
+    let duplicate=app.request(json!({"op":"duplicates"}));
+    assert_eq!(duplicate[0].as_array().unwrap().len(),10);
+    let mut missing=refs.clone();
+    let absent="01".repeat(32);
+    missing[9]=&absent;
+    assert!(app.request(json!({"op":"trashBatch","ids":missing}))[0].get("error").is_some());
+    assert_eq!(app.request(json!({"op":"logins"})),rows);
+    assert_eq!(app.request(json!({"op":"trashBatch","ids":refs})),json!([{"changed":true}]));
+    let moved=app.request(json!({"op":"logins"}));
+    let trash=moved.as_array().unwrap();
+    assert_eq!(trash.len(),10);
+    assert!(trash.iter().all(|r|r["deleted"]==true));
+    app.close();
 }

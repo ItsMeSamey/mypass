@@ -50,7 +50,7 @@ inline bool readLocalPassword(Buffer &secret) {
   termios hidden=original;hidden.c_lflag&=~(ECHO|ECHONL);
   if(tcsetattr(STDIN_FILENO,TCSAFLUSH,&hidden)!=0)return false;
   struct Restore{termios old;~Restore(){tcsetattr(STDIN_FILENO,TCSAFLUSH,&old);}} restore{original};
-  std::fputs("MyPass password: ",stderr);std::fflush(stderr);
+  std::fputs("Step 1. MyPass vault password: ",stderr);std::fflush(stderr);
   bool ok=false;
   for(;;){
     char c=0;
@@ -73,10 +73,6 @@ inline int runBitwardenImport() {
   if(!isatty(STDIN_FILENO)||!isatty(STDERR_FILENO)){
     std::fputs("Run this command directly in your terminal.\n",stderr);return 2;
   }
-  QByteArray cli,digest;
-  if(!approvedBitwarden(cli,digest)){
-    std::fputs("The verified official Bitwarden CLI is not installed.\n",stderr);return 2;
-  }
   Catalog catalog;
   if(!exactImportCatalog(catalog)||catalog.unavailable||catalog.vaults.isEmpty()){
     std::fputs("No available MyPass vault. Open MyPass first.\n",stderr);return 2;
@@ -91,10 +87,35 @@ inline int runBitwardenImport() {
       origin!=choice->origin||pending.id!=Id{}){
     std::fputs("That vault is in use or needs reconciliation. Close MyPass and try again.\n",stderr);return 2;
   }
-  // No real linked import until portable peer format has been negotiated.
-  if(directory.observeLink(origin).state!=LinkState::Unlinked){
-    std::fputs("The linked vault needs portable sync support before importing. Nothing was changed.\n",stderr);return 2;
+  const auto link=directory.observeLink(origin);
+  const bool linked=link.state==LinkState::Linked;
+  if(!linked && link.state!=LinkState::Unlinked){
+    std::fputs("Cannot verify the sync link. Nothing was imported.\n",stderr);return 2;
   }
+  QByteArray cli,digest;
+  struct stat info{};
+  const bool offline=lstat((directory.path()+".bitwarden-import").constData(),&info)==0;
+  if(offline){
+    // The zero digest selects local replay only. Rust verifies the file and its contents.
+    cli="/usr/bin/mypass";
+    digest=QByteArray(32,0);
+    std::fputs("Using the encrypted Bitwarden copy on this device. No Bitwarden sign-in is needed.\n",stderr);
+  }else{
+    if(errno!=ENOENT){
+      std::fputs("Cannot check for a previous Bitwarden import. Nothing was imported.\n",stderr);return 2;
+    }
+    if(!approvedBitwarden(cli,digest)||digest==QByteArray(32,0)){
+      std::fputs("The verified official Bitwarden CLI is missing or invalid.\n",stderr);return 2;
+    }
+    std::fputs("After MyPass unlock, sign in with your Bitwarden email and master password.\n"
+               "MyPass will keep an encrypted copy of all retrieved records on this device,\n"
+               "including rejected items, even if you cancel at review.\n",stderr);
+  }
+  auto unchanged=[&] {
+    const auto now=directory.observeLink(origin);
+    return directory.check(false) && now.state==link.state && now.account==link.account &&
+           now.device==link.device && now.inode==link.inode;
+  };
   QByteArray runtime=qgetenv("XDG_RUNTIME_DIR");
   if(runtime.isEmpty()){std::fputs("No private runtime directory.\n",stderr);return 2;}
   Session session;
@@ -102,7 +123,13 @@ inline int runBitwardenImport() {
   {
     Buffer localPassword;
     if(!readLocalPassword(localPassword))return 2;
-    const auto auth=session.call(MYPASS_UNLOCK,localPassword.bytes);
+    Buffer input;
+    if(linked) {
+      input.bytes.reserve(80+localPassword.bytes.size());
+      input.bytes.append(link.account).append(reinterpret_cast<const char*>(origin.data()),16).append(localPassword.bytes);
+    }
+    const auto auth=linked ? session.call(MYPASS_UNLOCK_LINKED,input.bytes)
+                           : session.call(MYPASS_UNLOCK,localPassword.bytes);
     if(auth.status!=MYPASS_OK){std::fputs("MyPass unlock failed.\n",stderr);return 2;}
   }
   const auto proof=session.call(MYPASS_RECONCILE,QByteArray(reinterpret_cast<const char*>(origin.data()),16));
@@ -111,46 +138,72 @@ inline int runBitwardenImport() {
   }
   Id job{};
   if(session.beginImport(cli,digest,runtime,STDIN_FILENO,STDERR_FILENO,job)!=MYPASS_OK){
-    std::fputs("Could not start the verified Bitwarden client.\n",stderr);return 2;
+    std::fputs(offline ? "Could not open the encrypted Bitwarden copy. Nothing was imported.\n"
+                       : "Could not start the verified Bitwarden client. Nothing was imported.\n",stderr);return 2;
   }
   std::array<uint64_t,15> counts{};
   int status;
   for(;;){
-    if(bitwardenImportCanceled){session.cancelImport(job);std::fputs("Canceled. Nothing was changed.\n",stderr);return 0;}
+    if(bitwardenImportCanceled){session.cancelImport(job);std::fputs("Canceled. Nothing was imported.\n",stderr);return 0;}
     status=session.reviewImport(job,counts);
     if(status!=1)break;
     QThread::msleep(100);
   }
-  if(status!=MYPASS_OK){std::fputs("Could not read the source vault. Nothing was imported.\n",stderr);return 2;}
-  std::fprintf(stderr,"%llu items, %llu passkeys.\n",
+  if(status!=MYPASS_OK){
+    std::fputs(offline ? "Could not verify or read the encrypted Bitwarden copy. Nothing was imported.\n"
+                       : "Could not retrieve or prepare the Bitwarden records. Nothing was imported.\n",stderr);return 2;
+  }
+  if(!counts[0]){
+    std::fputs(offline ? "The encrypted Bitwarden copy contains no records. Nothing was imported.\n"
+                       : "Bitwarden returned no records. Check your account and server region. Nothing was imported.\n",stderr);
+    session.cancelImport(job);return 2;
+  }
+  std::fprintf(stderr,"%llu supported items, %llu passkeys.\n",
       static_cast<unsigned long long>(counts[1]),static_cast<unsigned long long>(counts[2]));
   if(counts[3]){
+    std::fprintf(stderr,"%llu items will be skipped and kept in the encrypted local copy.\n",
+        static_cast<unsigned long long>(counts[3]));
     static constexpr const char *reasons[]{"malformed","unsupported type","shared organization","attachments",
-       "unsupported re-prompt","unsupported passkey","duplicate item","duplicate passkey","missing folder","too large"};
+       "unsupported re-prompt","unsupported passkey","duplicate item","duplicate passkey","missing folder","outside supported limits"};
     for(size_t i=0;i<10;++i)if(counts[i+5])std::fprintf(stderr,"%llu %s\n",
         static_cast<unsigned long long>(counts[i+5]),reasons[i]);
+  }
+  if(!counts[1]){
     session.cancelImport(job);
-    std::fputs("Import incomplete. Nothing was changed.\n",stderr);return 2;
+    std::fputs("No supported items. Nothing was imported.\n",stderr);return 2;
   }
   if(counts[4]){
-    std::fprintf(stderr,"%llu website rules use Bitwarden's account default, which the CLI does not expose.\n",
-      static_cast<unsigned long long>(counts[4]));
-    std::fputs("Choose the original default once: 1 Base domain, 2 Host, 3 Starts with, 4 Exact, 5 Regex, 6 Never (0 Cancel): ",stderr);
-    std::fflush(stderr);char mode[16]{};
-    if(bitwardenImportCanceled||!std::fgets(mode,sizeof mode,stdin)||mode[0]<'1'||mode[0]>'6'||
-       (mode[1]!='\n'&&mode[1]!='\r')||session.setImportDefault(job,quint8(mode[0]-'1'))!=MYPASS_OK){
-      session.cancelImport(job);std::fputs("Canceled. Nothing was changed.\n",stderr);return 0;
+    if(session.setImportDefault(job,0)!=MYPASS_OK){
+      session.cancelImport(job);std::fputs("Website rules could not be applied. Nothing was imported.\n",stderr);return 2;
     }
+    std::fprintf(stderr,"%llu websites inherit base-domain matching. Change Match in the website editor after import.\n",
+      static_cast<unsigned long long>(counts[4]));
   }
-  std::fputs("Import these items into the selected vault? [y/N] ",stderr);std::fflush(stderr);
+  std::fprintf(stderr,"Import %llu supported items into the selected vault? [y/N] ",
+      static_cast<unsigned long long>(counts[1]));std::fflush(stderr);
   char choiceText[16]{};
   if(bitwardenImportCanceled||!std::fgets(choiceText,sizeof choiceText,stdin)||(choiceText[0]!='y'&&choiceText[0]!='Y')||
-      !directory.check(false)||directory.observeLink(origin).state!=LinkState::Unlinked){
-    session.cancelImport(job);std::fputs("Canceled. Nothing was changed.\n",stderr);return 0;
+      (choiceText[1]!='\n'&&choiceText[1]!='\r')){
+    session.cancelImport(job);std::fputs("Canceled. Nothing was imported.\n",stderr);return 0;
+  }
+  if(!unchanged()){
+    session.cancelImport(job);std::fputs("The destination vault or sync link changed. Nothing was imported.\n",stderr);return 2;
+  }
+  if(linked){
+    std::fputs("Checking linked devices…\n",stderr);
+    const auto proof=session.call(MYPASS_EXCHANGE_PORTABLE,link.account);
+    if((proof.status!=MYPASS_OK && proof.status!=MYPASS_COMMITTED) ||
+       proof.payload.bytes!=QByteArray(1,char(1)) || bitwardenImportCanceled || !unchanged()){
+      session.cancelImport(job);
+      std::fputs("All linked devices must support the import format. Nothing was imported.\n",stderr);
+      return 2;
+    }
   }
   quint64 inserted=0;
   status=session.commitImport(job,inserted);
   if(status==MYPASS_OK||status==MYPASS_COMMITTED){
+    if(linked && (!unchanged() || session.call(MYPASS_EXCHANGE_PORTABLE,link.account).status<0))
+      std::fputs("Saved locally. Sync pending.\n",stderr);
     std::fprintf(stderr,"%llu new items imported. Existing entries preserved.\n",static_cast<unsigned long long>(inserted));
     return 0;
   }

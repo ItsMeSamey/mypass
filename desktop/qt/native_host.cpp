@@ -10,6 +10,7 @@
 #include <QtEndian>
 #include <cstdio>
 #include <cerrno>
+#include <poll.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -51,7 +52,7 @@ bool writeLine(QLocalSocket &socket,const QByteArray &message,QDeadlineTimer dea
   }
   return true;
 }
-QByteArray readLine(QLocalSocket &socket,QDeadlineTimer deadline){
+QByteArray readLine(QLocalSocket &socket,QDeadlineTimer deadline,bool watchBrowser=false){
   QByteArray result;
   while(!deadline.hasExpired()){
     if(socket.bytesAvailable()>0){
@@ -60,7 +61,16 @@ QByteArray readLine(QLocalSocket &socket,QDeadlineTimer deadline){
       const auto newline=result.indexOf('\n');
       if(newline>=0)return newline==result.size()-1?result:QByteArray{};
     }
-    const auto left=deadline.remainingTime();if(left<=0||(!socket.waitForReadyRead(int(left))&&socket.bytesAvailable()==0))return {};
+    const auto left=deadline.remainingTime();if(left<=0)return {};
+    if(watchBrowser){
+      // An aborted WebAuthn request closes the dedicated native port.
+      // Drop the local socket immediately so the desktop cancels approval.
+      pollfd fds[]={{STDIN_FILENO,POLLIN,0},{int(socket.socketDescriptor()),POLLIN,0}};
+      const int rc=::poll(fds,2,int(left));
+      if(rc<0&&errno==EINTR)continue;
+      if(rc<=0||fds[0].revents||!(fds[1].revents&POLLIN))return {};
+    }
+    if(!socket.waitForReadyRead(int(qMax<qint64>(0,deadline.remainingTime())))&&socket.bytesAvailable()==0)return {};
   }
   return {};
 }
@@ -74,7 +84,8 @@ QJsonObject accepted(const QJsonObject &request,const QByteArray &line){
     const auto context=BrowserPasskeyRequest::parse(QJsonDocument(request).toJson(QJsonDocument::Compact));
     if(!context)return {};
     if(reply["status"]=="unavailable"||reply["status"]=="denied")return reply;
-    if(reply["assertion"].isObject()&&validPasskeyAssertion(*context,reply["assertion"].toObject()))return reply;
+    const auto result=reply[context->create?"registration":"assertion"];
+    if(result.isObject()&&validPasskeyResult(*context,result.toObject()))return reply;
     return {};
   }
   for(auto key:{"username","password"}){
@@ -109,11 +120,11 @@ QByteArray route(const QByteArray &frame){
   ucred peer{};socklen_t n=sizeof(peer);
   if(getsockopt(socket.socketDescriptor(),SOL_SOCKET,SO_PEERCRED,&peer,&n)||n!=sizeof(peer)||peer.uid!=geteuid())return "false";
   socket.setReadBufferSize(ReplyMax+1);
-  if(!writeLine(socket,frame+"\n",QDeadlineTimer(3000))||readLine(socket,QDeadlineTimer(3000))!="READY\n")return "false";
+  if(!writeLine(socket,frame+"\n",QDeadlineTimer(3000))||readLine(socket,QDeadlineTimer(3000),passkey)!="READY\n")return "false";
   // Server authenticates the exact installed host inode before this drops
   // dumpability; any credential response is received only afterwards.
   if(prctl(PR_SET_DUMPABLE,0L)||!writeLine(socket,"OK\n",QDeadlineTimer(3000)))return "false";
-  auto line=readLine(socket,QDeadlineTimer(75000));
+  auto line=readLine(socket,QDeadlineTimer(75000),passkey);
   const bool valid=!accepted(request,line).isEmpty()&&browserParent();
   if(valid){line.chop(1);return line;}
   if(!line.isEmpty()){volatile char *bytes=line.data();for(qsizetype i=0;i<line.size();++i)bytes[i]=0;}

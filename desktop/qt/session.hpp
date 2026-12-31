@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <cstdio>
 #include <functional>
 #include <limits>
 #include <mypass_local_v2.h>
@@ -65,11 +66,12 @@ struct Buffer {
   ~Buffer() { wipe(bytes); }
 };
 inline bool itemTargetOperation(int op) {
-  return op == MYPASS_READ_LOCAL || op == MYPASS_TOTP_CODE || op==MYPASS_PORTABLE_PREVIEW ||
-         op==MYPASS_PORTABLE_FIELD || op==MYPASS_PORTABLE_TOTP || op==MYPASS_PORTABLE_EDIT_PREPARE ||
-         op==MYPASS_PORTABLE_EDIT_COMMIT || op==MYPASS_PORTABLE_UNDO ||
-         op == MYPASS_REPLACE || op == MYPASS_DELETE ||
-         op == MYPASS_RESTORE || op == MYPASS_REPLACE_TOTP ||
+  return op==MYPASS_ARCHIVE || op==MYPASS_ATTACHMENTS || op==MYPASS_ATTACH || op==MYPASS_READ_ATTACHMENT ||
+         op == MYPASS_LOGIN_NOTES || op == MYPASS_READ_LOCAL || op == MYPASS_TOTP_CODE || op == MYPASS_TOTP_OPTIONS || op==MYPASS_PORTABLE_PREVIEW ||
+         op==MYPASS_PORTABLE_FIELD || op==MYPASS_PORTABLE_TOTP || op==MYPASS_PORTABLE_EDIT_FORM || op==MYPASS_PORTABLE_EDIT_PREPARE ||
+         op==MYPASS_PORTABLE_EDIT_BATCH || op==MYPASS_PORTABLE_EDIT_COMMIT || op==MYPASS_PORTABLE_UNDO ||
+         op == MYPASS_REPLACE || op == MYPASS_TRASH_BATCH || op == MYPASS_DELETE ||
+         op == MYPASS_RESTORE || op == MYPASS_REPLACE_TOTP || op == MYPASS_EDIT_TOTP_METADATA ||
          op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
          op == MYPASS_REPLACE_SUPPLEMENTAL;
 }
@@ -77,6 +79,7 @@ struct Answer {
   int status = MYPASS_INVALID;
   // Only an unadmitted request or an exact completed prepublication denial.
   bool definitelyNotCommitted = false;
+  bool sameSnapshot = false;
   Id durable{}, target{}, queried{}, readItem{}, readRevision{}, verifiedOrigin{};
   quint64 deadline = 0;
   quint8 supplementalKind=0, supplementalField=0,portableKind=0;
@@ -94,6 +97,7 @@ struct Row {
   quint64 deleted;
   quint8 kind = 0;
   QString title, username, origin;
+  bool hasFiles=false, archived=false, hasTotp=false, hasPassword=false, hasPasskey=false, hasNotes=false;
 };
 inline Id readId(const char *p) {
   Id id;
@@ -142,9 +146,16 @@ inline bool parsePreview(const QByteArray &b, bool trash, quint32 offset,
   for (quint32 i = offset; i < n && i - offset < 128; ++i) {
     if (b.size() - pos < 42) return false;
     QList<Row> one;
-    if (!parseList(b.mid(pos, 41), trash, one) || one.size() != 1) return false;
+    auto header=b.mid(pos,41);
+    const quint8 bits=quint8(header[32]);
+    if (!portable && bits>3) return false;
+    header[32]=char(bits&3);
+    if (!parseList(header, trash, one) || one.size() != 1) return false;
     auto row = one.takeFirst();
+    row.hasFiles=bits&4; row.archived=bits&8; row.hasTotp=bits&16; row.hasPassword=bits&32; row.hasPasskey=bits&64; row.hasNotes=bits&128;
     row.kind = quint8(b[pos+41]); pos += 42;
+    if (row.hasNotes && row.kind!=1) return false;
+    if (row.hasPasskey && (row.kind!=6 || row.conflict || trash)) return false;
     const Row *previous = !next.isEmpty() ? &next.last() :
                           !rows.isEmpty() ? &rows.last() : nullptr;
     if (row.kind > (portable ? 13 : totp ? 5 : 4) || (previous &&
@@ -163,7 +174,7 @@ inline bool parsePreview(const QByteArray &b, bool trash, quint32 offset,
     }
     if ((row.kind == 0 && !row.title.isEmpty()) ||
         (row.kind != 0 && row.title.trimmed().isEmpty()) ||
-        (row.kind != 1 && row.kind != 5 && (!row.username.isEmpty() || !row.origin.isEmpty())) ||
+        (row.kind != 1 && row.kind != 5 && row.kind != 6 && (!row.username.isEmpty() || !row.origin.isEmpty())) ||
         (row.kind == 5 && (row.username.trimmed().isEmpty() || row.username.toUtf8().size() > 512 || row.origin.toUtf8().size() > 512))) return false;
     next.append(std::move(row));
   }
@@ -259,19 +270,24 @@ public:
   int begin(int op, const QByteArray &payload, Pending &p) {
     if (!opened || poisoned)
       return MYPASS_CLOSED;
-    if (payload.size() > MYPASS_LOCAL_MAX_REQUEST - 59)
+    if (payload.size() > (op==MYPASS_ATTACH ? MYPASS_LOCAL_FILE_FRAME : MYPASS_LOCAL_MAX_REQUEST) - 59)
       return MYPASS_TOO_LARGE;
     bool persistent = false;
     switch (op) {
     case MYPASS_CREATE:
     case MYPASS_INSERT:
+    case MYPASS_ATTACH:
+    case MYPASS_ARCHIVE:
     case MYPASS_REPLACE:
     case MYPASS_INSERT_TOTP:
+    case MYPASS_EDIT_TOTP_METADATA:
     case MYPASS_REPLACE_TOTP:
     case MYPASS_INSERT_SUPPLEMENTAL:
     case MYPASS_REPLACE_SUPPLEMENTAL:
+    case MYPASS_TRASH_BATCH:
     case MYPASS_DELETE:
     case MYPASS_RESTORE:
+    case MYPASS_PORTABLE_EDIT_BATCH:
     case MYPASS_PORTABLE_EDIT_COMMIT:
     case MYPASS_PORTABLE_UNDO:
       persistent = true;
@@ -285,11 +301,17 @@ public:
     case MYPASS_PREVIEW_TRASH:
     case MYPASS_PREVIEW_TOTP_LIVE:
     case MYPASS_PREVIEW_TOTP_TRASH:
+    case MYPASS_TOTP_OPTIONS:
     case MYPASS_TOTP_CODE:
+    case MYPASS_LOGIN_NOTES:
     case MYPASS_READ_LOCAL:
+    case MYPASS_DUPLICATES:
+    case MYPASS_ATTACHMENTS:
+    case MYPASS_READ_ATTACHMENT:
     case MYPASS_SUPPLEMENTAL_FIELD:
     case MYPASS_SUPPLEMENTAL_EDIT_PREVIEW:
     case MYPASS_PORTABLE_PREVIEW:
+    case MYPASS_PORTABLE_EDIT_FORM:
     case MYPASS_PORTABLE_EDIT_PREPARE:
     case MYPASS_PORTABLE_FIELD:
     case MYPASS_PORTABLE_TOTP:
@@ -297,6 +319,7 @@ public:
     case MYPASS_PREVIEW_PORTABLE_TRASH:
     case MYPASS_EXCHANGE_PORTABLE:
     case MYPASS_DESKTOP_PASSKEY_DISCOVER:
+    case MYPASS_DESKTOP_PASSKEY_CREATE:
     case MYPASS_DESKTOP_PASSKEY_ASSERT:
     case MYPASS_DESKTOP_FILL_DISCOVER:
     case MYPASS_DESKTOP_FILL_SELECTED:
@@ -322,8 +345,8 @@ public:
     if (!payload.isEmpty())
       std::memcpy(b + 59, payload.constData(), size_t(payload.size()));
     if (persistent && beforeWrite) {
-      const auto target = (op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP || op == MYPASS_REPLACE_SUPPLEMENTAL || op == MYPASS_DELETE ||
-                           op == MYPASS_RESTORE || op==MYPASS_PORTABLE_EDIT_COMMIT || op==MYPASS_PORTABLE_UNDO) &&
+      const auto target = (op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP || op == MYPASS_EDIT_TOTP_METADATA || op == MYPASS_REPLACE_SUPPLEMENTAL || op == MYPASS_TRASH_BATCH || op == MYPASS_DELETE ||
+                           op == MYPASS_RESTORE || op==MYPASS_PORTABLE_EDIT_BATCH || op==MYPASS_PORTABLE_EDIT_COMMIT || op==MYPASS_PORTABLE_UNDO) &&
                                   payload.size() >= 32
                               ? readId(payload.constData())
                               : Id{};
@@ -377,6 +400,42 @@ public:
     return status;
   }
 
+  QString retryImport(const QByteArray &account,const std::atomic_bool *stop) {
+    Id job{};
+    std::array<uint64_t,15> counts{};
+    quint64 inserted=0;
+    auto finish=[&](int status,const QString &text){
+      if(qEnvironmentVariableIntValue("MYPASS_IMPORT_REPORT")==1){
+        QByteArray line="MYPASS_IMPORT "+QByteArray::number(status);
+        for(auto n:counts)line+=" "+QByteArray::number(qulonglong(n));
+        line+=" "+QByteArray::number(inserted)+"\n";
+        std::fwrite(line.constData(),1,size_t(line.size()),stderr);
+      }
+      return text;
+    };
+    if(!opened||poisoned||stop->load())return finish(MYPASS_LOCKED,"Vault locked.");
+    int rc=mypass_local_v2_import_replay(client.data(),session.data(),job.data());
+    if(rc!=MYPASS_OK)return finish(rc,"Could not start the import.");
+    auto cancelJob=[&](int code,const QString &text){cancelImport(job);return finish(code,text);};
+    const auto deadline=mypass_local_v2_now_ms()+60000;
+    while((rc=reviewImport(job,counts))==1){
+      if(stop->load()||mypass_local_v2_now_ms()>deadline)return cancelJob(MYPASS_CANCELED,"Import canceled.");
+      QThread::msleep(30);
+    }
+    if(rc!=MYPASS_OK)return cancelJob(rc,"Could not read the encrypted copy.");
+    if(!counts[1])return cancelJob(MYPASS_INVALID,"No supported items in the copy.");
+    if(counts[4]&&(rc=setImportDefault(job,0))!=MYPASS_OK)return cancelJob(rc,"Website rules could not be applied.");
+    if(!account.isEmpty()){
+      const auto proof=call(MYPASS_EXCHANGE_PORTABLE,account,stop);
+      if((proof.status!=MYPASS_OK&&proof.status!=MYPASS_COMMITTED)||proof.payload.bytes!=QByteArray(1,char(1)))
+        return cancelJob(MYPASS_UNAVAILABLE,"Could not verify linked devices. Retry after sync.");
+    }
+    if(stop->load())return cancelJob(MYPASS_CANCELED,"Import canceled.");
+    rc=commitImport(job,inserted);
+    if(rc!=MYPASS_OK&&rc!=MYPASS_COMMITTED)return cancelJob(rc,"Could not confirm import. The encrypted copy is safe.");
+    return finish(rc,QString("%1 added. %2 of %3 supported, including %4 passkeys.").arg(inserted)
+       .arg(qulonglong(counts[1])).arg(qulonglong(counts[0])).arg(qulonglong(counts[2])));
+  }
   int cancel(const Pending &p) {
     return mypass_local_v2_cancel(client.data(), p.expected.data(),
                                   p.admission.data());
@@ -390,12 +449,18 @@ public:
     l.owned = rc == MYPASS_OK;
     return rc;
   }
-  int wait(const Pending &p, Lease &l, const std::atomic_bool *stop = nullptr) {
+  int wait(const Pending &p, Lease &l, const std::atomic_bool *stop = nullptr, const std::atomic_bool *abandon = nullptr) {
     unsigned pause = 1;
     for (;;) {
       if (stop && stop->load()) {
         cancel(p);
         return MYPASS_CANCELED;
+      }
+      // A browser can leave while the vault stays open. Drain the terminal
+      // reply even if cancellation loses the race with publication.
+      if (abandon && abandon->load()) {
+        cancel(p);
+        abandon = nullptr;
       }
       // A ready terminal receipt can remain valid after the admission deadline.
       // Poll once before deciding to cancel a still-pending request. Do not
@@ -412,10 +477,10 @@ public:
     }
   }
   Answer call(int op, const QByteArray &payload = {},
-              const std::atomic_bool *stop = nullptr) {
+              const std::atomic_bool *stop = nullptr, const std::atomic_bool *abandon = nullptr) {
     Answer a;
     Pending p;
-    if (stop && stop->load()) {
+    if ((stop && stop->load()) || (abandon && abandon->load())) {
       a.status = MYPASS_CANCELED;
       return a;
     }
@@ -429,13 +494,15 @@ public:
     a.durable = p.durable;
     if (op == MYPASS_RECONCILE && payload.size() == 16)
       a.queried = readId(payload.constData());
-    if ((op == MYPASS_READ_LOCAL || op == MYPASS_TOTP_CODE) && payload.size() == 32) {
+    if (((op==MYPASS_LOGIN_NOTES || op==MYPASS_READ_LOCAL || op==MYPASS_TOTP_CODE || op==MYPASS_TOTP_OPTIONS || op==MYPASS_ATTACHMENTS) && payload.size()==32) ||
+        (op==MYPASS_READ_ATTACHMENT && payload.size()==64)) {
       a.readItem = readId(payload.constData());
       a.readRevision = readId(payload.constData() + 16);
     }
     if ((op==MYPASS_PORTABLE_PREVIEW&&payload.size()==33)||
         (op==MYPASS_PORTABLE_FIELD&&payload.size()>=35)||
         (op==MYPASS_PORTABLE_TOTP&&payload.size()>=32)||
+        (op==MYPASS_PORTABLE_EDIT_FORM&&payload.size()>=32)||
         (op==MYPASS_PORTABLE_EDIT_PREPARE&&payload.size()>=35)) {
       a.readItem=readId(payload.constData());a.readRevision=readId(payload.constData()+16);
       if(op==MYPASS_PORTABLE_FIELD){a.portableKind=quint8(payload[32]);a.portableIndex=qFromLittleEndian<quint16>(payload.constData()+33);}
@@ -448,14 +515,14 @@ public:
       a.supplementalKind=quint8(payload[32]);
       if(op==MYPASS_SUPPLEMENTAL_FIELD) a.supplementalField=quint8(payload[33]);
     }
-    if ((op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP || op==MYPASS_REPLACE_SUPPLEMENTAL ||op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO) &&
+    if ((op == MYPASS_TRASH_BATCH || op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_REPLACE || op == MYPASS_REPLACE_TOTP || op == MYPASS_EDIT_TOTP_METADATA || op==MYPASS_REPLACE_SUPPLEMENTAL ||op==MYPASS_PORTABLE_EDIT_BATCH || op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO) &&
         payload.size() >= 32)
       a.target = readId(payload.constData());
     a.deadline = p.deadline;
     // No automatic retries. Retain the operation ID for uncertain writes.
     a.status = p.durable == Id{} ? MYPASS_UNAVAILABLE : MYPASS_UNCERTAIN;
     Lease l;
-    const int polled = wait(p, l, stop);
+    const int polled = wait(p, l, stop, abandon);
     if (polled != MYPASS_OK) {
       if (p.durable == Id{})
         a.status = polled;
@@ -464,7 +531,7 @@ public:
     auto stale = [&] {
       return p.expected != session || (stop && stop->load());
     };
-    if (stale() || l.length < 36 || l.length > MYPASS_LOCAL_MAX_REQUEST + 64)
+    if (stale() || l.length < 36 || l.length > (op==MYPASS_READ_ATTACHMENT ? MYPASS_LOCAL_FILE_FRAME : MYPASS_LOCAL_MAX_REQUEST + 64))
       return a;
     Buffer reply;
     reply.bytes.resize(qsizetype(l.length));
@@ -499,26 +566,26 @@ public:
       // Only an exact copied terminal error reaches this branch, even if late.
       a.definitelyNotCommitted =
           code == MYPASS_TOO_LARGE || code == MYPASS_CANCELED || code == MYPASS_STALE_ITEM ||
-          ((op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO)&&
+          ((op==MYPASS_TRASH_BATCH||op==MYPASS_ATTACH||op==MYPASS_ARCHIVE||op==MYPASS_PORTABLE_EDIT_BATCH || op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO)&&
            (code==MYPASS_INVALID||code==MYPASS_AUTHENTICATION||code==MYPASS_UNAVAILABLE||code==MYPASS_MISSING||code==MYPASS_CLOCK));
       return a;
     }
     if (op == MYPASS_EXCHANGE && l.length != 36) return a;
     if (op==MYPASS_EXCHANGE_PORTABLE && (l.length!=37 || quint8(b[36])>1)) return a;
-    const bool portableMutation=op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO;
+    const bool portableMutation=op==MYPASS_PORTABLE_EDIT_BATCH || op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO;
     const bool noChange=portableMutation&&code==MYPASS_OK&&l.length==36;
     if (!noChange&&!((op == MYPASS_EXCHANGE || op==MYPASS_EXCHANGE_PORTABLE) && code == MYPASS_COMMITTED) &&
-        code != (p.durable == Id{} ? MYPASS_OK : MYPASS_COMMITTED))
+        code != (p.durable == Id{} && op != MYPASS_DESKTOP_PASSKEY_CREATE ? MYPASS_OK : MYPASS_COMMITTED))
       return a;
     const bool promote = op == MYPASS_CREATE || op == MYPASS_UNLOCK || op == MYPASS_UNLOCK_LINKED;
-    const bool disclosure = op == MYPASS_LIVE || op == MYPASS_TRASH ||
+    const bool disclosure = op==MYPASS_DUPLICATES || op==MYPASS_ATTACHMENTS || op==MYPASS_READ_ATTACHMENT || op == MYPASS_LIVE || op == MYPASS_TRASH ||
                             op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
                             op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH ||
-                            op == MYPASS_TOTP_CODE || op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE ||
+                            op == MYPASS_TOTP_CODE || op == MYPASS_TOTP_OPTIONS || op == MYPASS_LOGIN_NOTES || op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE ||
                             op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
-                            op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_EDIT_PREPARE||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
+                            op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_EDIT_FORM||op==MYPASS_PORTABLE_EDIT_PREPARE||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
                             op==MYPASS_PREVIEW_PORTABLE_LIVE||op==MYPASS_PREVIEW_PORTABLE_TRASH||
-                            op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED;
+                            op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_PASSKEY_CREATE||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED;
     // Rust Reply.deadline is nonzero only for promotion or successful
     // disclosure. Keep exact nonpromotion COMMITTED receipts after a clock
     // boundary; do not use a late promotion or display a late disclosure.
@@ -546,9 +613,9 @@ public:
         return a;
       session = next;
     }
-    if (op == MYPASS_INSERT || op == MYPASS_REPLACE || op == MYPASS_INSERT_TOTP ||
+    if (op == MYPASS_ARCHIVE || op == MYPASS_ATTACH || op == MYPASS_INSERT || op == MYPASS_REPLACE || op == MYPASS_INSERT_TOTP ||
         op == MYPASS_INSERT_SUPPLEMENTAL || op == MYPASS_REPLACE_SUPPLEMENTAL ||
-        op == MYPASS_REPLACE_TOTP || op == MYPASS_DELETE ||
+        op == MYPASS_REPLACE_TOTP || op == MYPASS_EDIT_TOTP_METADATA || op == MYPASS_TRASH_BATCH || op == MYPASS_DELETE ||
         op == MYPASS_RESTORE || portableMutation) {
       if (!noChange&&(l.length != 85 || readId(b + 36) != p.durable ||
           readId(b + 52) == Id{} || readId(b + 68) == Id{} ||

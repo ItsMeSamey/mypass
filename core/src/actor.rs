@@ -9,7 +9,7 @@ use crate::portable_import::Plan;
 struct ImportJob {
     id:Id, session:Id, generation:u64,
     canceled:Arc<AtomicBool>,
-    result:Option<Result<Plan>>,
+    reviewed:bool, result:Option<Result<Plan>>,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct ImportReview {
@@ -65,6 +65,7 @@ struct State {
     request: Id,
     phase: Phase,
     import: Option<ImportJob>,
+    import_key: Option<Zeroizing<[u8;32]>>,
 }
 impl State {
     fn retire_import(&mut self) {
@@ -74,7 +75,7 @@ impl State {
     // caller can consume the failure, then reauthenticate with a fresh
     // admission. Only successful authentication grants a new active token.
     fn storage_failed(&mut self) -> Result<()> {
-        self.active = false;
+        self.active = false; self.import_key=None;
         self.retire_import();
         let Some(next) = self.generation.checked_add(1) else {
             self.closed = true;
@@ -132,7 +133,7 @@ impl Client {
         let session = token()?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State { used:HashSet::new(), session, generation: 1, active: false, closed: false,
-                canceled: false, request: [0;16], phase: Phase::Idle, import:None }),
+                canceled: false, request: [0;16], phase: Phase::Idle, import_key:None,import:None }),
             wake: Condvar::new(),
         });
         let saved_path = path.clone();
@@ -160,7 +161,7 @@ impl Client {
             if s.import.is_some() {return Err(Error::Busy);}
             let id=token()?;let generation=s.generation;
             let canceled=Arc::new(AtomicBool::new(false));
-            s.import=Some(ImportJob{id,session,generation,canceled:canceled.clone(),result:None});
+            s.import=Some(ImportJob{id,session,generation,canceled:canceled.clone(),reviewed:false,result:None});
             (id,generation,canceled)
         };
         let shared=self.shared.clone();
@@ -180,10 +181,37 @@ impl Client {
         }
     }
     #[cfg(target_os="linux")]
-    pub(crate) fn begin_terminal_import(&self,session:Id,cli:crate::bitwarden_cli::TrustedCli,
-        runtime:PathBuf,stdin:std::fs::File,stderr:std::fs::File)->Result<Id>{
+    pub(crate) fn begin_replay(&self,session:Id)->Result<Id>{
+        let path=self.path.clone();
+        let key=self.replay_key(session)?;
         self.begin_import_job(session,move|cancel|{
-            crate::bitwarden_cli::terminal_plan(cli,&runtime,stdin,stderr,cancel).map_err(|e|{
+            let plan=crate::bitwarden_cli::offline(&path,&key,&cancel,|_|{}).map_err(|_|Error::Unavailable)?;
+            if std::env::var("MYPASS_IMPORT_REPORT").as_deref()==Ok("1") {
+                let secure=plan.entries.iter().filter(|e|e.login.is_none() && e.supplement.is_none()).count();
+                let notes=plan.entries.iter().filter(|e|e.notes.as_ref().is_some_and(|s|!s.is_empty())).count();
+                let logins=plan.entries.iter().filter(|e|e.login.is_some()).count();
+                let trash=plan.entries.iter().filter(|e|e.deleted.is_some()).count();
+                let archive=plan.entries.iter().filter(|e|e.archived.is_some()).count();
+                let restricted=plan.entries.iter().filter_map(|e|e.login.as_ref())
+                    .flat_map(|login|&login.passkeys).filter(|key|key.requires_credential_id).count();
+                eprintln!("MYPASS_COUNTS {secure} {notes} {logins} {trash} {archive} {restricted}");
+            }
+            Ok(plan)
+        })
+    }
+    #[cfg(target_os="linux")]
+    fn replay_key(&self,session:Id)->Result<Zeroizing<[u8;32]>>{
+        let s=self.shared.get()?;
+        if !s.active || s.session!=session {return Err(Error::Locked);}
+        s.import_key.clone().ok_or(Error::Locked)
+    }
+    #[cfg(target_os="linux")]
+    pub(crate) fn begin_terminal_import(&self,session:Id,cli:Option<crate::bitwarden_cli::TrustedCli>,
+        runtime:PathBuf,stdin:std::fs::File,stderr:std::fs::File)->Result<Id>{
+        let path=self.path.clone();
+        let key=self.replay_key(session)?;
+        self.begin_import_job(session,move|cancel|{
+            crate::bitwarden_cli::terminal_plan(cli,&runtime,stdin,stderr,cancel,&path,&key).map_err(|e|{
                 use crate::bitwarden_cli::CliError::*;
                 match e {Trust|Authentication=>Error::Authentication, Bounds=>Error::TooLarge,
                     Changed=>Error::Conflict, Canceled=>Error::Canceled, _=>Error::Unavailable}
@@ -199,7 +227,7 @@ impl Client {
             .ok_or(Error::Missing)?;
         match job.result.as_ref(){
             None=>Ok(None),
-            Some(Ok(plan))=>Ok(Some(ImportReview::of(plan))),
+            Some(Ok(plan))=>{job.reviewed=true;Ok(Some(ImportReview::of(plan)))},
             Some(Err(e))=>{let e=*e;s.retire_import();Err(e)}
         }
     }
@@ -230,10 +258,15 @@ impl Client {
         if admission==[0;16]||!(1..=120000).contains(&deadline.saturating_sub(wire::now())){return Err(Error::Invalid);}
         if s.used.len()>=ADMISSIONS{return Err(Error::Resource);}
         if s.used.contains(&admission){return Err(Error::Conflict);}
-        let job=s.import.as_ref().filter(|j|j.id==id&&j.session==session&&j.generation==s.generation)
+        let generation=s.generation;
+        let job=s.import.as_mut().filter(|j|j.id==id&&j.session==session&&j.generation==generation)
             .ok_or(Error::Missing)?;
-        let plan=job.result.as_ref().ok_or(Error::Busy)?.as_ref().map_err(|e|*e)?;
-        if !plan.ready_to_commit(){return Err(Error::Unavailable);}
+        let plan=job.result.as_mut().ok_or(Error::Busy)?.as_mut().map_err(|e|*e)?;
+        // Commit after review authorizes only the accepted subset.
+        if !job.reviewed || plan.entries.is_empty(){return Err(Error::Unavailable);}
+        let rejected=std::mem::take(&mut plan.report.rejected);
+        if !plan.ready_to_commit(){plan.report.rejected=rejected;return Err(Error::Unavailable);}
+        plan.report.records=plan.entries.len();
         let mut job=s.import.take().ok_or(Error::Missing)?;
         let plan=job.result.take().ok_or(Error::Missing)??;
         s.used.insert(admission);s.request=admission;s.canceled=false;
@@ -271,7 +304,7 @@ impl Client {
         let mut s = self.shared.get()?;
         if s.closed { return Err(Error::Closed); }
         if s.session != expected { return Err(Error::Locked); }
-        s.active = false;
+        s.active = false; s.import_key=None;
         s.retire_import();
         s.canceled = true;
         s.session = [0;16];
@@ -361,7 +394,7 @@ impl Client {
         {
             let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             s.closed = true;
-            s.active = false;
+            s.active = false; s.import_key=None;
             s.retire_import();
             s.phase = Phase::Idle;
             self.shared.wake.notify_one();
@@ -386,8 +419,6 @@ struct Worker<'a> {
     edit_grant:Option<crate::portable_edit::Grant>,
     #[cfg(all(feature = "centeral",target_os = "linux"))]
     sync: Option<(String,crate::crypto::Session)>,
-    #[cfg(all(feature = "centeral",target_os = "linux"))]
-    portable_key:Option<crate::crypto::Session>,
     #[cfg(all(feature = "centeral",target_os = "linux"))]
     portable_ready:Option<(crate::sync::portable::Ready,u64)>,
 }
@@ -418,29 +449,30 @@ fn current_change(engine:&Engine,change:&crate::history::Change,totp:bool) -> Re
 impl Worker<'_> {
     fn execute(&mut self, r: Request, fence: impl FnOnce() -> Result<()> + Send, _live: impl Fn() -> bool + Sync)
         -> Result<(Secret, Option<Id>, Option<crate::totp::Window>)> {
-        if !matches!(&r.op,Op::PortableEditCommit(..)){self.edit_grant=None;}
+        if !matches!(&r.op,Op::PortableEditCommit(..)|Op::PortableEditBatch(..)){self.edit_grant=None;}
         let payload = match r.op {
             Op::Create(pass) => {
                 if self.bound.is_some() { return Err(Error::Conflict); }
                 let session = token()?;
-                let engine = Engine::create(self.path, &pass, r.durable, fence)?;
+                let mut engine = Engine::create(self.path, &pass, r.durable, fence)?;
+                engine.collect_deposits(self.path, || true)?;
                 self.bound = Some(engine.id());
                 self.engine = Some(engine);
                 return Ok((Zeroizing::new(Vec::new()),Some(session),None));
             }
             Op::Unlock(pass, _link) => {
                 let session = token()?;
-                let engine = Engine::unlock(self.path, &pass, self.bound)?;
+                let mut engine = Engine::unlock(self.path, &pass, self.bound)?;
                 #[cfg(all(feature = "centeral",target_os = "linux"))]
                 {
                     self.portable_ready=None;
                     self.sync = if let Some((account,origin)) = _link {
                         if engine.creation() != origin { return Err(Error::Authentication); }
                         let key = crate::sync::key(&account, &pass)?;
-                        self.portable_key=Some(crate::sync::portable::key(&account,&pass)?);
                         Some((account,key))
-                    } else { self.portable_key=None;None };
+                    } else { None };
                 }
+                engine.collect_deposits(self.path, _live)?;
                 self.bound = Some(engine.id());
                 self.engine = Some(engine);
                 return Ok((Zeroizing::new(Vec::new()),Some(session),None));
@@ -465,7 +497,7 @@ impl Worker<'_> {
                         self.portable_ready=None;
                         let (account,_)=self.sync.as_ref().ok_or(Error::Locked)?;
                         if account!=&expected{return Err(Error::Authentication);}
-                        let key=self.portable_key.as_ref().ok_or(Error::Locked)?;
+                        let key=&self.sync.as_ref().ok_or(Error::Locked)?.1;
                         let ready=crate::sync::portable::desktop(self.path,account,key,engine,fence,_live)?;
                         let verified=ready.is_some();
                         self.portable_ready=ready.map(|r|(r,wire::now()));
@@ -487,10 +519,19 @@ impl Worker<'_> {
                     Op::List(view) => wire::summaries(engine.history().summaries(view)),
                     Op::Preview(view, offset) => wire::previews(engine.history().preview_heads(view), offset)?,
                     Op::PreviewTotp(view, offset) => wire::previews_with_totp(engine.history().preview_heads(view), offset,true)?,
-                    Op::PreviewPortable(view,offset)=>wire::previews_portable(engine.history().preview_heads(view),offset)?,
+                    Op::PreviewPortable(view,offset)=>wire::previews_portable(engine.history(),view,offset)?,
                     Op::PortablePreview(item,view)=>{
                         let Some(crate::Item::Portable{entry})=engine.history().current_head(item,view) else{return stale_item(engine,self.path);};
-                        crate::portable_local::preview(entry)?
+                        crate::portable_local::preview(entry,view==crate::history::View::Live)?
+                    }
+                    Op::PortableEditForm(item,proof)=>{
+                        let (grant,form)=crate::portable_edit::Grant::prepare_form(engine,self.path,item,proof.as_deref().map(Vec::as_slice))?;
+                        self.edit_grant=Some(grant);form
+                    }
+                    Op::PortableEditBatch(item,id,edits)=>{
+                        let grant=self.edit_grant.take().ok_or(Error::StaleItem)?;
+                        grant.admit_form(engine,item,id)?;
+                        wire::receipt(engine.edit_form(self.path,r.durable,item,&edits,linked,fence)?)
                     }
                     Op::PortableEditPrepare(item,selector,proof)=>{
                         let (grant,view)=crate::portable_edit::Grant::prepare(engine,self.path,item,selector,proof.as_deref().map(Vec::as_slice))?;
@@ -525,9 +566,40 @@ impl Worker<'_> {
                     }
                     Op::DesktopFillDiscover(query)=>crate::portable_web_login::desktop_discover(engine,&query)?,
                     Op::DesktopFillSelected(query,item,proof)=>crate::portable_web_login::desktop_reveal(engine,self.path,&query,item,proof.as_deref().map(Vec::as_slice))?,
+                    Op::DesktopPasskeyCreate(request,password)=>{
+                        #[cfg(all(feature="centeral",target_os="linux"))]
+                        { self.portable_ready=None; }
+                        request.register(engine,self.path,&password,fence)?
+                    }
                     Op::DesktopPasskeyDiscover(request)=>crate::portable_ceremony::desktop_discover(engine,&request)?,
                     Op::DesktopPasskeyAssert(request,item,credential,password)=>
                         crate::portable_ceremony::desktop_assert(engine,self.path,&request,item,&credential,&password)?,
+                    Op::Duplicates=>{
+                        let groups=engine.history().duplicate_groups();
+                        let bytes=serde_json::to_vec(&groups).map_err(|_|Error::Invalid)?;
+                        if bytes.len()>wire::MAX_REQUEST{return Err(Error::TooLarge);}
+                        zeroize::Zeroizing::new(bytes)
+                    }
+                    Op::CleanDuplicates=>{
+                        let (moved,restored,ambiguous,groups)=engine.cleanup_duplicates(self.path,crate::token()?,fence)?;
+                        let mut counts=Zeroizing::new(Vec::with_capacity(16));
+                        for n in [moved,restored,ambiguous,groups] { counts.extend_from_slice(&(n as u32).to_le_bytes()); }
+                        counts
+                    }
+                    Op::TrashBatch(items)=>wire::receipt(Some(engine.trash_batch(self.path,r.durable,items,fence)?)),
+                    Op::Archive(parent,flag)=>wire::receipt(Some(engine.archive(self.path,r.durable,parent,flag,fence)?)),
+                    Op::Attachments(parent)=>crate::attachments::list(engine.history(),parent)?,
+                    Op::ReadAttachment(parent,item)=>crate::attachments::decode(engine.history().attachment(parent,item)?)?,
+                    Op::Attach(parent,mut upload)=>{
+                        let receipt=engine.attach(self.path,r.durable,parent,std::mem::take(&mut upload.name),
+                            std::mem::take(&mut upload.data),fence)?;
+                        wire::receipt(Some(receipt))
+                    }
+                    Op::LoginNotes(item) => {
+                        let Some(crate::Item::Login{notes,..})=engine.history().current_head(item,crate::history::View::Live)
+                            else{return stale_item(engine,self.path);};
+                        Zeroizing::new(notes.as_deref().unwrap_or_default().as_bytes().to_vec())
+                    }
                     Op::Read(item) => {
                         if engine.history().current_head(item,crate::history::View::Live).is_none() {
                             return stale_item(engine,self.path);
@@ -561,11 +633,30 @@ impl Worker<'_> {
                         } else {Change::Insert(edit.materialize(None)?)};
                         wire::receipt(Some(engine.change(self.path,r.durable,change,fence)?))
                     }
-                    Op::TotpCode(item) => {
-                        if engine.history().current_head(item,crate::history::View::Live).is_none() {
-                            return stale_item(engine,self.path);
+                    Op::TotpOptions(item) => {
+                        let Some(crate::Item::Totp{algorithm,digits,period,..})=
+                            engine.history().current_head(item,crate::history::View::Live)
+                            else{return stale_item(engine,self.path);};
+                        let alg=match algorithm.as_str(){"SHA1"=>1,"SHA256"=>2,"SHA512"=>3,_=>return Err(Error::Invalid)};
+                        let mut bytes=Zeroizing::new(vec![alg,*digits]);
+                        bytes.extend_from_slice(&period.to_le_bytes());
+                        bytes
+                    }
+                    Op::TotpMetadata(item,metadata) => {
+                        if engine.known_request(r.durable) {
+                            crate::storage::confirm(self.path,&engine.snapshot())?;
+                            return Err(Error::Conflict);
                         }
-                        let (code, window) = crate::totp::current(engine.history().totp_item(item)?)?;
+                        let Some(crate::Item::Totp{secret_base32,..})=
+                            engine.history().current_head(item,crate::history::View::Live)
+                            else{return stale_item(engine,self.path);};
+                        let change=crate::history::Change::Replace(item,metadata.with_seed(secret_base32)?);
+                        wire::receipt(Some(engine.change_totp(self.path,r.durable,change,fence)?))
+                    }
+                    Op::TotpCode(item) => {
+                        let Some(current)=engine.history().current_head(item,crate::history::View::Live)
+                            else{return stale_item(engine,self.path);};
+                        let (code, window) = crate::totp::current(current)?;
                         return Ok((code,None,Some(window)));
                     }
                     Op::Edit(change) => {
@@ -598,8 +689,6 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         #[cfg(all(feature = "centeral",target_os = "linux"))]
         sync: None,
         #[cfg(all(feature = "centeral",target_os = "linux"))]
-        portable_key:None,
-        #[cfg(all(feature = "centeral",target_os = "linux"))]
         portable_ready:None,
     };
     let mut generation = 1;
@@ -614,7 +703,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
             drop(s);
             w.engine = None;w.edit_grant=None;
             #[cfg(all(feature = "centeral",target_os = "linux"))]
-            { w.sync = None; w.portable_key=None; w.portable_ready=None; }
+            { w.sync = None;  w.portable_ready=None; }
             continue;
         }
         let Phase::Queued(r) = std::mem::replace(&mut s.phase, Phase::Working)
@@ -622,8 +711,9 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let id = r.id;
         let deadline = r.deadline;
         let skip = s.canceled || r.expected != s.session || deadline <= wire::now();
-        let needs_snapshot = matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::ImportPlan(_) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
-        let disclosure = matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
+        let registration=matches!(&r.op,Op::DesktopPasskeyCreate(..));
+        let needs_snapshot = registration || matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::LoginNotes(_) | Op::Duplicates | Op::Attachments(_) | Op::ReadAttachment(..) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::TotpOptions(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::ImportPlan(_) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableEditForm(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
+        let disclosure = matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::LoginNotes(_) | Op::Duplicates | Op::Attachments(_) | Op::ReadAttachment(..) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::TotpOptions(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableEditForm(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
         drop(s);
         let result = if skip { Err(Error::Canceled) } else {
             w.execute(r, || shared.fence(generation,deadline), || {
@@ -652,7 +742,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
                 if !s.active {
                     w.engine = None;w.edit_grant=None;
                     #[cfg(all(feature = "centeral",target_os = "linux"))]
-                    { w.sync = None; w.portable_key=None; w.portable_ready=None; }
+                    { w.sync = None;  w.portable_ready=None; }
                 }
                 (Error::Canceled as i32, Zeroizing::new(Vec::new()), None, None)
             }
@@ -661,6 +751,8 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
                 (err as i32,Zeroizing::new(Vec::new()),None,None)
             }
         };
+        #[cfg(target_os="linux")]
+        if promote.is_some() { s.import_key=w.engine.as_ref().map(Engine::import_key); }
         let mut bytes = Zeroizing::new(Vec::with_capacity(36 + payload.len()));
         bytes.extend_from_slice(&id);
         bytes.extend_from_slice(&code.to_le_bytes());
@@ -671,7 +763,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
                 Some(w.engine.as_ref().ok_or(Error::Locked)?.snapshot())
             } else { None },
             bytes, lease:None, promote, copied:false, code_window,
-            deadline: if promote.is_some() || (disclosure && code == 0) { deadline } else { 0 },
+            deadline: if promote.is_some() || (registration && code >= 0) || (disclosure && code == 0) { deadline } else { 0 },
         });
     }
 }
@@ -685,7 +777,7 @@ mod tests {
         let mut s = State {
             session:lease.session, generation:3, active:false, closed:false, canceled:false,
             request:lease.admission, used:HashSet::from([lease.admission]),
-            import:None,phase:Phase::Ready(Reply {
+            import_key:None,import:None,phase:Phase::Ready(Reply {
                 bytes:Zeroizing::new(vec![0;36]), lease:Some(lease), snapshot:None,
                 promote:Some([4;16]), copied:false, deadline:10, code_window:None,
             }),
@@ -703,7 +795,7 @@ mod tests {
     fn publication_fence_orders_cancel_lock_and_expiry() {
         let shared = Shared {
             state: Mutex::new(State { used:HashSet::new(), session:[1;16], generation:7, active:true,
-                closed:false, canceled:false, request:[2;16], import:None,phase:Phase::Working }),
+                closed:false, canceled:false, request:[2;16], import_key:None,import:None,phase:Phase::Working }),
             wake:Condvar::new(),
         };
         assert_eq!(shared.fence(6,u64::MAX),Err(Error::Canceled));
@@ -727,7 +819,7 @@ mod lifecycle_tests {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     used:HashSet::new(),session:[1;16],generation:3,active:true,closed:false,
-                    canceled:false,request:[3;16],import:None,phase:Phase::Working,
+                    canceled:false,request:[3;16],import_key:None,import:None,phase:Phase::Working,
                 }),
                 wake:Condvar::new(),
             }),
@@ -759,7 +851,7 @@ mod recovery_tests {
     fn request(token:Id,n:u8,op:Op) -> Request {
         Request {
             id:[n;16],expected:token,deadline:wire::now()+120000,
-            durable:if matches!(&op, Op::Create(_) | Op::Edit(_) | Op::PortableEditCommit(..) | Op::PortableUndo(..)) { [n+100;16] } else { [0;16] },
+            durable:if matches!(&op, Op::Create(_) | Op::Edit(_) | Op::PortableEditCommit(..) | Op::PortableEditBatch(..) | Op::PortableUndo(..)) { [n+100;16] } else { [0;16] },
             op,
         }
     }
@@ -778,6 +870,86 @@ mod recovery_tests {
         c.release(lease).unwrap();
         assert_eq!(i32::from_le_bytes(reply[16..20].try_into().unwrap()),status);
         reply
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn portable_ceremony_desktop_creation_through_actor_and_reopen() {
+        use data_encoding::BASE64URL_NOPAD as b64;
+        use p256::{pkcs8::DecodePublicKey,ecdsa::{VerifyingKey, Signature, signature::Verifier}};
+        use serde_json::{json, Value};
+        use sha2::{Digest,Sha256};
+        fn decode(v:&Value)->Vec<u8>{ b64.decode(v.as_str().unwrap().as_bytes()).unwrap() }
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("fixture");
+        let (c,locked)=Client::open(path.clone()).unwrap();
+        let pass=b"synthetic desktop vault";
+        let auth=call(&c,request(locked,1,Op::Create(Zeroizing::new(pass.to_vec()))),2);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let frame=|n:u8, req:&Value, password:&[u8]| {
+            let mut raw=vec![2,0];
+            raw.extend_from_slice(&[n;16]);
+            raw.extend_from_slice(&session);
+            raw.extend_from_slice(&(wire::now()+120000).to_le_bytes());
+            raw.push(47);
+            raw.extend_from_slice(&[0;16]);
+            let data=serde_json::to_vec(req).unwrap();
+            raw.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&data);
+            raw.extend_from_slice(password);
+            Request::parse(&raw)
+        };
+        let mut req=json!({"origin":"https://login.example.org","rpId":"example.org",
+            "username":"fixture","userHandle":"AQID","excludeCredentialIds":[],"challenge":b64.encode(&[44;32])});
+        for (k,v) in [("origin",json!("https://other.example.com")),("origin",json!("https://login.example.org/")),
+             ("rpId",json!("org")),("challenge",json!("AB")),("userHandle",json!("")),
+             ("userHandle",json!(b64.encode(&[1;65]))),("uv",json!(true)),("excludeCredentialIds",json!(["AQ","AQ"]))]{
+            let mut bad=req.clone();bad[k]=v;
+            assert!(frame(2,&bad,pass).is_err());
+        }
+        for bad in [&[][..],&[255],&[97;1025]] {assert!(frame(2,&req,bad).is_err());}
+        let before=std::fs::read(&path).unwrap();
+        call(&c,frame(2,&req,b"wrong").unwrap(),Error::Authentication as i32);
+        assert_eq!(std::fs::read(&path).unwrap(),before);
+        let created=call(&c,frame(3,&req,pass).unwrap(),2);
+        let result:Value=serde_json::from_slice(&created[36..]).unwrap();
+        assert_eq!(result.as_object().unwrap().len(),5);
+        let client:Value=serde_json::from_slice(&decode(&result["clientDataJSON"])).unwrap();
+        assert_eq!(client,json!({"type":"webauthn.create","origin":req["origin"],"challenge":req["challenge"],"crossOrigin":false}));
+        let id=decode(&result["credentialId"]);
+        let auth=decode(&result["authenticatorData"]);
+        assert_eq!(auth.len(),164);
+        assert_eq!(&auth[..32],&Sha256::digest(b"example.org")[..]);
+        assert_eq!(auth[32],0x4d);
+        assert_eq!(&auth[33..53],&[0;20]);
+        assert_eq!(&auth[53..55],&[0,32]);
+        assert_eq!(&auth[55..87],id.as_slice());
+        let spki=decode(&result["publicKey"]);
+        assert_eq!(spki.len(),91);
+        let key=VerifyingKey::from_public_key_der(&spki).unwrap();
+        assert_eq!(&auth[87..97],&[0xa5,1,2,3,0x26,0x20,1,0x21,0x58,32]);
+        assert_eq!(&auth[97..129],&spki[27..59]);
+        assert_eq!(&auth[129..132],&[0x22,0x58,32]);
+        assert_eq!(&auth[132..],&spki[59..]);
+        let att=decode(&result["attestationObject"]);
+        let prefix=data_encoding::HEXLOWER.decode(b"a363666d74646e6f6e656761747453746d74a068617574684461746158a4").unwrap();
+        assert_eq!(&att[..prefix.len()],prefix.as_slice());
+        assert_eq!(&att[prefix.len()..],auth.as_slice());
+        req["excludeCredentialIds"]=json!([result["credentialId"]]);
+        call(&c,frame(4,&req,pass).unwrap(),Error::ImportConflict as i32);
+        call(&c,request(session,5,Op::List(View::Live)),0);
+        c.close().unwrap();
+        let engine=Engine::unlock(&path,pass,None).unwrap();
+        assert_eq!(engine.history().count(),1);
+        let target=engine.history().summaries(View::Live)[0].item;
+        let query=json!({"origin":req["origin"],"rpId":"example.org","challenge":b64.encode(&[45;32]),"allowCredentialIds":[result["credentialId"]]});
+        let q=crate::portable_ceremony::DesktopRequest::parse(query.to_string().as_bytes()).unwrap();
+        let signed=crate::portable_ceremony::desktop_assert(&engine,&path,&q,target,&id,pass).unwrap();
+        let signed:Value=serde_json::from_slice(&signed).unwrap();
+        let mut input=decode(&signed["authenticatorData"]);
+        assert_eq!(input[32],0x0d);
+        input.extend_from_slice(&Sha256::digest(decode(&signed["clientDataJSON"])));
+        key.verify(&input,&Signature::from_der(&decode(&signed["signature"])).unwrap()).unwrap();
     }
 
     fn synthetic_import(note:&str)->Plan {
@@ -801,6 +973,29 @@ mod recovery_tests {
         let mut reply=Zeroizing::new(vec![0;len]);c.copy(lease,len,|bytes|reply.copy_from_slice(bytes)).unwrap();
         c.release(lease).unwrap();assert_eq!(i32::from_le_bytes(reply[16..20].try_into().unwrap()),status);reply
     }
+    #[test]
+    fn reviewed_subset_commits_once_with_rejected_rows() {
+        let dir=tempfile::tempdir().unwrap();
+        let (c,locked)=Client::open(dir.path().join("fixture")).unwrap();
+        let auth=call(&c,request(locked,1,Op::Create(Zeroizing::new(b"fixture pass".to_vec()))),2);
+        let session:Id=auth[20..36].try_into().unwrap();
+        for admission in [2u8,3] {
+            let job=c.begin_import_job(session,|_|{
+                let rows:Vec<_>=(1..=553).map(|i|serde_json::json!({
+                    "object":"item","id":format!("00112233-4455-6677-8899-{i:012x}"),
+                    "type":2,"name":"fixture","favorite":false,"notes":"private note",
+                    "secureNote":{"type":if i<=549{0}else{99}}
+                })).collect();
+                Ok(crate::portable_import::prepare_cli(&serde_json::to_vec(&rows).unwrap(),[7;32]).unwrap())
+            }).unwrap();
+            let review=await_review(&c,session,job);
+            assert_eq!((review.records,review.accepted,review.rejected),(553,549,4));
+            c.commit_import(session,job,[admission;16],wire::now()+10000).unwrap();
+            let result=await_commit(&c,session,[admission;16],2);
+            assert_eq!(u64::from_le_bytes(result[36..44].try_into().unwrap()),if admission==2{549}else{0});
+        }
+    }
+
     #[test]
     fn importer_review_exact_generation_commit_and_cancel(){
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("actor-fixture");
@@ -837,6 +1032,145 @@ mod recovery_tests {
         assert_eq!(c.commit_import(session,ready,[5;16],wire::now()+10000),Err(Error::Locked));
         assert_eq!(c.import_review(new,ready),Err(Error::Locked));
         c.close().unwrap();
+    }
+
+    #[test]
+    fn standalone_totp_metadata_keeps_seed_and_rejects_stale_or_replacement_payload() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("fixture");
+        let pass=b"synthetic standalone fixture";
+        let mut engine=Engine::create(&path,pass,[1;16],||Ok(())).unwrap();
+        let key="JBSWY3DPEHPK3PXP";
+        engine.change_totp(&path,[2;16],Change::Insert(Item::Totp{
+            title:"before".into(),issuer:"issuer".into(),account:"account".into(),
+            secret_base32:key.into(),algorithm:"SHA512".into(),digits:8,period:123,
+        }),||Ok(())).unwrap();
+        let item=engine.history().summaries(View::Live)[0].item;
+        drop(engine);
+        let (client,locked)=Client::open(path.clone()).unwrap();
+        let auth=call(&client,request(locked,1,Op::Unlock(Zeroizing::new(pass.to_vec()),None)),0);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let preview=call(&client,request(session,2,Op::TotpOptions(item)),0);
+        assert_eq!(&preview[36..],&[3,8,123,0,0,0]);
+        let edit=|op,n:u8,seed:&str|{
+            let mut frame=vec![2,0];
+            frame.extend_from_slice(&[n;16]);
+            frame.extend_from_slice(&session);
+            frame.extend_from_slice(&(wire::now()+120000).to_le_bytes());
+            frame.push(op);
+            frame.extend_from_slice(&[n+100;16]);
+            frame.extend_from_slice(&item.id);
+            frame.extend_from_slice(&item.revision);
+            frame.extend_from_slice(&[2,6,45,0,0,0]);
+            for field in ["after","new issuer","second",seed]{
+                frame.extend_from_slice(&(field.len() as u16).to_le_bytes());
+                frame.extend_from_slice(field.as_bytes());
+            }
+            Request::parse(&frame)
+        };
+        assert!(edit(51,3,key).is_err());
+        assert!(edit(17,3,"").is_err());
+        let receipt=call(&client,edit(51,3,"").unwrap(),2);
+        assert_eq!(&receipt[52..68],&item.id);
+        assert_ne!(&receipt[68..84],&item.revision);
+        call(&client,edit(51,4,"").unwrap(),Error::StaleItem as i32);
+        call(&client,request(session,5,Op::TotpOptions(item)),Error::StaleItem as i32);
+        client.close().unwrap();
+        let reopened=Engine::unlock(&path,pass,None).unwrap();
+        assert_eq!(reopened.history().count(),2);
+        let Item::Totp{title,issuer,account,secret_base32,algorithm,digits,period}=
+            reopened.history().preview_heads(View::Live)[0].1 else{panic!()};
+        assert!(title=="after" && issuer=="new issuer" && account=="second" && secret_base32==key);
+        assert!(algorithm=="SHA256" && *digits==6 && *period==45);
+    }
+
+    #[test]
+    fn desktop_portable_form_preserves_unedited_fields_and_consumes_scoped_grants() {
+        use crate::portable_edit::{Edit,Selector};
+        use serde_json::{json,Value};
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("fixture");
+        let pass=b"synthetic local vault";
+        let mut engine=Engine::create(&path,pass,[1;16],||Ok(())).unwrap();
+        let input=json!([{"object":"item","id":"00112233-4455-6677-8899-aabbccddeeff","type":1,
+            "name":"fixture","favorite":false,"reprompt":1,"notes":"synthetic note",
+            "fields":[{"name":"hidden","type":1,"value":"hidden-marker"}],
+            "login":{"username":"first","password":"password-marker","totp":"JBSWY3DPEHPK3PXP",
+                "uris":[{"uri":"https://example.org","match":1}]}}]);
+        let plan=crate::portable_import::prepare_cli(input.to_string().as_bytes(),[7;32]).unwrap();
+        engine.import_portable(&path,&plan,||Ok(())).unwrap();
+        let item=engine.history().summaries(View::Live)[0].item;
+        let before=engine.snapshot();
+        drop(engine);
+        let (client,locked)=Client::open(path.clone()).unwrap();
+        let proof=||Zeroizing::new(pass.to_vec());
+        let auth=call(&client,request(locked,1,Op::Unlock(proof(),None)),0);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let frame=|n:u8,op:u8,grant:Option<Id>,body:&[u8]|{
+            let mut raw=vec![2,0];
+            raw.extend_from_slice(&[n;16]);
+            raw.extend_from_slice(&session);
+            raw.extend_from_slice(&(wire::now()+120000).to_le_bytes());
+            raw.push(op);
+            raw.extend_from_slice(&[if op==49{n+100}else{0};16]);
+            raw.extend_from_slice(&item.id);
+            raw.extend_from_slice(&item.revision);
+            if let Some(id)=grant{raw.extend_from_slice(&id);}
+            raw.extend_from_slice(body);
+            Request::parse(&raw)
+        };
+        let grant=|response:&Value|->Id{data_encoding::BASE64URL_NOPAD.decode(
+            response["grant"].as_str().unwrap().as_bytes()).unwrap().try_into().unwrap()};
+        let form=|n|{
+            let raw=call(&client,frame(n,48,None,pass).unwrap(),0);
+            let view:Value=serde_json::from_slice(&raw[36..]).unwrap();
+            let text=view.to_string();
+            assert!(text.contains("synthetic note"));
+            for hidden in ["password-marker","hidden-marker","JBSWY3DPEHPK3PXP"]{assert!(!text.contains(hidden));}
+            assert!(view["editors"].as_array().unwrap().iter().any(|v|
+                v["selector"]==json!({"type":"field","kind":3,"index":0}) &&
+                v["view"]["concealed"]==true && v["view"]["value"].is_null()));
+            grant(&view)
+        };
+        let batch=|n,token,edits:Value,code|{
+            call(&client,frame(n,49,Some(token),edits.to_string().as_bytes()).unwrap(),code)
+        };
+        let stale=Error::StaleItem as i32;
+        let noop=json!([{"type":"title","value":"fixture"}]);
+        assert!(frame(2,48,None,&[0xff]).is_err());
+        assert!(frame(2,49,Some([0;16]),b"[]").is_err());
+        assert!(frame(2,49,Some([2;16]),b"{}").is_err());
+        call(&client,frame(2,48,None,b"").unwrap(),Error::Authentication as i32);
+        let token=form(3);
+        call(&client,request(session,4,Op::PortableEditCommit(item,token,Edit::Title{value:"forbidden".into()})),stale);
+        batch(5,token,noop.clone(),stale);
+        let single=call(&client,request(session,6,Op::PortableEditPrepare(item,Selector::Title,Some(proof()))),0);
+        batch(7,grant(&serde_json::from_slice(&single[36..]).unwrap()),noop.clone(),stale);
+        let token=form(8);
+        batch(9,token,json!([{"type":"title","value":"reject"},{"type":"totp","value":"invalid-fixture"}]),Error::Invalid as i32);
+        batch(10,token,noop.clone(),stale);
+        let token=form(11);
+        assert_eq!(batch(12,token,noop.clone(),0).len(),36);
+        batch(13,token,noop.clone(),stale);
+        let token=form(14);
+        call(&client,request(session,15,Op::List(View::Live)),0);
+        batch(16,token,noop,stale);
+        assert_eq!(&std::fs::read(&path).unwrap(),before.as_ref());
+        let token=form(17);
+        let receipt=batch(18,token,json!([{"type":"title","value":"updated"},
+            {"type":"field","kind":2,"index":0,"value":"second"},{"type":"favorite","value":true}]),2);
+        assert_eq!(&receipt[52..68],&item.id);
+        assert_ne!(&receipt[68..84],&item.revision);
+        call(&client,frame(19,48,None,pass).unwrap(),stale);
+        client.close().unwrap();
+        let reopened=Engine::unlock(&path,pass,None).unwrap();
+        assert_eq!(reopened.history().count(),2);
+        let Item::Portable{entry}=reopened.history().preview_heads(View::Live)[0].1 else{panic!()};
+        let mut expected=plan.entries[0].clone();
+        expected.title="updated".into();
+        expected.login.as_mut().unwrap().username=Some("second".into());
+        expected.favorite=true;
+        assert!(entry==&expected);
     }
 
     #[test]
@@ -929,7 +1263,7 @@ mod normal_item_selection_tests {
     const STALE: i32 = -17; // additive normal-item terminal status; baseline must fail closed before publication
     const PASS: &[u8] = b"synthetic desktop selection fixture";
     fn login(password:&str) -> Item {
-        Item::Login{title:"Fixture".into(),origin:"https://example.test".into(),username:"fixture".into(),password:password.into()}
+        Item::Login{notes:None,totp:None,title:"Fixture".into(),origin:"https://example.test".into(),username:"fixture".into(),password:password.into()}
     }
     fn reference(item:ItemRef) -> Vec<u8> {
         [item.id,item.revision].concat()
@@ -969,7 +1303,7 @@ mod normal_item_selection_tests {
     }
     fn worker(path:&Path,e:Engine)->Worker<'_> {
         Worker{path,bound:Some(e.id()),engine:Some(e),edit_grant:None,#[cfg(target_os="linux")] sync:None,
-            #[cfg(target_os="linux")] portable_key:None,#[cfg(target_os="linux")] portable_ready:None}
+            #[cfg(target_os="linux")] portable_ready:None}
     }
     fn supplemental_card(title:&str)->Item {
         Item::Card{title:title.into(),holder:"Synthetic Holder".into(),number:"0000000012345678".into(),

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Real unified command dispatch and untrusted parent denials; no user vault."""
-import json, os, struct, subprocess, sys
+import json, os, struct, subprocess, sys, tempfile
 from pathlib import Path
 binary=Path(sys.argv[1]).resolve(strict=True)
 assert binary.is_file() and os.getuid()!=0
@@ -18,15 +18,12 @@ for data in (b"",frame(wire)[:-1],struct.pack("<I",65537)):
  assert child.returncode!=0 and not child.stdout
 for args in ([origin,"extra"],["resume"],["other"],["sync","--unexpected"]):
  child=run(args,frame(wire));assert child.returncode!=0 and not child.stdout
-# Dynamic loader trace from this exact owned synthetic command, not a
-# /proc read of a user's running process. No Qt or UI mapping for registry.
-local_env=os.environ|{"LD_DEBUG":"libs"}
-child=subprocess.run([binary,"registry","list"],capture_output=True,env=local_env,timeout=4)
-assert child.returncode==0 and json.loads(child.stdout)["vaults"]==[]
-assert b"libmypass_core.so" in child.stderr
-for module in (b"libQt6",b"libmypass_ui.so",b"libGLX",b"libOpenGL"):
- assert module not in child.stderr
-child=subprocess.run([binary,"resume"],capture_output=True,env=local_env,timeout=4)
-assert child.returncode!=0 and not child.stdout
-assert b"libmypass_core.so" not in child.stderr and b"libQt6" not in child.stderr
+# The developer's registry may already contain vaults. Always query an empty
+# private directory, even when this test is run outside the packaging script.
+with tempfile.TemporaryDirectory(prefix="mypass-registry-",dir=os.getenv("MYPASS_TEST_TMPDIR") or Path.home()) as directory:
+ env=dict(os.environ, HOME=directory, XDG_RUNTIME_DIR=directory, XDG_DATA_HOME=directory)
+ child=subprocess.run([binary,"registry","list"],input=b"",capture_output=True,timeout=4,env=env)
+ assert child.returncode==0 and json.loads(child.stdout)["vaults"]==[]
+tags=subprocess.check_output(["readelf","-dW",binary])
+assert b"libmypass_" not in tags and b"RUNPATH" not in tags and b"RPATH" not in tags
 print("PASS real unified native framing and untrusted caller/command denials")

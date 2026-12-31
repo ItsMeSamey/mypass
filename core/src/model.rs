@@ -6,21 +6,29 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 // Declare the schema once. Only the private Serde adapter can serialize an Item.
 // Externally tagged variants avoid buffering an untyped object before dispatch.
 macro_rules! item_schema {
-    ($($variants:tt)*) => {
+    (Login { $($(#[$attr:meta])* $field:ident : $ty:ty),+ $(,)? }, $($variants:tt)*) => {
         /// Local sensitive data. Borrow fields when matching, as Drop wipes strings.
         /// Login origins are descriptive text, never authorization to autofill.
         #[derive(Clone, PartialEq, Zeroize, ZeroizeOnDrop)]
-        pub enum Item { $($variants)* }
+        pub enum Item { Login { $($field: $ty),+ }, $($variants)* }
 
         #[derive(Serialize, Deserialize)]
         #[serde(remote = "Item", deny_unknown_fields, rename_all = "snake_case")]
-        pub(crate) enum WireItem { $($variants)* }
+        pub(crate) enum WireItem { Login { $($(#[$attr])* $field: $ty),+ }, $($variants)* }
     };
 }
 
 item_schema! {
-    Login { title: String, origin: String, username: String, password: String },
+    Login {
+        title: String, origin: String, username: String, password: String,
+        #[serde(default, skip_serializing_if="Option::is_none")]
+        notes: Option<String>,
+        #[serde(default, skip_serializing_if="Option::is_none")]
+        totp: Option<String>,
+    },
     SecureNote { title: String, body: String },
+    Archive { parent: [u8; 16], archived: bool, sequence: u64 },
+    Attachment { parent: [u8; 16], name: String, content: String },
     /// Unpadded uppercase RFC 4648 Base32. Only dedicated code operations disclose digits.
     Totp {
         title: String, issuer: String, account: String, secret_base32: String,
@@ -72,10 +80,19 @@ pub(crate) fn base32(value: &str) -> bool {
 }
 
 impl Item {
+    pub(crate) fn hidden(&self) -> bool {
+        matches!(self,Self::Attachment{..}|Self::Archive{..})
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         let valid = match self {
-            Self::Login { title, origin, username, password } => {
+            Self::Login { title, origin, username, password, notes, totp } => {
+                if let Some(key) = totp.as_deref().filter(|s| !s.is_empty()) {
+                    if key.len() > 8192 {return Err(Error::TooLarge);}
+                    crate::portable_local::setup(key).map_err(|_| Error::Invalid)?;
+                }
                 label(title)
+                    && notes.as_ref().is_none_or(|n| n.len() <= 65_536)
                     && origin.len() <= 2048
                     && username.len() <= 1024
                     && !password.is_empty()
@@ -108,6 +125,8 @@ impl Item {
                     && phone.len() <= 128
                     && address.len() <= 4096
             }
+            Self::Archive { parent, sequence, .. } => *parent != [0;16] && *sequence > 0,
+            Self::Attachment { parent, name, content } => return crate::attachments::validate(*parent,name,content),
             Self::Portable { entry } => return entry.validate(),
             Self::Passkey { .. } | Self::Ssh { .. } => return Err(Error::Unavailable),
         };
@@ -146,6 +165,7 @@ mod tests {
     #[test]
     fn supported_fields_survive_round_trip() {
         let login = |name: &str| Item::Login {
+            notes: None, totp: None,
             title: "example".into(),
             origin: "https://example.invalid".into(),
             username: name.into(),

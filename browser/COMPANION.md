@@ -3,6 +3,8 @@
 Use **companion/** as the extension root. The earlier site-specific preview under **extension/** remains a separate fixture.
 
 - On a sign-in page, click **Fill login** beside the site name. Check the exact HTTPS site in desktop MyPass. Unlock, select a matching login and approve. Return to the same tab within ten seconds. Submit the form yourself.
+- Enable **Create and use passkeys**, grant access to HTTPS sites and reload open sign-in pages. Check the site and account in desktop MyPass before approving with your vault password. MyPass can register a new ES256 passkey or sign in with an existing one. The website finishes enrollment, so wait for its confirmation.
+- New passkeys are discoverable. MyPass reports this when a site requests the `credProps` extension at registration. The browser handles other extensions, conditional UI, cross-frame requests, cross-platform security keys and requests for identifying attestation. MyPass requires an active top-level HTTPS page and a user interaction. A canceled desktop request stops the operation.
 - **Open vault** launches MyPass. The generator uses Web Crypto in the popup. It keeps no history. Copying puts the generated value on the system clipboard, which may retain it.
 - Only fill sites you trust. The site and its scripts can read filled fields and may respond to input events.
 
@@ -11,7 +13,7 @@ Use **companion/** as the extension root. The earlier site-specific preview unde
 Run from this directory with Qt 6 Core, C++17, pkg-config, Node 22+ and GNU Make. The host uses the desktop parser in `../desktop/qt/browser_request.hpp`.
 
 ```sh
-make -f Companion.mk check
+make -f Companion.mk check HOST=/path/to/mypass
 make -f Companion.mk stage DESTDIR="$PWD/build/package"
 ```
 
@@ -21,13 +23,22 @@ Optional synthetic browser test with Playwright and Chromium, without installing
 python3 tests/companion_forms.py
 ```
 
+To verify registration and two sign-ins across a vault lock, install Python Playwright, cryptography and Chromium at `/usr/bin/chromium`. This test uses the Rust vault and a temporary browser profile. It simulates the extension transport and the approval screen.
+
+```sh
+cargo build --manifest-path ../core/Cargo.toml --locked --release --features centeral --lib
+MYPASS_TEST_LIB="$PWD/../core/target/release/libmypass_core.so" python3 tests/passkey_page.py
+```
+
 Package the staged tree alongside the desktop app at `/usr/bin/mypass`. The executable and manifests must be root-owned and protected from user writes. Brave, Chrome and Chromium each get a native messaging manifest. The installed extension root is `/usr/share/mypass/companion`.
 
 The fixed development ID is `oheopgkmpamjmcmembcoineijcmpblhc`. For distribution, use a controlled signing identity and update the extension key, native allowlist and launcher origin together. The development private key was discarded.
 
 ## Boundary
 
-The popup accepts a trusted click. The extension uses temporary active-tab access and the scripting API. It has no persistent host permissions or automatic content scripts. It checks for one visible, empty username and password pair in a same-origin POST form, in the main document. It sends the exact HTTPS origin and a fresh request ID to the native host. No path, title or existing field value crosses that channel.
+Login fill uses temporary active-tab access after a trusted click. It checks the top-level form and sends the exact HTTPS origin, document URL and a fresh request ID to the native host.
+
+Passkeys use a separate, optional HTTPS permission that persists across restarts. Enabling it registers scripts at document start. The extension worker derives the origin from the browser's sender metadata. The native host receives the RP ID, challenge and credential ID list. Registration also sends the account name and opaque user handle. Private keys stay in MyPass. To stop using this feature, turn it off in the popup and reload open pages.
 
 The host verifies the caller ID and checks the browser parent for fill requests. It uses the private runtime socket and launches the desktop only if the socket is absent. Desktop MyPass verifies the installed host, requires explicit approval, and returns one matching login. No vault listing or stored credentials are exposed to the popup. The worker holds a single pending request in memory. It rechecks the URL, focused window, tab, original document ID and form before delivery. A denied request, timeout, ambiguous form or unexpected response stops the operation. The extension never submits a form.
 

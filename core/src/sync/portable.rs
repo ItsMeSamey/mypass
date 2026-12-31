@@ -33,8 +33,8 @@ pub(crate) fn key(account:&str,password:&[u8])->Result<Session> {
 
 #[derive(PartialEq,Eq)]
 struct Roster {owner:String,active:BTreeSet<String>}
-fn roster(stream:&mut impl Read)->Result<Roster> {
-    if &read::<8>(stream)?!=MAGIC {return Err(Error::Invalid);}
+fn roster(stream:&mut impl Read, magic:&[u8;8])->Result<Roster> {
+    if &read::<8>(stream)?!=magic {return Err(Error::Invalid);}
     let owner=device(stream)?;
     let count=u16::from_be_bytes(read(stream)?) as usize;
     if !(1..=PEERS).contains(&count){return Err(Error::Invalid);}
@@ -80,7 +80,7 @@ pub(crate) struct Prepared { roster:Roster,account:String,records:History,bytes:
 /// A missing v2 peer is not an error for normal sync; it is never capability proof.
 pub(crate) fn prepare(account:&str,session:&Session,engine:&Engine,stream:&mut impl Read)->Result<Prepared>{
     if !canonical_account(account){return Err(Error::Invalid);}
-    let roster=roster(stream)?;
+    let roster=roster(stream,MAGIC)?;
     let mut merged=engine.history().portable_records()?;
     let mut local=None;
     let mut total=0usize;
@@ -158,7 +158,7 @@ mod tests {
         for (id,bytes) in frames {out.extend((bytes.len() as u32).to_be_bytes());out.extend(id.as_bytes());out.extend(*bytes);}
         out.extend([0;4]);out
     }
-    fn nonportable()->Item{Item::Login{title:"Fixture".into(),origin:"https://example.test".into(),username:"synthetic".into(),password:"synthetic".into()}}
+    fn nonportable()->Item{Item::Login{notes:None,totp:None,title:"Fixture".into(),origin:"https://example.test".into(),username:"synthetic".into(),password:"synthetic".into()}}
     #[test]
     fn missing_peer_is_not_readiness_even_with_accepted_empty_local_frame(){
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("vault");let pass=b"synthetic portable fixture";
@@ -293,41 +293,24 @@ mod tests {
 
 }
 
-/// Desktop actor's separate typed exchange. Old helpers reject the new mode;
-/// they never see v2 ciphertext. The broker must confirm roster and accepted
+/// Import checks the active roster on the same account-private KV stream.
+/// The broker must confirm the roster and accepted
 /// conditional write, then emit the one-byte ACK before successful exit.
 #[cfg(target_os="linux")]
 pub(crate) fn desktop(path:&Path,account:&str,session:&Session,engine:&mut Engine,
     fence:impl FnOnce()->Result<()>+Send,live:impl Fn()->bool+Sync)->Result<Option<Ready>> {
-    use std::{io::Write,process::{Command,Stdio},thread,time::Duration};
-    let bridge=std::env::current_exe().map_err(|_|Error::Unavailable)?.with_file_name("centeral-passwords");
-    if !live(){return Err(Error::Canceled);}
-    let mut child=Command::new(bridge).arg("--records-v2").arg(account).stdin(Stdio::piped())
-        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|Error::Unavailable)?;
-    let mut source=child.stdout.take().ok_or(Error::Unavailable)?;
-    let mut sink=child.stdin.take().ok_or(Error::Unavailable)?;
-    thread::scope(|scope|{
-        let check=&live;
-        let work=scope.spawn(move||->Result<Option<Ready>>{
-            let prepared=prepare(account,session,engine,&mut source)?;
-            if !check(){return Err(Error::Canceled);}
-            let committed=prepared.commit(path,engine,fence)?;
-            if !check(){return Err(Error::Canceled);}
-            sink.write_all(&(committed.bytes.len() as u32).to_be_bytes()).and_then(|_|sink.write_all(&committed.bytes)).map_err(|_|Error::Unavailable)?;
-            drop(sink); // helper validates EOF before conditional write
-            let ack=read::<1>(&mut source)?[0];
-            // Exact bridge output: no extra data after the acknowledged frame.
-            if source.read(&mut [0]).map_err(|_|Error::Io)?!=0||!check(){return Err(Error::Unavailable);}
-            committed.acknowledge(engine,ack)
-        });
-        let success=loop{
-            if !live(){let _=child.kill();let _=child.wait();break false;}
-            match child.try_wait(){
-                Ok(Some(exit))=>break exit.success(),Ok(None)=>thread::sleep(Duration::from_millis(25)),
-                Err(_)=>{let _=child.kill();let _=child.wait();break false;}
-            }
-        };
-        let ready=work.join().map_err(|_|Error::Closed)??;
-        if success&&live(){Ok(ready)}else{Err(Error::Unavailable)}
+    super::bridge::run(account,true,&live,|mut channel|{
+        let roster=roster(&mut channel.source,b"MPFLD3\0\x01").map_err(|_|Error::Unavailable)?;
+        channel.check_owner(&roster.owner)?;
+        let (records,bytes,all_peers)=super::vault::prepare(account,session,engine,
+            &roster.owner,Some(&roster.active),&mut channel.source).map_err(|_|Error::Unavailable)?;
+        if !live(){return Err(Error::Canceled);}
+        engine.accept_vault(path,&records,fence)?;
+        if !live(){return Err(Error::Canceled);}
+        let committed=Committed{roster,account:account.to_owned(),snapshot:engine.snapshot(),all_peers,bytes};
+        channel.send(&committed.bytes)?;
+        let ack=read::<1>(&mut channel.source).map_err(|_|Error::Unavailable)?[0];
+        channel.finish()?;
+        committed.acknowledge(engine,ack)
     })
 }

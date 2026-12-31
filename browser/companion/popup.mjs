@@ -109,7 +109,11 @@ async function passkeyEnabled(){
   const scripts=await chrome.scripting.getRegisteredContentScripts({ids:passkeyScripts.map(s=>s.id)})
   return granted&&scripts.length===2
 }
-async function refreshPasskeys(){passkeyButton.setAttribute('aria-pressed',String(await passkeyEnabled()))}
+async function refreshPasskeys(){
+  const enabled=await passkeyEnabled()
+  passkeyButton.setAttribute('aria-pressed',String(enabled))
+  el('passkeyState').textContent=enabled?'On':'Off'
+}
 passkeyButton.onclick=async event=>{
   if(!event.isTrusted||!navigator.userActivation.isActive)return
   try{
@@ -123,6 +127,7 @@ passkeyButton.onclick=async event=>{
       await chrome.scripting.registerContentScripts(passkeyScripts)
     }
     await refreshPasskeys()
+    notice.textContent='Reload open sites to apply the change.'
   }catch{notice.textContent='Could not change passkey access.'}
 }
 refreshPasskeys().catch(()=>{})

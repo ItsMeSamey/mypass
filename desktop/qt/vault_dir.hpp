@@ -172,10 +172,10 @@ class VaultDir {
     out = {int(bytes[0]), readId(bytes + 1), readId(bytes + 17)};
     if (out.id == Id{})
       return false;
-    if (out.op == MYPASS_CREATE || out.op == MYPASS_INSERT || out.op == MYPASS_INSERT_TOTP || out.op == MYPASS_INSERT_SUPPLEMENTAL)
+    if (out.op == MYPASS_CREATE || out.op == MYPASS_ARCHIVE || out.op == MYPASS_ATTACH || out.op == MYPASS_INSERT || out.op == MYPASS_INSERT_TOTP || out.op == MYPASS_INSERT_SUPPLEMENTAL)
       return out.target == Id{};
-    return (out.op == MYPASS_DELETE || out.op == MYPASS_RESTORE ||
-            out.op == MYPASS_REPLACE || out.op == MYPASS_REPLACE_TOTP || out.op == MYPASS_REPLACE_SUPPLEMENTAL || out.op==MYPASS_PORTABLE_EDIT_COMMIT || out.op==MYPASS_PORTABLE_UNDO) &&
+    return (out.op == MYPASS_TRASH_BATCH || out.op == MYPASS_DELETE || out.op == MYPASS_RESTORE ||
+            out.op == MYPASS_REPLACE || out.op == MYPASS_REPLACE_TOTP || out.op == MYPASS_EDIT_TOTP_METADATA || out.op == MYPASS_REPLACE_SUPPLEMENTAL || out.op==MYPASS_PORTABLE_EDIT_BATCH || out.op==MYPASS_PORTABLE_EDIT_COMMIT || out.op==MYPASS_PORTABLE_UNDO) &&
            out.target != Id{};
   }
 
@@ -271,6 +271,14 @@ public:
          local::checkFile(fd.get(), "centeral") != Presence::Absent))
       return Presence::Unsafe;
     return vault;
+  }
+  bool hasDepositKey() const {
+    local::Fd fd;
+    return walk(fd, false) == Presence::Existing &&
+           local::checkFile(fd.get(), file) == Presence::Existing &&
+           local::checkFile(fd.get(), "origin") == Presence::Existing &&
+           local::checkFile(fd.get(), "pending") == Presence::Absent &&
+           local::checkFile(fd.get(), "vault.mypass.deposit-key") == Presence::Existing;
   }
   bool check(bool creating) const {
     local::Fd fd;

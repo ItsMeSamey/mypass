@@ -1,11 +1,18 @@
-# MySync login sync for Linux
+# MySync vault sync
 
-This development build uses synthetic data. Build the linked Qt test targets as described in desktop/qt/README.md. The same unified executable owns the `sync` and `registry` subcommands. Put MySync's `centeral-passwords` beside the private `mypass-sync-test` fixture. Use a private synthetic data root and configure its registry fixture path.
+1. Pair the devices in MySync and make sure the provider is available on each one. Use one linked vault per MySync account on each device.
+2. Use the same master password for that vault on every device. If MyPass detects existing history, choose **Unlock** to restore it. **Create vault** starts separate local storage.
+3. For an existing local vault, check **Settings > Sync with MySync**. Verify the account before enabling the link. Confirmation locks the desktop vault. Android applies changes on the next unlock. Unlock each device to publish its first snapshot.
 
-1. Pair the devices in MySync. Start the provider on both.
-2. Create a test vault on each device with the same unique test master password. Use one vault per device and account.
-3. Lock MyPass, enter the password, select **Sync passwords via MySync** and verify the account ID. Repeat on the other device after replication.
+After setup, MySync can replicate published ciphertext while MyPass is locked or closed. MyPass authenticates and merges incoming revisions on unlock and checks for changes while active. Opening a vault or saving a local change does not prove that another device received it. If sync is pending, check the account and provider, then unlock again. A local merge can succeed before publication fails.
 
-The helper authenticates the local creation receipt. It derives a separate account-scoped key with Argon2id and seals only login revisions with XChaCha20-Poly1305. The account, writer and vault ID are authenticated inside each snapshot. Notes, cards, identities, and TOTP seeds never enter it. Deletes retain history, including prior passwords. Concurrent edits remain separate conflict heads.
+## What travels
 
-Sync is manual. The local merge can finish before a publish failure. Retry to publish. Each encrypted snapshot is limited to 3 MiB and a round to 32 MiB, with at most 128 roster entries. A mismatched password or a different vault in the same device slot blocks sync. Changing the password, resetting a slot and independent rollback detection after total local loss are unsupported. Device revocation cannot erase copies already received. Use synthetic accounts until independently qualified.
+- Encrypted vault history includes logins, notes, cards, identities, authenticator data, supported imported records, vault passkeys, attachments, Archive and Trash. Pending locked logins enter history on unlock. Android Keystore passkeys, local session state, device preferences and the Bitwarden retry file stay local.
+- Concurrent edits to different fields can combine. Competing changes to the same field use revision depth and then revision ID, independent of device clocks. Lists can change as a unit. A concurrent deletion stays in Trash until restored.
+- The field exchange accepts at most 3 MiB per encoded snapshot, 32 MiB per round and 128 sources. History and encoding consume space. A different password, a changed vault in an existing device slot or an ambiguous account link can block sync.
+- Disable **Sync with MySync** to disconnect. Revoking a device cannot erase copies already delivered. Keep independent backups. Do not reset a linked slot or change its password as a sync repair.
+
+## Clients
+
+The packaged Linux client links `libmysync.so.1` for identity and vault exchange. It uses the account's normal key-value store. No separate password-sync executable is required. Android uses the bundled MySync client with verified providers and retains a compatibility route for older providers. Historical names such as `centeral` remain in local markers and change notifications. Leave them intact.

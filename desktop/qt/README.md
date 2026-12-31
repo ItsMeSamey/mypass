@@ -1,33 +1,53 @@
 # MyPass for Linux
 
-Unlock opens local data first. Centeral transfers encrypted login history while MyPass is closed. MyPass merges it on unlock.
+Open an existing vault with **Unlock**, or choose **Create vault** for a new one. MyPass remembers the last authenticated vault. The registry tracks private slots and creation identity. It cannot unlock the vault. See [MySync setup](../../Centeral.md) and [vault controls](../../VAULT_WORKFLOWS.md).
 
-MyPass resumes for one hour after your last activity, including after close. **Lock** or Ctrl+L revokes the session. **Stay unlocked until I lock** removes the timer. **Resume after closing** stores a random reference and an AES-wrapped password in the login keyring. A socket-activated helper holds only the fresh wrapping key in the root kernel keyring and checks the installed executable and user. Enable the system socket with `sudo systemctl enable --now mypass-resume.socket`. Only the socket stays active. As with any unlocked session, trust the programs running under your account. Turn this off to keep unlock in process memory only. Re-enabling takes effect on the next unlock. Without a session keyring MyPass asks again on launch.
+Search by title, site or username. Add or edit entries in the detail pane. Save commits the changes together. Cancel discards the draft. Sensitive fields are masked by default. **Edit authenticator** keeps the current key when you rename an account or change its settings. Choose **Replace setup key** to enter a new one. MyPass can show or copy a current code without displaying the seed.
 
-The Qt Widgets client uses the shared SmallThingz desktop theme. First use opens the Personal vault form with the master password focused. Create vault initializes new storage. Unlock can restore an existing synced vault. An existing vault opens to the centered master-password prompt, and the last successfully authenticated selection is remembered. Additional vaults are created only deliberately. The local locator service lists structurally valid private slots; the Rust core still must authenticate the selected vault and its original creation receipt. An unavailable remembered vault does not silently fall back to another.
+## Sessions and storage
 
-The unlocked client has item/title/site/username search, type filters, a list and details, independent same-site logins, notes, cards and identities, Trash and restore. Only explicitly requested details load sensitive content; secrets are masked by default. Password generation uses Qt's system random generator. Explicit password Copy uses the standard clipboard only and clears the owned marked copy after 30 seconds or orderly application exit; this cannot erase external clipboard history. Qt UI memory wiping is best-effort. No browser credential delivery, external-format import, favorites, or passkey/SSH functionality is enabled. The desktop includes an authenticator form, explicit seed replacement (never seed revelation), metadata-only list rows, and explicit code view/copy. The code expires at its time step; copying expires the app-owned marked clipboard copy at the earlier of that step or 30 seconds, without erasing replacement content or external clipboard history. Input-only setup keys are masked and rejected without silent overlength truncation. Application-owned key buffers are wiped best-effort; Qt internals and upstream cryptographic stack temporaries cannot be guaranteed scrubbed. The exact local desktop implementation passed the locked native Rust and Qt synthetic acceptance suite, including the RFC 6238 vectors, masked setup-key overflow rejection, code expiry/copy, replacement, lock and reopen. The local C capability is 1. No real-account or synchronization qualification is implied. Android/browser TOTP remains unavailable.
+- **Lock** or Ctrl+L ends the session. The default timeout is one hour of inactivity. **Stay unlocked until I lock** removes the timer. Check any warning about saved sessions before leaving the computer.
+- **Resume after closing** uses the login keyring for a reference and wrapped password. A socket-activated helper checks the installed executable and user and keeps the wrapping key in the root kernel keyring. To enable the system socket, run `sudo systemctl enable --now mypass-resume.socket`. Without a working keyring and helper, expect to unlock again. Turn resume off to avoid saving new sessions. Trust is still required for software running as your user.
+- After enrollment, **Save a login while locked** queues up to 128 new logins locally using ML-KEM-768 and XChaCha20-Poly1305. The next successful unlock processes them for sync.
+- Keep each complete vault directory under `$XDG_DATA_HOME/mypass/` or `~/.local/share/mypass/`. Preserve the origin, pending receipts and inbox files. See [recovery rules](../../INTEGRATION.md).
+- MyPass clears its own marked password copy after 30 seconds or orderly exit. Codes expire at the earlier of 30 seconds or the end of the time step. External clipboard history can retain copies. Clearing Qt memory is best effort.
 
-A new Personal vault detects the account’s encrypted history. Use **Unlock** with the same master password. To link an existing vault, use **Settings → Sync with Centeral** inside the vault and check the account ID. Confirming locks the vault. On the next unlock MyPass syncs login history, including Trash. Disable the same setting to disconnect.
+## Bitwarden import
 
-One vault per account per device. Install `centeral-passwords` beside the app. The same `mypass` executable runs sync, registry and native messaging modes. While unlocked, MyPass listens for changes to `$XDG_RUNTIME_DIR/centeral/passwords-changed` and checks the account and encrypted snapshots before merging.
+1. Select the destination vault and close MyPass. Run `mypass import bitwarden` directly in a terminal.
+2. Enter the **MyPass vault password** first. A fresh read then opens a separate official CLI profile. Use your **Bitwarden email, master password and any required verification** at those prompts. It cannot reuse a browser unlock.
+3. Review accepted and rejected items and the returned and accepted passkey counts before confirming. Supported records include logins and notes, cards, identities and SSH keys. Organization items and records with attachments are rejected. Other unsupported data can also prevent an item from importing. MyPass cannot recover data the CLI withholds. Linked import requires compatible snapshots from active peers.
 
-Build the Linux core and helper with `cargo build --manifest-path core/Cargo.toml --locked --release --features centeral --lib`. Set `MYPASS_TEST_CENTERAL=1` when running the linked Qt tests to check activation, wake and lock behavior with a synthetic account.
+The first read requires a separately verified CLI at `/usr/lib/mypass/bitwarden/bw` and its root-owned digest at `/usr/share/mypass/bitwarden-cli.sha256`. After a consistent read, MyPass saves the encrypted responses beside the vault as `vault.mypass.bitwarden-import`. This local file includes rejected records and survives cancellation at review.
 
-Storage is under `$XDG_DATA_HOME/mypass/`, falling back to `$HOME/.local/share/mypass/`. Preserve each complete private vault directory. The origin and pending records identify durable operations; do not remove those records to bypass a failed receipt check. The private nonsecret selection record is not authentication authority. The on-demand `mypass registry` exits after each CLI operation; the optional systemd user socket service idles out after 15 seconds and never stores unlock secrets. No service is enabled automatically.
+Use **Settings > Retry Bitwarden import** to add supported new items from that copy, or rerun the command for offline review. Existing entries are kept. For a fresh read, close MyPass and move the retry file to private storage first.
 
-Build from the repository root using the reviewed core v2 header, exact shared library and independently verified SHA-256. The default configuration refuses an unapproved release.
+## Chromium companion
+
+The Linux package installs the native messaging manifests for Chromium, Chrome and Brave. In a trusted development installation, use **Load unpacked** on `/usr/share/mypass/companion`. The extension uses the same `/usr/bin/mypass` binary as the app. Its fixed development ID cannot establish code provenance. Use a controlled signing identity for distribution.
+
+- Choose **Fill login**, check the exact HTTPS site in MyPass, approve one login and return to the same tab within ten seconds. Submit the form yourself. Page scripts can read filled values.
+- For passkeys, enable **Create and use passkeys**, grant HTTPS access and reload the page. Verify the site and account in MyPass and enter the vault password. Wait for the site to confirm registration.
+- The [companion guide](../../browser/COMPANION.md) covers ES256 support, permissions and fallback. Cross-frame requests, conditional UI and identifying attestation are unsupported.
+
+## Build and test
+
+Install the MySync desktop client library and its `mysync` pkg-config metadata first. MyPass requires the `mysync-client-vault=1` capability. It covers both `mysync_v1_vault_identity` and `mysync_v1_vault_exchange`. Check `ldd -r /usr/bin/mypass` after a library upgrade. Use Qt 6.4 or newer, OpenSSL, the matching SmallThingz Qt source tree and the locked Rust dependencies. The [Arch recipe](../../PKGBUILD) lists package dependencies.
+
+For an approved desktop and core pair, run from the repository root with `SHARED_UI` set to the UI checkout and `CORE_SHA256` set to the independently verified static archive digest.
 
 ```sh
+cargo rustc --manifest-path core/Cargo.toml --features mysync-api --locked --release --lib --crate-type staticlib
 cmake -S desktop/qt -B build/qt -DCMAKE_INSTALL_PREFIX=/usr \
   -DMYPASS_CORE_INCLUDE="$PWD/core/bindings" \
-  -DMYPASS_CORE_LIBRARY="$CORE_LIBRARY" -DMYPASS_CORE_SHA256="$CORE_SHA256" \
-  -DUI_INCLUDE="$SHARED_UI/qt/include" -DMYPASS_TEST_REGISTRY="$MYPASSD" \
+  -DMYPASS_CORE_LIBRARY="${CARGO_TARGET_DIR:-$PWD/core/target}/release/libmypass_core.a" \
+  -DMYPASS_CORE_SHA256="$CORE_SHA256" -DUI_INCLUDE="$SHARED_UI/qt/include" \
+  -DMYPASS_TEST_REGISTRY="$PWD/build/qt/bin/mypass" -DMYPASS_MYSYNC_API=ON \
   -DMYPASS_PEER_APPROVED=ON -DBUILD_TESTING=ON
 cmake --build build/qt --parallel 1
 ctest --test-dir build/qt --output-on-failure
 ```
 
-Tests use only synthetic data. Run linked tests with TMPDIR inside a private, trusted directory tree (not a world-writable ancestor); the product-path fixture uses a new temporary directory there and validates the actual same-slot coordinator and core. The UI coordination lock is a separate private regular inode; the core retains exclusive ownership of each storage transaction lock. A proven rejected submit or exact prepublication denial clears only its own pending-operation record; unknown outcomes still require a receipt and are never automatically replayed. The isolated tests use a separate executable with simulated ABI replies. The root Arch recipe packages the same local product candidate and its license notices. It refuses default build and packaging without explicit maintainer approval (`MYPASS_PEER_APPROVED=1`), uses the locked offline Rust cache, builds the cdylib and Qt product/test targets once, runs Rust lib/local/daemon release-profile tests and the three native Qt tests (including synthetic authenticator input, code expiry/copy, replacement, lock/reopen, and legacy preview compatibility). Set `MYPASS_TEST_TMPDIR` to a trusted private directory if the normal XDG runtime directory is unavailable. Run in a separately reviewed isolated build/test environment; use only synthetic fixtures. Once the exact candidate is independently qualified, `makepkg --repackage` in the same build environment can package the tested outputs without another compilation. This does not approve installation, provider registration, Central sync or real vault use. The shared Qt source tree (including `surfaces.cpp` beside `include/`) and the exact fixture daemon path are required for linked workflow tests. First-use/relaunch tests run the actual locator and core with a fresh synthetic private data root; they do not touch a user vault.
+Use a private, trusted `TMPDIR` and a working session keyring for linked tests. Set `MYPASS_RENDER_DIR` to a private output directory for synthetic editor screenshots. The Arch recipe requires explicit maintainer approval with `MYPASS_PEER_APPROVED=1` and an offline Rust cache. Tests use synthetic fixtures. They do not certify live sync, credentials or websites.
 
 Authors: ItsMeSamey and Codex.

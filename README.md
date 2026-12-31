@@ -1,16 +1,19 @@
 # MyPass
 
-**Work-in-progress source checkpoint. Use only synthetic fixtures until the exact desktop and core pair is independently release-qualified; do not load the browser extension, enable an Android provider, or use unqualified clients with real credentials.**
+MyPass is a local password manager for Linux and Android. Both apps use a Rust vault core. Optional [MySync](Centeral.md) replication carries encrypted vault history between paired devices.
 
-MyPass includes a local Rust vault core, a gated Qt desktop client, and Android and browser prototypes. The installed 0.3.0-2 local desktop baseline passed the actual linked native synthetic checks. The 0.3.0-3 local desktop authenticator implementation passed the complete locked native Rust and Qt synthetic qualification (53 Rust tests, three Qt tests); this capability-enabled source is intended for the exact corresponding accepted package. No real credential or account data was used in qualification. The [Centeral test client](Centeral.md) supports manual login sync.
+| Component | What it does |
+| --- | --- |
+| [Linux](desktop/qt/README.md) | Qt vault, inline editors, password generation, Bitwarden import and native host for the browser companion |
+| [Android](android/) | Vault, biometric unlock, scanning, native app autofill and [Credential Manager passkeys](android/passkeys/README.md) |
+| [Chromium companion](browser/COMPANION.md) | User-initiated login fill, password generation and optional passkey creation and sign-in through desktop MyPass |
+| [Rust core](INTEGRATION.md) | Encrypted storage, revision checks, authenticator codes, import and sync |
 
-- core/ contains the encrypted local store, Rust actor, C ABI v2 and JNI bridge source. Review5 passed 40 Rust tests, both linked C tests, and a JNI host smoke test on synthetic Linux data. To verify the core with the locked dependencies cached, run `bash core/ci/verify.sh`. Actual Android integration remains unverified.
-- desktop/qt/: local encrypted vault workflow with verified existing-vault discovery, explicit first-use creation, remembered selection, centered unlock, human-readable list/search/type filters, detail/editor views for logins (including multiple logins per site), notes, cards and identities, retained Trash/restore, explicit password copy/reveal and generation. The locator service stores only nonsecret slot/creation identity and never unlocks or decrypts vaults. The 0.3.0-3 desktop adds a local authenticator form with masked manual setup-key input, explicit replacement, code-only view/copy, step expiry, and metadata-only previews. The local C capability is 1 following successful native qualification; Android and browser functionality remains unavailable. The release gate remains off by default.
-- browser/: status-only synthetic browser preview and offline credential-adapter reference fixtures. The native host has no production backend; no real website, fill, reveal, key signing or OTP release is enabled. The development extension identity is public and disposable, not distribution identity. The tests are synthetic, not a live browser/vault qualification. Python fixtures are interoperability oracles; the intended shipped adapter is Rust.
-- android/: lean UI, revision-aware indefinite trash policy, proposed actor/JNI and fail-closed provider/reference code. RustCore.open remains unavailable and the manifest registers no credential/autofill service. The JVM/XML fixtures do not qualify an Android build. No APK was built, signed or installed.
-- Credential delivery, passkey signing, SSH, Android/browser authenticator functionality and production Centeral synchronization remain unavailable. Local desktop TOTP code generation is qualified by the native synthetic suite, not by real-account or cross-device testing. Favorites and import of external formats are not yet implemented.
+See [vault controls](VAULT_WORKFLOWS.md) for logins, cards, identities, notes, attachments, authenticators, barcodes, duplicate review, Archive and Trash.
 
-See INTEGRATION.md for retention and platform requirements. Local history has finite capacity. A mutation, including a repeated delete after a restore, can return `MYPASS_TOO_LARGE` without changing the vault. Existing revisions remain available.
+**Keep a separate backup.** Sync includes deletions and cannot replace a backup. History has finite capacity. A write can return `MYPASS_TOO_LARGE` while preserving the previous vault. Keep the original source until you have checked imported records and tested access.
+
+Use synthetic data to qualify each build and its dependencies. Repository tests alone cannot establish compatibility with a particular device, account, website or provider. Review the [companion identity and permissions](browser/COMPANION.md) before deployment.
 
 ## License and repository scope
 

@@ -28,25 +28,34 @@ chrome.runtime.onConnect.addListener(port=>{
   chrome.permissions.onRemoved.addListener(revoked)
   port.onDisconnect.addListener(()=>close(null))
   port.onMessage.addListener(async message=>{
-    if(started||passkeyBusy){close({status:'unavailable'});return}
+    // A registration may already have been committed when the host exits.
+    // Only a correlated explicit 'unavailable' reply can hand it back.
+    const failed={status:message && Object.hasOwn(message,'excludeCredentialIds')?'denied':'unavailable'}
+    if(started||passkeyBusy){close(failed);return}
     started=true
     const request=requestFromSender(message,sender,chrome.runtime.id)
-    if(!request){close({status:'unavailable'});return}
+    if(!request){close(failed);return}
     let granted=false
     try{granted=await chrome.permissions.contains({origins:['https://*/*']})}catch{}
     if(finished)return
-    if(!granted||passkeyBusy){close({status:'unavailable'});return}
+    if(!granted||passkeyBusy){close(failed);return}
     passkeyBusy=true;owns=true
     try{
       native=chrome.runtime.connectNative('dev.itsmesamey.mypass')
-      native.onDisconnect.addListener(()=>close({status:'unavailable'}))
+      // The one-shot helper exits after flushing its reply. Validation can
+      // outlive the native port, but never the requesting document or timeout.
+      let received=false
+      native.onDisconnect.addListener(()=>{if(!received)close(failed)})
       native.onMessage.addListener(async response=>{
-        if(response===false){close({status:'unavailable'});return}
-        const result=await validateResponse(response,request)
-        if(!finished)close(result??{status:'denied'})
+        if(finished)return
+        if(received){close({status:'denied'});return}
+        received=true
+        if(response===false){close(failed);return}
+        const result=await validateResponse(response,request).catch(()=>null)
+        close(result??{status:'denied'})
       })
       timer=setTimeout(()=>close({status:'denied'}),message.timeout)
       native.postMessage(request)
-    }catch{close({status:'unavailable'})}
+    }catch{close(failed)}
   })
 })

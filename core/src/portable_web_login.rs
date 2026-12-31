@@ -33,7 +33,7 @@ impl Query {
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Match {Yes,No,Unsupported}
-fn stored_url(raw:&str)->Option<(Url,Option<u16>)>{
+pub(crate) fn stored_url(raw:&str)->Option<(Url,Option<u16>)>{
     if raw.is_empty()||raw.len()>8192||raw.chars().any(|c|c.is_control()||c.is_whitespace()){return None;}
     // Bitwarden treats a missing scheme as HTTP, not an arbitrary scheme.
     let input=if raw.contains("://"){raw.to_owned()}else{format!("http://{raw}")};
@@ -49,6 +49,18 @@ fn stored_url(raw:&str)->Option<(Url,Option<u16>)>{
     if explicit==Some(0){return None;}
     Some((url,explicit))
 }
+// Never put URL paths, query values or re-prompt protected metadata in a list.
+pub(crate) fn list_identity(entry:&PortableEntry)->(&str,String){
+    let Some(login)=entry.login.as_ref().filter(|_|!entry.reprompt) else{return ("",String::new())};
+    let user=login.username.as_deref().filter(|u|u.len()<=1024 && !u.chars().any(char::is_control)).unwrap_or("");
+    let host=login.urls.iter().filter(|u|u.match_mode.or(entry.source_default_match)!=Some(4))
+        .find_map(|rule| {
+            let (url,_)=stored_url(rule.uri.as_deref()?)?;
+            url.host_str().filter(|h|h.len()<=253).map(str::to_owned)
+        }).or_else(||login.passkeys.first().map(|k|k.rp_id.clone())).unwrap_or_default();
+    (user,host)
+}
+
 fn reg_domain(url:&Url)->Option<&str>{
     let Host::Domain(host)=url.host()?else{return None;};
     psl::domain_str(host)
@@ -158,7 +170,7 @@ pub(crate) fn desktop_discover(engine:&Engine,query:&Query)->Result<Secret>{
     for (summary,item) in engine.history().preview_heads(View::Live){
         if summary.conflict{continue;}
         let (title,username,reprompt)=match item{
-            Item::Login{title,origin,username,password} if legacy_matches(origin,username,password,query)=>(title.as_str(),Some(username.as_str()),false),
+            Item::Login{title,origin,username,password,..} if legacy_matches(origin,username,password,query)=>(title.as_str(),Some(username.as_str()),false),
             Item::Portable{entry}=>{
                 let (matched,unknown)=matches(entry,query);unsupported|=unknown;
                 if !matched{continue;}
@@ -252,7 +264,7 @@ mod tests{
         use crate::{portable_import::prepare_cli,history::Change};
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("synthetic-vault");let pass=b"synthetic master password";
         let mut engine=Engine::create(&path,pass,[3;16],||Ok(())).unwrap();
-        engine.change(&path,[4;16],Change::Insert(Item::Login{title:"ordinary".into(),origin:"https://login.example.com/".into(),username:"ordinary-user".into(),password:"ordinary-secret".into()}),||Ok(())).unwrap();
+        engine.change(&path,[4;16],Change::Insert(Item::Login{notes:None,totp:None,title:"ordinary".into(),origin:"https://login.example.com/".into(),username:"ordinary-user".into(),password:"ordinary-secret".into()}),||Ok(())).unwrap();
         let source=serde_json::json!({"object":"item","id":"00112233-4455-6677-8899-aabbccddeeff","type":1,"name":"imported","favorite":false,"reprompt":1,
             "login":{"username":"imported-user","password":"imported-secret","uris":[{"uri":"https://login.example.com/signin?a=1","match":3}]}});
         let plan=prepare_cli(&serde_json::to_vec(&vec![source]).unwrap(),[7;32]).unwrap();assert!(plan.complete());

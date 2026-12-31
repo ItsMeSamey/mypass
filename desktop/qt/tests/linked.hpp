@@ -1,12 +1,13 @@
 #pragma once
 #include "../window.hpp"
 #include <QSet>
+#include <QSemaphore>
 #include <cstdio>
 namespace mp {
 #define CHECK(expr)                                                            \
   do {                                                                         \
     if (!(expr)) {                                                             \
-      qCritical() << "Check failed at" << __LINE__ << #expr;                   \
+      std::fprintf(stderr,"Check failed at %d\n",__LINE__);                   \
       return false;                                                            \
     }                                                                          \
   } while (false)
@@ -147,13 +148,46 @@ inline bool boundIdentityTest(const QString &root) {
   return true;
 }
 
+// Only the active, visible detail page belongs to the current request.
+// A dismissed form can remain in the QObject tree until deleteLater runs.
+inline QWidget *nativeForm(Window &w) {
+  auto column=w.findChild<QStackedWidget*>("detailColumn");
+  if (!column || QApplication::activeModalWidget()) return nullptr;
+  auto form=column->currentWidget();
+  return form && form->isVisible() && form->objectName()=="nativeEditor" ? form : nullptr;
+}
+inline QWidget *startForm(Window &w,QAbstractButton *action) {
+  QApplication::setActiveWindow(w.window());
+  QCoreApplication::processEvents();
+  if (!action || !action->isEnabled() || nativeForm(w)) return nullptr;
+  action->click();
+  QElapsedTimer elapsed;elapsed.start();
+  do {
+    QCoreApplication::processEvents();
+    if (w.settled() && w.isActiveWindow() && nativeForm(w)) return nativeForm(w);
+    QThread::msleep(2);
+  } while (elapsed.elapsed()<10000 && !QApplication::activeModalWidget());
+  return nullptr;
+}
+inline bool formClick(QWidget *form,QDialogButtonBox::StandardButton action) {
+  auto box=form ? form->findChild<QDialogButtonBox*>() : nullptr;
+  auto button=box ? box->button(action) : nullptr;
+  if (!button || !button->isVisible() || !button->isEnabled()) return false;
+  button->click();return true;
+}
+inline bool renderForm(Window &w,const QString &kind) {
+  const auto dir=qEnvironmentVariable("MYPASS_RENDER_DIR");
+  if (dir.isEmpty()) return true;
+  QCoreApplication::processEvents();
+  return nativeForm(w) && w.grab().save(QDir(dir).filePath("mypass-desktop-"+kind+"-editor.png"));
+}
 inline bool uiTest(Window &w) {
   w.resize(510, 420);
   w.show();
   auto button = [&](const char *n) { return w.findChild<QPushButton *>(n); };
   auto pw = w.findChild<QLineEdit *>("password");
   auto tree = w.findChild<QTreeWidget *>();
-  auto tabs = w.findChild<QTabBar *>();
+  auto category = w.findChild<QComboBox *>("types");
   auto wait = [&] {
     QElapsedTimer elapsed;
     elapsed.start();
@@ -165,7 +199,7 @@ inline bool uiTest(Window &w) {
     qInfo() << "view" << w.message();
     return w.settled();
   };
-  CHECK(wait() && pw && tree && tabs);
+  CHECK(wait() && pw && tree && category && category->findText("Trash")>=0);
   pw->setText("synthetic-view-only-passphrase");
   auto confirmation = w.findChild<QLineEdit *>("confirmation");
   CHECK(confirmation && confirmation->isVisible());
@@ -173,49 +207,78 @@ inline bool uiTest(Window &w) {
   button("enter")->click();
   CHECK(wait() && button("new")->isEnabled() && pw->text().isEmpty() &&
         confirmation->text().isEmpty());
-  bool edited = false;
-  auto fill = [&](bool editing) {
-    QTimer::singleShot(0, &w, [&, editing] {
-      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-      if (!dialog)
-        return;
-      auto name = dialog->findChild<QLineEdit *>();
-      auto body = dialog->findChild<QPlainTextEdit *>();
-      if (!name || !body) {
-        dialog->reject();
-        return;
-      }
-      if (editing)
-        edited = name->text() == "UI note" &&
-                 body->toPlainText() == "Synthetic body";
-      name->setText(editing ? "UI updated" : "UI note");
-      body->setPlainText("Synthetic body");
-      dialog->accept();
-    });
+  auto column=w.findChild<QStackedWidget*>("detailColumn");
+  auto back=w.findChild<QToolButton*>("backToList");
+  auto listPane=w.findChild<QWidget*>("listPane");
+  auto nav=w.findChild<QListWidget*>("vaultNavigation");
+  CHECK(column && back && listPane && nav && listPane->isVisible() && !column->isVisible());
+  w.resize(1100,640);
+  QCoreApplication::processEvents();
+  CHECK(nav->isVisible() && listPane->isVisible() && column->isVisible() && column->currentIndex()==0);
+  const auto priorWarning=w.message();
+  auto *hint=w.findChild<QLabel*>("emptyVaultList");
+  auto *plus=w.findChild<QToolButton*>("newItem");
+  CHECK(hint && plus && plus->menu() && plus->menu()->actions().size()==6);
+  CHECK(button("newLogin") && !button("newLogin")->isVisible() && !button("new")->isVisible());
+  for (int i=0;i<category->count();++i) {
+    if (category->itemText(i)=="Trash") continue;
+    category->setCurrentIndex(i);
+    CHECK(plus->isVisible() && plus->isEnabled() && hint->isVisible() && tree->isVisible());
+  }
+  category->setCurrentIndex(0);
+  for (auto *action:plus->menu()->actions()) {
+    QApplication::setActiveWindow(&w);
+    QCoreApplication::processEvents();
+    action->trigger();
+    CHECK(wait() && nativeForm(w));
+    CHECK(formClick(nativeForm(w),QDialogButtonBox::Cancel) && wait() && !nativeForm(w));
+  }
+  CHECK(!tree->topLevelItemCount() && hint->isVisible());
+  auto note = [&](bool editing,bool cancel) {
+    auto form=startForm(w,button(editing?"edit":"new"));
+    CHECK(form);
+    auto name=form->findChild<QLineEdit*>("noteTitle");
+    auto body=form->findChild<QPlainTextEdit*>("noteBody");
+    CHECK(name && body);
+    if (editing) CHECK(name->text()=="UI note" && body->toPlainText()=="Synthetic body");
+    name->setText(cancel?"discard":editing?"UI updated":"UI note");
+    body->setPlainText(cancel?"discard draft":"Synthetic body");
+    if (!editing && !cancel) CHECK(renderForm(w,"note"));
+    CHECK(formClick(form,cancel?QDialogButtonBox::Cancel:QDialogButtonBox::Save));
+    return wait() && !nativeForm(w);
   };
-  fill(false);
-  button("new")->click();
-  CHECK(wait() && tree->topLevelItemCount() == 1);
+  CHECK(note(false,true) && !tree->topLevelItemCount());
+  CHECK(note(false,false));
+  CHECK(wait() && tree->topLevelItemCount() == 1 && !hint->isVisible());
+  category->setCurrentIndex(1);
+  CHECK(tree->isVisible() && hint->isVisible() && hint->text()=="No items in this folder");
+  category->setCurrentIndex(0);
+  CHECK(!hint->isVisible());
   tree->setCurrentItem(tree->topLevelItem(0));
+  CHECK(wait() && w.findChild<QLabel*>("detailInformation")->text()=="Synthetic body");
+  CHECK(button("attachFile") && button("attachFile")->isVisible() && !QApplication::activeModalWidget());
+  CHECK(column->currentIndex()==1 && column->isVisible() && tree->isVisible());
+  w.resize(510,420);
+  QCoreApplication::processEvents();
+  CHECK(!column->isVisible() && tree->isVisible());
+  tree->itemClicked(tree->currentItem(),0);
+  CHECK(column->isVisible() && !tree->isVisible() && back->isVisible());
+  back->click();
+  CHECK(tree->isVisible() && !column->isVisible() && !back->isVisible());
+  w.resize(1100,640);
+  QCoreApplication::processEvents();
+  qInfo() << "PASS persistent empty details and narrow list/detail navigation";
   const auto oldNote=w.fixtureSelected();
   CHECK(oldNote.id!=Id{});
   // The editor opens only after the explicit read reply has arrived.
-  QTimer watcher;
-  QObject::connect(&watcher, &QTimer::timeout, &w, [&] {
-    if (QApplication::activeModalWidget()) {
-      watcher.stop();
-      fill(true);
-    }
-  });
-  watcher.start(5);
-  button("edit")->click();
-  CHECK(wait() && edited && tree->topLevelItemCount() == 1);
+  CHECK(note(true,true) && w.fixtureSelected().revision==oldNote.revision);
+  CHECK(note(true,false) && tree->topLevelItemCount()==1);
   tree->setCurrentItem(tree->topLevelItem(0));
+  CHECK(wait());
   const auto editedNote=w.fixtureSelected();
   CHECK(editedNote.id==oldNote.id && editedNote.revision!=oldNote.revision);
   auto *staleClipboard=QApplication::clipboard();
   staleClipboard->setText("owned stale selection sentinel",QClipboard::Clipboard);
-  const auto priorWarning=w.message();
   const auto staleMessage=withRetirementWarning("Entry changed. Open it again.",priorWarning);
   for (int op : { MYPASS_READ_LOCAL, MYPASS_DELETE }) {
     w.fixtureOldItem(op,oldNote);
@@ -224,47 +287,43 @@ inline bool uiTest(Window &w) {
           !button("resolve")->isVisible() && !pw->isVisible() &&
           staleClipboard->text(QClipboard::Clipboard)=="owned stale selection sentinel");
     tree->setCurrentItem(tree->topLevelItem(0));
-    CHECK(w.fixtureSelected().revision==editedNote.revision);
+    CHECK(wait() && w.fixtureSelected().revision==editedNote.revision);
   }
   staleClipboard->clear(QClipboard::Clipboard);
   button("move")->click();
   CHECK(wait() && tree->topLevelItemCount() == 0);
-  tabs->setCurrentIndex(1);
-  CHECK(wait() && tree->topLevelItemCount() == 1);
+  CHECK(hint->isVisible() && plus->isVisible());
+  category->setCurrentIndex(category->findText("Trash"));
+  CHECK(wait() && tree->topLevelItemCount() == 1 && !plus->isVisible() && !hint->isVisible());
   button("lock")->click();
   CHECK(tree->topLevelItemCount() == 0 && wait() && pw->isVisible() &&
         button("enter")->isEnabled());
   pw->setText("synthetic-view-only-passphrase");
   button("enter")->click();
-  CHECK(wait() && tree->topLevelItemCount() == 0 && tabs->isEnabled());
-  tabs->setCurrentIndex(1);
-  CHECK(wait() && tree->topLevelItemCount() == 1);
+  CHECK(wait() && tree->topLevelItemCount() == 1 && category->isEnabled());
+  CHECK(category->currentText()=="Trash" && nav->currentRow()==category->currentIndex());
+  CHECK(w.fixtureFailedCleanup() && wait() && w.message().contains("Cleanup did not run") && tree->topLevelItemCount()==1);
   tree->setCurrentItem(tree->topLevelItem(0));
   button("move")->click();
   CHECK(wait() && tree->topLevelItemCount() == 0);
-  tabs->setCurrentIndex(0);
+  CHECK(!plus->isVisible() && hint->isVisible() && hint->text()=="Trash is empty");
+  category->setCurrentIndex(0);
   CHECK(wait() && tree->topLevelItemCount() == 1);
-  // The actual product UI reserves the sidecar before submitting. This
-  // validly framed but oversized note is rejected by core item validation.
-  QTimer::singleShot(0, &w, [&] {
-    auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-    if (!dialog)
-      return;
-    auto name = dialog->findChild<QLineEdit *>();
-    auto body = dialog->findChild<QPlainTextEdit *>();
-    if (!name || !body) {
-      dialog->reject();
-      return;
-    }
+  // Client validation must preserve the draft without submitting a write.
+  {
+    auto form=startForm(w,button("new"));
+    CHECK(form);
+    auto name=form->findChild<QLineEdit*>("noteTitle");
+    auto body=form->findChild<QPlainTextEdit*>("noteBody");
+    auto warning=form->findChild<QLabel*>("nativeWarning");
+    CHECK(name && body && warning);
     name->setText("Synthetic denied note");
-    body->setPlainText(QString(65537, QChar('a')));
-    dialog->accept();
-  });
-  button("new")->click();
-  CHECK(wait() && button("enter")->isEnabled() && !button("resolve")->isVisible());
-  pw->setText("synthetic-view-only-passphrase");
-  button("enter")->click();
-  CHECK(wait() && tree->topLevelItemCount() == 1 && button("new")->isEnabled());
+    body->setPlainText(QString(65537,QChar('a')));
+    CHECK(formClick(form,QDialogButtonBox::Save) && wait() && nativeForm(w)==form);
+    CHECK(warning->isVisible() && !warning->text().isEmpty() && body->toPlainText().size()==65537);
+    CHECK(formClick(form,QDialogButtonBox::Cancel) && wait() && !nativeForm(w));
+    CHECK(tree->topLevelItemCount()==1 && button("new")->isEnabled() && !button("resolve")->isVisible());
+  }
   auto ids = [&] {
     QSet<QString> result;
     for (int i = 0; i < tree->topLevelItemCount(); ++i)
@@ -282,20 +341,11 @@ inline bool uiTest(Window &w) {
   QString first, second;
   bool revealed = true, inactiveDenied = true;
   auto addLogin = [&](const QString &name, const QString &secret, QString &id,
-                      const QString &website = QStringLiteral("https://example.invalid")) {
+                      const QString &website = QStringLiteral("https://example.invalid"), bool extras=false) {
     const auto before = ids();
-    bool filled = false;
-    QTimer waiter;
-    QElapsedTimer activation;
-    activation.start();
-    QObject::connect(&waiter, &QTimer::timeout, &w, [&] {
-      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-      if (!dialog || dialog->objectName() != "loginEditor") return;
-      if (!dialog->isVisible() || !dialog->isActiveWindow()) {
-        if (activation.elapsed() >= 2000) { waiter.stop(); dialog->reject(); }
-        return;
-      }
-      waiter.stop();
+    auto dialog=startForm(w,button("newLogin"));
+    if (!dialog) return false;
+    {
       auto title = dialog->findChild<QLineEdit *>("loginTitle");
       auto site = dialog->findChild<QLineEdit *>("loginOrigin");
       auto user = dialog->findChild<QLineEdit *>("loginUsername");
@@ -304,29 +354,34 @@ inline bool uiTest(Window &w) {
       auto shownText = dialog->findChild<QLabel *>("loginRevealedPassword");
       auto actions = dialog->findChild<QDialogButtonBox *>();
       if (!title || !site || !user || !pass || !reveal || !shownText || !actions) {
-        dialog->reject();
-        return;
+        return false;
       }
       title->setText("Synthetic login");
       site->setText(website);
       user->setText(name);
       auto generate = dialog->findChild<QPushButton *>("generatePassword");
-      if (!generate) { dialog->reject(); return; }
+      if (!generate) { return false; }
       generate->click();
       if (pass->text().size() != 24 || pass->echoMode() != QLineEdit::Password) {
-        dialog->reject(); return;
+        return false;
       }
       pass->setText(secret);
+      if (extras) {
+        auto notes=dialog->findChild<QPlainTextEdit*>("loginNotes");
+        auto key=dialog->findChild<QLineEdit*>("loginTotp");
+        if (!notes || !key || key->echoMode()!=QLineEdit::Password) { return false; }
+        notes->setPlainText("Linked fixture notes");
+        key->setText("JBSWY3DPEHPK3PXP");
+      }
       const bool masked = pass->echoMode() == QLineEdit::Password &&
                           !shownText->isVisible() && shownText->text().isEmpty();
-      // Exercise the actual Qt active-window predicate after a real modal
-      // activation. Explicit synthetic deactivation must not expose the text.
+      // Only an active window may reveal a masked draft.
       QApplication::setActiveWindow(nullptr);
       const bool inactive = !dialog->isActiveWindow();
       QMetaObject::invokeMethod(reveal, "pressed");
       inactiveDenied = inactiveDenied && inactive && !shownText->isVisible() && shownText->text().isEmpty();
       QMetaObject::invokeMethod(reveal, "released");
-      QApplication::setActiveWindow(dialog);
+      QApplication::setActiveWindow(&w);
       const bool active = dialog->isActiveWindow();
       QMetaObject::invokeMethod(reveal, "pressed");
       const bool shown = active && shownText->isVisible() && shownText->text() == secret &&
@@ -335,14 +390,11 @@ inline bool uiTest(Window &w) {
       QMetaObject::invokeMethod(reveal, "released");
       revealed = revealed && (masked && shown && !shownText->isVisible() &&
                                shownText->text().isEmpty());
-      filled = masked && pass->echoMode() == QLineEdit::Password;
-      actions->button(QDialogButtonBox::Save)->click();
-    });
-    waiter.start(5);
-    button("newLogin")->click();
-    waiter.stop();
-    if (!wait() || !filled)
-      return false;
+      CHECK(masked && pass->echoMode()==QLineEdit::Password);
+      if (extras) CHECK(renderForm(w,"login"));
+      CHECK(formClick(dialog,QDialogButtonBox::Save));
+    }
+    if (!wait() || nativeForm(w)) return false;
     const auto added = ids() - before;
     if (added.size() != 1)
       return false;
@@ -364,7 +416,10 @@ inline bool uiTest(Window &w) {
   auto search = w.findChild<QLineEdit *>("searchVault");
   auto types = w.findChild<QComboBox *>("types");
   CHECK(search && types);
+  search->setText("no matching fixture");
+  CHECK(hint->isVisible() && hint->text()=="No matching items" && tree->isVisible());
   search->setText("synthetic-one");
+  CHECK(!hint->isVisible());
   CHECK(!find(first)->isHidden() && find(second)->isHidden());
   search->clear();
   types->setCurrentIndex(1);
@@ -422,7 +477,7 @@ inline bool uiTest(Window &w) {
   CHECK(detail->text().contains("synthetic-one") &&
         !detail->text().contains("test-only-password-one") &&
         detailSecret->text().isEmpty());
-  button("details")->click();
+  CHECK(!button("details"));
   CHECK(wait() && detail->text().contains("https://example.invalid") &&
         !detail->text().contains("test-only-password-one"));
   button("revealPassword")->click();
@@ -479,17 +534,10 @@ inline bool uiTest(Window &w) {
     if (!row)
       return false;
     tree->setCurrentItem(row);
-    QTimer waiter;
-    QElapsedTimer activation;
-    activation.start();
-    QObject::connect(&waiter, &QTimer::timeout, &w, [&] {
-      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-      if (!dialog || dialog->objectName() != "loginEditor") return;
-      if (!dialog->isVisible() || !dialog->isActiveWindow()) {
-        if (activation.elapsed() >= 2000) { waiter.stop(); dialog->reject(); }
-        return;
-      }
-      waiter.stop();
+    if (!wait()) return false;
+    auto dialog=startForm(w,button("edit"));
+    if (!dialog) return false;
+    {
       auto site = dialog->findChild<QLineEdit *>("loginOrigin");
       auto user = dialog->findChild<QLineEdit *>("loginUsername");
       auto pass = dialog->findChild<QLineEdit *>("loginPassword");
@@ -499,8 +547,7 @@ inline bool uiTest(Window &w) {
       if (!site || !user || !pass || !reveal || !shownText || !actions ||
           site->text() != "https://example.invalid" || user->text() != name ||
           pass->text() != before || pass->echoMode() != QLineEdit::Password) {
-        dialog->reject();
-        return;
+        return false;
       }
       if (lockDuringReveal) {
         pass->setText("must-not-commit");
@@ -514,12 +561,8 @@ inline bool uiTest(Window &w) {
         editedLogin = true;
         actions->button(QDialogButtonBox::Save)->click();
       }
-    });
-    waiter.start(5);
-    button("edit")->click();
-    const bool settled = wait();
-    waiter.stop();
-    return settled;
+    }
+    return wait() && !nativeForm(w);
   };
   CHECK(openLogin(first, "synthetic-one", "test-only-password-one", false) &&
         editedLogin && ids().contains(first) && ids().contains(second));
@@ -530,34 +573,18 @@ inline bool uiTest(Window &w) {
   button("enter")->click();
   CHECK(wait() && ids().size() == 3 && ids().contains(first) && ids().contains(second));
   QString cardId, identityId;
-  auto createExtra = [&](const char *action, const char *editorName,
-                         const std::function<bool(QDialog *)> &fill, QString &id) {
+  auto createExtra = [&](const char *action,
+                         const std::function<bool(QWidget *)> &fill, QString &id) {
     if (!button(action) || !button(action)->isEnabled()) return false;
     const auto before = ids();
-    bool filled = false;
-    QTimer waiter;
-    QElapsedTimer activation; activation.start();
-    QObject::connect(&waiter, &QTimer::timeout, &w, [&] {
-      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-      if (!dialog || dialog->objectName() != editorName) return;
-      if (!dialog->isVisible() || !dialog->isActiveWindow()) {
-        if (activation.elapsed() >= 2000) { waiter.stop(); dialog->reject(); }
-        return;
-      }
-      waiter.stop();
-      filled = fill(dialog);
-      if (!filled) dialog->reject();
-    });
-    waiter.start(5);
-    button(action)->click();
-    waiter.stop();
-    if (!wait() || !filled) return false;
+    auto dialog=startForm(w,button(action));
+    if (!dialog || !fill(dialog) || !wait() || nativeForm(w)) return false;
     const auto added = ids() - before;
     if (added.size() != 1) return false;
     id = *added.begin();
     return true;
   };
-  CHECK(createExtra("newCard", "cardEditor", [&](QDialog *dialog) {
+  CHECK(createExtra("newCard", [&](QWidget *dialog) {
     auto title = dialog->findChild<QLineEdit *>("supplementalTitle");
     auto holder = dialog->findChild<QLineEdit *>("cardHolder");
     auto number = dialog->findChild<QLineEdit *>("cardNumber");
@@ -581,6 +608,7 @@ inline bool uiTest(Window &w) {
     number->setText("0000000000000000");
     if (number->echoMode() != QLineEdit::Password || cvv->echoMode() != QLineEdit::Password ||
         shown->isVisible() || !shown->text().isEmpty()) return false;
+    CHECK(renderForm(w,"card"));
     QMetaObject::invokeMethod(revealNumber, "pressed");
     const bool pan = shown->isVisible() && shown->text() == number->text() &&
                      shown->textInteractionFlags() == Qt::NoTextInteraction;
@@ -594,7 +622,7 @@ inline bool uiTest(Window &w) {
     actions->button(QDialogButtonBox::Save)->click();
     return true;
   }, cardId));
-  CHECK(createExtra("newIdentity", "identityEditor", [&](QDialog *dialog) {
+  CHECK(createExtra("newIdentity", [&](QWidget *dialog) {
     auto title = dialog->findChild<QLineEdit *>("supplementalTitle");
     auto name = dialog->findChild<QLineEdit *>("identityName");
     auto email = dialog->findChild<QLineEdit *>("identityEmail");
@@ -611,40 +639,16 @@ inline bool uiTest(Window &w) {
     return true;
   }, identityId));
   CHECK(ids().size() == 5 && cardId != identityId);
-  auto openExtra = [&](const QString &id, const char *editorName,
-                       const std::function<bool(QDialog *)> &edit) {
+  auto openExtra = [&](const QString &id,
+                       const std::function<bool(QWidget *)> &edit) {
     auto row = find(id);
     if (!row) return false;
-    // Offscreen after a previous modal, explicitly restore the ordinary
-    // Window's actual active state before invoking its foreground-only edit.
-    const bool previouslyActive=w.isActiveWindow();
-    QApplication::setActiveWindow(&w);
-    QCoreApplication::processEvents();
-    qInfo() << "supplemental edit focus" << previouslyActive << w.isActiveWindow();
-    if (!w.isActiveWindow()) return false;
     tree->setCurrentItem(row);
-    bool edited = false;
-    QTimer waiter;
-    QElapsedTimer activation; activation.start();
-    QObject::connect(&waiter, &QTimer::timeout, &w, [&] {
-      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-      if (!dialog || dialog->objectName() != editorName) return;
-      if (!dialog->isVisible() || !dialog->isActiveWindow()) {
-        if (activation.elapsed() >= 2000) { waiter.stop(); dialog->reject(); }
-        return;
-      }
-      waiter.stop();
-      edited = edit(dialog);
-      if (!edited) dialog->reject();
-    });
-    waiter.start(5);
-    button("edit")->click();
-    const bool settled = wait();
-    waiter.stop();
-    qInfo() << "supplemental edit result" << settled << edited;
-    return settled && edited;
+    if (!wait()) return false;
+    auto dialog=startForm(w,button("edit"));
+    return dialog && edit(dialog) && wait() && !nativeForm(w);
   };
-  CHECK(openExtra(cardId, "cardEditor", [&](QDialog *dialog) {
+  CHECK(openExtra(cardId, [&](QWidget *dialog) {
     auto holder = dialog->findChild<QLineEdit *>("cardHolder");
     auto number = dialog->findChild<QLineEdit *>("cardNumber");
     auto cvv = dialog->findChild<QLineEdit *>("cardCvv");
@@ -677,7 +681,7 @@ inline bool uiTest(Window &w) {
   QCoreApplication::sendEvent(&w,&supplementalInactive);
   CHECK(wait()&&clipboard->text()=="owned supplemental sentinel"&&panValue->text()=="••••••••");
   QApplication::setActiveWindow(&w);QCoreApplication::processEvents();CHECK(w.isActiveWindow());
-  CHECK(openExtra(cardId,"cardEditor",[&](QDialog *dialog){
+  CHECK(openExtra(cardId,[&](QWidget *dialog){
     auto number=dialog->findChild<QLineEdit *>("cardNumber"),cvv=dialog->findChild<QLineEdit *>("cardCvv");
     auto mode=dialog->findChild<QComboBox *>("cardCvvMode");auto actions=dialog->findChild<QDialogButtonBox *>();
     if(!number||!cvv||!mode||!actions||!number->text().isEmpty()||!cvv->text().isEmpty())return false;
@@ -707,7 +711,7 @@ inline bool uiTest(Window &w) {
   CHECK(tree->currentItem() == find(identityId));
   const auto importedRef = w.fixtureSelected();
   CHECK(importedRef.id == priorIdentity.id && importedRef.revision != priorIdentity.revision);
-  CHECK(openExtra(identityId, "identityEditor", [&](QDialog *dialog) {
+  CHECK(openExtra(identityId, [&](QWidget *dialog) {
     auto actions = dialog->findChild<QDialogButtonBox *>();
     if (!actions) return false;
     actions->button(QDialogButtonBox::Save)->click();
@@ -716,7 +720,7 @@ inline bool uiTest(Window &w) {
   tree->setCurrentItem(find(identityId));
   const auto noOp = w.fixtureSelected();
   CHECK(noOp.id == importedRef.id && noOp.revision == importedRef.revision);
-  CHECK(openExtra(identityId, "identityEditor", [&](QDialog *dialog) {
+  CHECK(openExtra(identityId, [&](QWidget *dialog) {
     auto name = dialog->findChild<QLineEdit *>("identityName");
     auto address = dialog->findChild<QPlainTextEdit *>("identityAddress");
     auto actions = dialog->findChild<QDialogButtonBox *>();
@@ -729,7 +733,7 @@ inline bool uiTest(Window &w) {
   CHECK(tree->currentItem() == find(identityId));
   const auto editedIdentity = w.fixtureSelected();
   CHECK(editedIdentity.id == importedRef.id && editedIdentity.revision != importedRef.revision);
-  CHECK(openExtra(cardId, "cardEditor", [&](QDialog *dialog) {
+  CHECK(openExtra(cardId, [&](QWidget *dialog) {
     auto number = dialog->findChild<QLineEdit *>("cardNumber");
     auto reveal = dialog->findChild<QPushButton *>("cardRevealNumber");
     auto shown = dialog->findChild<QLabel *>("cardRevealed");
@@ -786,9 +790,9 @@ inline bool uiTest(Window &w) {
     tree->setCurrentItem(find(blank));
     button("move")->click();
     CHECK(wait() && ids().size()==6 && !ids().contains(blank));
-    tabs->setCurrentIndex(1);
+    category->setCurrentIndex(category->findText("Trash"));
     CHECK(wait() && !w.offerBrowser("https://other.invalid",receive));
-    tabs->setCurrentIndex(0);
+    category->setCurrentIndex(0);
     CHECK(wait() && ids().size()==6);
     std::fprintf(stderr,"PASS browser explicit multiple, unique eligible, blank username and trash refusal\n");
   }
@@ -805,11 +809,247 @@ inline bool uiTest(Window &w) {
   CHECK(w.isActiveWindow() && tree->currentItem() == find(first) && button("copyPassword")->isEnabled());
   button("copyPassword")->click();
   CHECK(wait() && clipboard->text(QClipboard::Clipboard)=="test-only-password-updated");
+  // A selection change before an asynchronous reply must suppress the old disclosure.
+  clipboard->setText("untouched",QClipboard::Clipboard);
+  button("copyPassword")->click();
+  CHECK(tree->isEnabled() && category->isEnabled());
+  tree->setCurrentItem(find(second));
+  CHECK(wait() && clipboard->text(QClipboard::Clipboard)=="untouched");
+  CHECK(tree->selectionMode()==QAbstractItemView::ExtendedSelection);
+  auto *toggle=w.findChild<QToolButton*>("toggleSearch");
+  CHECK(toggle && !toggle->isChecked());
+  auto pressDelete=[](QWidget *widget){
+    QKeyEvent press(QEvent::KeyPress,Qt::Key_Delete,Qt::NoModifier);
+    QKeyEvent release(QEvent::KeyRelease,Qt::Key_Delete,Qt::NoModifier);
+    QApplication::sendEvent(widget,&press);
+    QApplication::sendEvent(widget,&release);
+  };
+  auto *listing=w.findChild<QWidget *>("listHeader");
+  auto *brand=w.findChild<QWidget *>("brandHeader");
+  auto *details=w.findChild<QWidget *>("detailHeader");
+  CHECK(listing && brand && details && listing->isAncestorOf(search));
+  CHECK(brand->y()==listing->y() && listing->y()==details->y());
+  toggle->click();
+  CHECK(search->isVisible() && listing->isAncestorOf(toggle));
+  search->setText("s");search->setCursorPosition(0);
+  pressDelete(search);
+  CHECK(wait() && search->text().isEmpty() && ids().size()==6);
+  toggle->click();
+  tree->setCurrentItem(find(first),0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+  find(second)->setSelected(true);
+  CHECK(tree->selectedItems().size()==2);
+  tree->scrollToItem(find(first));
+  QCoreApplication::processEvents();
+  tree->customContextMenuRequested(tree->visualItemRect(find(first)).center());
+  auto *menu=tree->findChild<QMenu*>("entryMenu");
+  CHECK(menu && !menu->actions().isEmpty() && menu->actions().last()->text()=="Move 2 items to Trash");
+  menu->close();
+  QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+  QCoreApplication::processEvents();
+  w.activateWindow();
+  QCoreApplication::processEvents();
+  QApplication::setActiveWindow(&w);
+  tree->setFocus(Qt::OtherFocusReason);
+  CHECK(tree->hasFocus());
+  QElapsedTimer trashTimer;
+  auto confirmTrash=[&](QMessageBox::StandardButton choice){
+    QTimer::singleShot(0,&w,[choice,&trashTimer]{
+      auto *box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+      if (box && box->objectName()=="confirmTrash") { trashTimer.start();box->button(choice)->click(); }
+    });
+    pressDelete(tree);
+  };
+  confirmTrash(QMessageBox::Cancel);
+  CHECK(wait() && ids().size()==6);
+  QApplication::setActiveWindow(&w);tree->setFocus();
+  confirmTrash(QMessageBox::Yes);
+  CHECK(wait() && ids().size()==4 && !find(first) && !find(second));
+  category->setCurrentIndex(category->findText("Trash"));
+  CHECK(wait() && find(first) && find(second));
+  tree->setCurrentItem(find(first),0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+  find(second)->setSelected(true);
+  button("move")->click();
+  CHECK(wait() && !find(first) && !find(second));
+  category->setCurrentIndex(0);
+  CHECK(wait() && ids().size()==6 && find(first) && find(second));
+  QString sameLogin;
+  CHECK(addLogin("synthetic-two","test-only-password-two",sameLogin,"https://example.invalid/another/path",true));
+  tree->setCurrentItem(find(sameLogin));
+  CHECK(wait());
+  auto *noteDetail=w.findChild<QLabel*>("loginNotesDetail");
+  auto *linkedCode=w.findChild<QLabel*>("linkedTotpCode");
+  CHECK(noteDetail && noteDetail->text()=="Linked fixture notes" && linkedCode &&
+        button("edit")->isEnabled() && !button("replaceTotpSeed")->isVisible());
+  QApplication::setActiveWindow(&w);
+  for(int retry=0;retry<2 && linkedCode->text().isEmpty();++retry) {
+    button("showTotpCode")->click(); CHECK(wait());
+  }
+  CHECK(linkedCode->text().size()==6 && detailSecret->text().isEmpty());
+  button("copyPassword")->click();
+  CHECK(wait() && clipboard->text()=="test-only-password-two" && linkedCode->text().isEmpty());
+  for(int retry=0;retry<2 && clipboard->text().size()!=6;++retry) {
+    button("copyTotpCode")->click(); CHECK(wait());
+  }
+  CHECK(clipboard->text().size()==6 && detailSecret->text().isEmpty());
+  clipboard->clear();
+  {
+    auto dialog=startForm(w,button("edit"));
+    CHECK(dialog);
+    auto *notes=dialog->findChild<QPlainTextEdit*>("loginNotes");
+    auto *key=dialog->findChild<QLineEdit*>("loginTotp");
+    auto *mode=dialog->findChild<QComboBox*>("loginTotpMode");
+    CHECK(notes && notes->toPlainText()=="Linked fixture notes" && key && key->text().isEmpty() &&
+          mode && mode->currentIndex()==0);
+    notes->clear();mode->setCurrentIndex(2);
+    CHECK(formClick(dialog,QDialogButtonBox::Save) && wait() && !nativeForm(w));
+  }
+  tree->setCurrentItem(find(sameLogin));
+  CHECK(wait() && noteDetail->text().isEmpty() && !button("showTotpCode")->isVisible());
+  const auto beforeReview=ids();
+  auto *review=w.findChild<QAction*>("reviewDuplicates");
+  CHECK(review && review->isEnabled());
+  {
+    auto *groups=w.findChild<QToolButton*>("groupVault");
+    auto *settings=w.findChild<QToolButton*>("vaultSettings");
+    CHECK(groups && groups->menu() && !groups->menu()->actions().contains(review));
+    CHECK(settings && settings->menu() && settings->menu()->actions().contains(review));
+  }
+  review->trigger();
+  CHECK(wait() && tree->topLevelItemCount()==1 && category->currentIndex()==1);
+  auto *group=tree->topLevelItem(0);
+  CHECK(group->childCount()==2 && group->isExpanded() && tree->selectedItems().isEmpty());
+  QSet<QString> members;
+  for(int i=0;i<2;++i) members.insert(group->child(i)->data(0,Qt::UserRole+1).toString());
+  CHECK(members.contains(second) && members.contains(sameLogin));
+  CHECK(button("finishDuplicateReview")->isVisible());
+  button("finishDuplicateReview")->click();
+  category->setCurrentIndex(0);
+  CHECK(wait() && ids()==beforeReview);
+  QStringList batch;
+  for (int n=0;n<10;++n) {
+    QString id;
+    CHECK(addLogin(QString("bulk-%1").arg(n),"synthetic-bulk-password",id));
+    batch.append(id);
+  }
+  tree->setCurrentItem(find(batch.first()),0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+  for (const auto &id:batch) find(id)->setSelected(true);
+  CHECK(tree->selectedItems().size()==10);
+  QApplication::setActiveWindow(&w);
+  tree->setFocus(Qt::OtherFocusReason);
+  QCoreApplication::processEvents();
+  CHECK(tree->hasFocus());
+  QPersistentModelIndex survivor(tree->indexFromItem(find(first)));
+  confirmTrash(QMessageBox::Yes);
+  CHECK(trashTimer.isValid());
+  const auto hiddenUs=trashTimer.nsecsElapsed()/1000;
+  // Before processing any worker callbacks, no requested row or highlight remains.
+  CHECK(!w.settled() && tree->isEnabled() && category->isEnabled());
+  CHECK(!tree->currentItem() && tree->selectedItems().isEmpty());
+  for (const auto &id:batch) CHECK(find(id) && find(id)->isHidden());
+  category->setCurrentIndex(1);
+  category->setCurrentIndex(0);
+  for (const auto &id:batch) CHECK(find(id)->isHidden());
+  tree->setCurrentItem(find(first));
+  CHECK(wait() && ids()==beforeReview && tree->currentItem()==find(first));
+  CHECK(survivor.isValid() && survivor==tree->indexFromItem(find(first)));
+  std::fprintf(stderr,"PASS ten-item hide %lld us, settled %lld us, survivor retained\n",
+               (long long)hiddenUs,(long long)(trashTimer.nsecsElapsed()/1000));
+  category->setCurrentIndex(category->findText("Trash"));
+  CHECK(wait());
+  for (const auto &id:batch) CHECK(find(id) && !find(id)->isHidden());
+  category->setCurrentIndex(0);
+  CHECK(wait() && ids()==beforeReview);
+  for (const auto &id:{first,second}) {
+    tree->setCurrentItem(find(id),0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+    button("move")->click();
+    CHECK(find(id)->isHidden() && tree->selectedItems().isEmpty());
+  }
+  tree->setCurrentItem(find(sameLogin));
+  CHECK(wait() && !find(first) && !find(second) && tree->currentItem()==find(sameLogin));
+  category->setCurrentIndex(category->findText("Trash"));
+  CHECK(wait() && find(first) && find(second));
+  tree->setCurrentItem(find(first),0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+  find(second)->setSelected(true);
+  button("move")->click();
+  CHECK(wait() && !find(first) && !find(second));
+  category->setCurrentIndex(0);
+  CHECK(wait() && ids()==beforeReview);
+  std::fprintf(stderr,"PASS ten-item Trash hides immediately, stays hidden across filter changes and preserves browsing\n");
+  {
+    QAction *addCode=nullptr;
+    for(auto *action:w.findChildren<QAction*>())
+      if(action->text()=="New barcode" && action->isEnabled()){addCode=action;break;}
+    CHECK(addCode);
+    QApplication::setActiveWindow(&w);
+    addCode->trigger();
+    CHECK(wait() && nativeForm(w));
+    auto barcode=[&](QWidget *form,bool edit){
+      CHECK(form && form->findChild<QToolButton*>("barcodeFormat"));
+      auto title=form->findChild<QLineEdit*>("noteTitle");
+      auto body=form->findChild<QPlainTextEdit*>("noteBody");
+      CHECK(title && body);
+      if(edit) CHECK(title->text()=="Test card" && body->toPlainText()=="4006381333931");
+      title->setText(edit?"Updated card":"Test card");
+      body->setPlainText("4006381333931");
+      return formClick(form,QDialogButtonBox::Save) && wait() && !nativeForm(w);
+    };
+    CHECK(barcode(nativeForm(w),false));
+    const auto added=ids()-beforeReview;
+    CHECK(added.size()==1);
+    const auto codeId=*added.begin();
+    tree->setCurrentItem(find(codeId),0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+    CHECK(wait());
+    const auto prior=w.fixtureSelected();
+    CHECK(barcode(startForm(w,button("edit")),true));
+    tree->setCurrentItem(find(codeId),0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+    CHECK(wait() && w.fixtureSelected().id==prior.id && w.fixtureSelected().revision!=prior.revision);
+    button("move")->click();
+    CHECK(wait() && ids()==beforeReview);
+  }
   clipboard->clear(QClipboard::Clipboard);
   button("lock")->click();
   CHECK(wait() && w.message().isEmpty() && pw->isVisible() && pw->text().isEmpty() && tree->topLevelItemCount() == 0);
   qInfo() << "PASS offscreen Qt create, add, edit, trash, lock, unlock, "
              "restore, rejected write, same-site login identities, masked reveal, locked draft and relock, card/identity revisions";
+  return true;
+}
+inline bool siteIconTest(const QString &root) {
+  using namespace site_icons;
+  const QUrl origin("https://example.com/favicon.ico");
+  CHECK(redirect(origin,"https://www.example.com/favicon.ico").host()=="www.example.com");
+  CHECK(redirect(origin,"/static/icon.png").host()=="example.com");
+  for (const auto *bad:{"http://example.com/favicon.ico","//other.example.com/favicon.ico",
+                        "//user@example.com/icon","//127.0.0.1/icon","//example.com:444/icon"})
+    CHECK(redirect(origin,bad).isEmpty());
+  CHECK(!publicAddress(QHostAddress("127.0.0.1")) && !publicAddress(QHostAddress("fd00::1")));
+  CHECK(qputenv("XDG_CACHE_HOME",QFile::encodeName(root+"/cache")));
+  const auto cache=cacheRoot();
+  CHECK(cache.startsWith(root+"/cache/"));
+  const auto key=QCryptographicHash::hash("example.com",QCryptographicHash::Sha256).toHex();
+  QImage fixture(16,16,QImage::Format_ARGB32);
+  fixture.fill(Qt::green);
+  store(cache+"/"+QString::fromLatin1(key),fixture);
+  QTreeWidget tree;
+  auto item=new QTreeWidgetItem(&tree);
+  item->setData(0,Qt::UserRole+1,"synthetic");
+  // Stall a full pool of misses. A queued 25th miss must not delay a cache hit.
+  QSemaphore started,release;
+  auto &icons=loader();
+  icons.syntheticMiss=[&]{started.release();release.acquire();};
+  for(int i=0;i<=Parallel;++i)favicon(&tree,item,QString("site%1.example.com").arg(i));
+  const bool saturated=started.tryAcquire(Parallel,5000);
+  favicon(&tree,item,"example.com");
+  const bool diskReady=icons.disk.waitForDone(5000);
+  QCoreApplication::processEvents();
+  const bool independent=started.available()==0 && !item->icon(0).isNull();
+  release.release(Parallel+2);
+  icons.disk.waitForDone();
+  icons.network.waitForDone();
+  icons.syntheticMiss={};
+  CHECK(saturated && diskReady && independent);
+  CHECK(started.available()==1 && icons.network.maxThreadCount()==24);
+  CHECK(item->icon(0).pixmap(16,16).toImage().pixelColor(0,0)==QColor(Qt::green));
+  clearFavicons();
   return true;
 }
 // Production controller and actual core share the same private slot, while
@@ -821,14 +1061,25 @@ inline bool productPathTest(const QString &root) {
   CHECK(chmod(xdg.constData(), 0700) == 0);
   auto location = std::make_unique<VaultDir>("personal");
   const auto path = location->path();
+  CHECK(siteIconTest(root));
   {
     Window w(std::move(location));
+    auto *icons=w.findChild<QAction*>("fetchSiteIcons");
+    CHECK(icons && icons->isChecked());
     CHECK(uiTest(w));
+    icons->trigger();
+    CHECK(!icons->isChecked());
     VaultDir other("personal");
     Id origin{};
     PendingWrite p{};
     CHECK(other.inspect() == Presence::Existing);
     CHECK(!other.prepare(false, origin, p)); // Same UI slot, not a core lock.
+  }
+  {
+    Window same(path), other(path+".other");
+    auto *off=same.findChild<QAction*>("fetchSiteIcons");
+    auto *on=other.findChild<QAction*>("fetchSiteIcons");
+    CHECK(off && !off->isChecked() && on && on->isChecked());
   }
   VaultDir reopened("personal");
   Id origin{};
@@ -844,7 +1095,7 @@ inline bool productPathTest(const QString &root) {
   const auto list = s.call(MYPASS_LIVE);
   QList<Row> rows;
   CHECK(list.status == MYPASS_OK && parseList(list.payload.bytes, false, rows) &&
-        rows.size() == 6);
+        rows.size() == 7);
   int matchingNote = 0, matchingCards = 0, matchingIdentities = 0;
   QSet<QPair<QString,QString>> matchingLogins;
   for (const auto &row : rows) {
@@ -861,7 +1112,7 @@ inline bool productPathTest(const QString &root) {
         CHECK(!matchingLogins.contains(key));
         CHECK((site == "https://example.invalid" && name == "synthetic-one" &&
                secret == "test-only-password-updated") ||
-              (site == "https://example.invalid" && name == "synthetic-two" &&
+              ((site == "https://example.invalid" || site == "https://example.invalid/another/path") && name == "synthetic-two" &&
                secret == "test-only-password-two") ||
               (site == "https://other.invalid" && name == "synthetic-one" &&
                secret == "test-only-password-three"));
@@ -889,7 +1140,7 @@ inline bool productPathTest(const QString &root) {
     }
     wipe(item.payload.bytes);
   }
-  CHECK(matchingNote == 1 && matchingLogins.size() == 3 && matchingCards == 1 && matchingIdentities == 1);
+  CHECK(matchingNote == 1 && matchingLogins.size() == 4 && matchingCards == 1 && matchingIdentities == 1);
   PendingWrite rejected{};
   s.beforeWrite = [&](int op, Id id, Id target) {
     rejected = {op, id, target};
@@ -908,7 +1159,13 @@ inline bool productPathTest(const QString &root) {
         sameOrigin == origin && none.id == Id{});
   const auto after = s.call(MYPASS_LIVE);
   CHECK(after.status == MYPASS_OK && parseList(after.payload.bytes, false, rows) &&
-        rows.size() == 6);
+        rows.size() == 7);
+  const auto cleaned=s.call(MYPASS_CLEAN_DUPLICATES);
+  CHECK(cleaned.status==MYPASS_COMMITTED && cleaned.payload.bytes.size()==16);
+  CHECK(qFromLittleEndian<quint32>(cleaned.payload.bytes.constData())==1);
+  const auto repeated=s.call(MYPASS_CLEAN_DUPLICATES);
+  CHECK((repeated.status==MYPASS_OK || repeated.status==MYPASS_COMMITTED) &&
+        repeated.payload.bytes.left(8)==QByteArray(8,0));
   CHECK(s.lock() == MYPASS_OK && s.close() == MYPASS_OK);
   qInfo() << "PASS product VaultDir create, lock/reopen, origin, exclusive UI "
              "coordinator, actual rejected submit and intact history";
@@ -1041,7 +1298,7 @@ inline bool totpProductTest(const QString &root) {
   const QByteArray pass="synthetic-totp-only-passphrase";
   Ref live{};
   {
-    Window w(std::move(loc));w.show();QApplication::setActiveWindow(&w);
+    Window w(std::move(loc));w.resize(1100,640);w.show();QApplication::setActiveWindow(&w);
     auto button=[&](const char *name){return w.findChild<QPushButton *>(name);};
     auto tree=w.findChild<QTreeWidget *>();auto pw=w.findChild<QLineEdit *>("password");
     auto conf=w.findChild<QLineEdit *>("confirmation");
@@ -1050,11 +1307,9 @@ inline bool totpProductTest(const QString &root) {
     CHECK(wait()&&tree&&pw&&conf&&button("enter"));
     pw->setText(QString::fromLatin1(pass));conf->setText(QString::fromLatin1(pass));button("enter")->click();
     CHECK(wait()&&button("newAuthenticator")->isEnabled());
-    bool masked=false;
     auto fill=[&](bool replacing){
-      QTimer::singleShot(0,&w,[&,replacing]{
-        auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
-        if(!dialog||dialog->objectName()!="authenticatorEditor")return;
+        auto dialog=startForm(w,button(replacing?"replaceTotpSeed":"newAuthenticator"));
+        CHECK(dialog);
         auto title=dialog->findChild<QLineEdit *>("totpTitle");
         auto account=dialog->findChild<QLineEdit *>("totpAccount");
         auto issuer=dialog->findChild<QLineEdit *>("totpIssuer");
@@ -1063,12 +1318,17 @@ inline bool totpProductTest(const QString &root) {
         auto digits=dialog->findChild<QComboBox *>("totpDigits");
         auto period=dialog->findChild<QSpinBox *>("totpPeriod");
         auto actions=dialog->findChild<QDialogButtonBox *>();
-        if(!title||!account||!issuer||!secret||!alg||!digits||!period||!actions){
-          dialog->reject();return;
-        }
-        masked=secret->echoMode()==QLineEdit::Password && secret->text().isEmpty() &&
+        CHECK(title&&account&&issuer&&secret&&alg&&digits&&period&&actions);
+        bool masked=secret->echoMode()==QLineEdit::Password && secret->text().isEmpty() &&
                secret->contextMenuPolicy()==Qt::NoContextMenu && !secret->dragEnabled();
-        if(replacing)masked=masked&&alg->currentData().toInt()==0&&digits->currentData().toInt()==0&&period->value()==0;
+        if(replacing){
+          auto change=dialog->findChild<QCheckBox*>("replaceSetupKey");
+          CHECK(change && !change->isChecked() && !secret->isEnabled());
+          CHECK(title->text()=="Edited service" && issuer->text()=="Edited issuer" && account->text()=="Edited account");
+          CHECK(alg->currentData().toInt()==3 && digits->currentData().toInt()==8 && period->value()==123);
+          change->click();
+          CHECK(secret->isEnabled());
+        }
         title->setText("Test authenticator");account->setText("synthetic-account");issuer->setText("Synthetic issuer");
         if(!replacing){
           auto *clear=dialog->findChild<QPushButton *>("clearTotpSeed");
@@ -1082,11 +1342,10 @@ inline bool totpProductTest(const QString &root) {
         }
         secret->setText(replacing?"BBBBBBBBBBBBBBBB":"AAAAAAAAAAAAAAAA");
         alg->setCurrentIndex(1);digits->setCurrentIndex(1);period->setValue(300);
-        actions->button(QDialogButtonBox::Save)->click();
-      });
+        if(!replacing)CHECK(renderForm(w,"authenticator"));
+        return masked&&formClick(dialog,QDialogButtonBox::Save)&&wait()&&!nativeForm(w);
     };
-    fill(false);button("newAuthenticator")->click();
-    CHECK(masked&&wait()&&tree->topLevelItemCount()==1);
+    CHECK(fill(false)&&tree->topLevelItemCount()==1);
     tree->setCurrentItem(tree->topLevelItem(0));live=w.fixtureSelected();
     CHECK(live.id!=Id{}&&tree->topLevelItem(0)->text(0)=="Test authenticator"&&
           tree->topLevelItem(0)->text(1)=="Authenticator"&&tree->topLevelItem(0)->text(2)=="synthetic-account");
@@ -1145,24 +1404,49 @@ inline bool totpProductTest(const QString &root) {
     ClipboardLease::instance().fixtureExpire();
     CHECK(clipboard->text(QClipboard::Clipboard).isEmpty());
     ClipboardLease::instance().fixtureUseOffscreenOwnership(false);
-    // Losing same-app window activation with a partial masked seed rejects
-    // the draft; a fresh modal must start empty and preserve the revision.
-    bool draft=false;
-    QTimer::singleShot(0,&w,[&]{
-      auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
-      if(!dialog)return;
-      auto *secret=dialog->findChild<QLineEdit *>("totpSeed");
-      if(!secret){dialog->reject();return;}
+    // Switching windows preserves a masked draft. Cancel still discards it.
+    {
+      auto dialog=startForm(w,button("replaceTotpSeed"));
+      CHECK(dialog);
+      auto *secret=w->findChild<QLineEdit *>("totpSeed");
+      auto change=dialog->findChild<QCheckBox*>("replaceSetupKey");
+      CHECK(change && secret && secret->text().isEmpty() && !secret->isEnabled());
+      change->click();
       secret->setText("CCCCCCCCCCCCCCCC");
+      QWidget other;other.show();QApplication::setActiveWindow(&other);
+      QCoreApplication::processEvents();
+      CHECK(!w.isActiveWindow() && nativeForm(w)==dialog && secret->text()=="CCCCCCCCCCCCCCCC" &&
+            secret->echoMode()==QLineEdit::Password);
       QApplication::setActiveWindow(&w);
-      draft=QApplication::applicationState()==Qt::ApplicationActive&&!dialog->isActiveWindow();
-      if(!draft){dialog->reject();return;}
-      QEvent lost(QEvent::WindowDeactivate);QApplication::sendEvent(dialog,&lost);
-    });
-    button("replaceTotpSeed")->click();
-    CHECK(draft&&wait()&&w.fixtureSelected().revision==live.revision);
-    QApplication::setActiveWindow(&w);
-    masked=false;fill(true);button("replaceTotpSeed")->click();CHECK(masked&&wait());
+      CHECK(formClick(dialog,QDialogButtonBox::Cancel) && wait() && !nativeForm(w) &&
+            w.fixtureSelected().revision==live.revision);
+    }
+    // Saving only metadata reads the current options and never requests the original key.
+    {
+      auto dialog=startForm(w,button("replaceTotpSeed"));
+      CHECK(dialog);
+      auto title=dialog->findChild<QLineEdit*>("totpTitle");
+      auto issuer=dialog->findChild<QLineEdit*>("totpIssuer");
+      auto account=dialog->findChild<QLineEdit*>("totpAccount");
+      auto seed=dialog->findChild<QLineEdit*>("totpSeed");
+      auto change=dialog->findChild<QCheckBox*>("replaceSetupKey");
+      auto alg=dialog->findChild<QComboBox*>("totpAlgorithm");
+      auto digits=dialog->findChild<QComboBox*>("totpDigits");
+      auto period=dialog->findChild<QSpinBox*>("totpPeriod");
+      CHECK(title&&issuer&&account&&seed&&change&&alg&&digits&&period);
+      CHECK(alg->currentData().toInt()==1 && digits->currentData().toInt()==6 && period->value()==300);
+      CHECK(!seed->isEnabled() && seed->text().isEmpty());
+      change->click();seed->setText("CCCCCCCCCCCCCCCC");change->click();
+      CHECK(!seed->isEnabled() && seed->text().isEmpty());
+      title->setText("Edited service");issuer->setText("Edited issuer");account->setText("Edited account");
+      alg->setCurrentIndex(alg->findData(3));digits->setCurrentIndex(digits->findData(8));period->setValue(123);
+      CHECK(formClick(dialog,QDialogButtonBox::Save)&&wait()&&!nativeForm(w));
+      tree->setCurrentItem(tree->topLevelItem(0));
+      const auto updated=w.fixtureSelected();
+      CHECK(updated.id==live.id && updated.revision!=live.revision);
+      live=updated;
+    }
+    CHECK(fill(true));
     tree->setCurrentItem(tree->topLevelItem(0));const auto replacement=w.fixtureSelected();
     CHECK(replacement.id==live.id&&replacement.revision!=live.revision);live=replacement;
     button("lock")->click();CHECK(wait()&&shown->text().isEmpty()&&!button("newAuthenticator")->isEnabled());

@@ -79,13 +79,26 @@ pub unsafe extern "C" fn mypass_local_v2_submit(
     handle: *const u8, bytes: *const u8, len: usize,
 ) -> i32 {
     status(|| {
-        if bytes.is_null() || !(59..=wire::MAX_REQUEST).contains(&len) {
+        if bytes.is_null() || !(59..=wire::FILE_FRAME).contains(&len) {
             return Err(Error::Invalid);
         }
         let c = client(unsafe { id(handle)? })?;
         let request = wire::Request::parse(unsafe { std::slice::from_raw_parts(bytes,len) })?;
         c.submit(request)?;
         Ok(0)
+    })
+}
+
+// Local GUI action on an already authenticated session. No external CLI.
+#[cfg(target_os="linux")]
+#[no_mangle]
+pub unsafe extern "C" fn mypass_local_v2_import_replay(
+    handle:*const u8,expected:*const u8,out:*mut u8,
+)->i32{
+    status(||{
+        if out.is_null(){return Err(Error::Invalid);}
+        let job=client(unsafe{id(handle)?})?.begin_replay(unsafe{id(expected)?})?;
+        unsafe{send(out,job);} Ok(0)
     })
 }
 
@@ -106,7 +119,8 @@ pub unsafe extern "C" fn mypass_local_v2_import_begin(
         let cli=wire::path(unsafe{std::slice::from_raw_parts(cli,cli_len)})?;
         let runtime=wire::path(unsafe{std::slice::from_raw_parts(runtime,runtime_len)})?;
         let digest=unsafe{digest32.cast::<[u8;32]>().read()};
-        let cli=crate::bitwarden_cli::TrustedCli::verify(&cli,&digest).map_err(|_|Error::Authentication)?;
+        // Zero digest requests offline replay only. No executable is launched.
+        let cli=if digest==[0;32]{None}else{Some(crate::bitwarden_cli::TrustedCli::verify(&cli,&digest).map_err(|_|Error::Authentication)?)};
         let dup=|fd|->Result<std::fs::File>{
             let next=unsafe{libc::fcntl(fd,libc::F_DUPFD_CLOEXEC,3)};
             if next<0{return Err(Error::Io);}
@@ -188,7 +202,7 @@ pub unsafe extern "C" fn mypass_local_v2_reply_copy(
     reply: *const u8, out: *mut u8, len: usize,
 ) -> i32 {
     status(|| {
-        if out.is_null() || !(36..=wire::MAX_REPLY).contains(&len) { return Err(Error::Invalid); }
+        if out.is_null() || !(36..=wire::FILE_FRAME).contains(&len) { return Err(Error::Invalid); }
         let key = unsafe { id(reply)? };
         let (c,lease) = {
             let reg = registry()?;

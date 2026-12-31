@@ -6,11 +6,15 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read, Write},
     path::PathBuf,
-    process::{Command, Stdio},
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const MAX: usize = 3 * 1024 * 1024;
+#[cfg(not(all(target_os="linux", feature="mysync-api")))]
+use std::process::{Command, Stdio};
+#[cfg(target_os="linux")]
+mod bridge;
+mod vault;
+const MAX: usize = crate::SYNC_LIMIT;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -142,31 +146,44 @@ fn run(input: Input) -> Result<()> {
     if data_encoding::HEXLOWER.encode(&engine.creation()) != input.origin {
         return Err(Error::Conflict);
     }
-    let bridge = std::env::current_exe()
-        .map_err(|_| Error::Io)?
-        .with_file_name("centeral-passwords");
-    let mut child = Command::new(bridge)
-        .arg(&input.account)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|_| Error::Unavailable)?;
-    let result = exchange(
-        &input,
-        &mut engine,
-        &mut child.stdout.take().ok_or(Error::Io)?,
-    );
-    let mut sink = child.stdin.take().ok_or(Error::Io)?;
-    let sent = result.and_then(|bytes| {
-        sink.write_all(&(bytes.len() as u32).to_be_bytes())
-            .and_then(|_| sink.write_all(&bytes))
-            .map_err(|_| Error::Io)
-    });
-    drop(sink);
-    if !child.wait().map_err(|_| Error::Io)?.success() {
-        return Err(Error::Unavailable);
+    #[cfg(target_os="linux")]
+    {
+        let session=key(&input.account,input.password.as_bytes())?;
+        desktop(&input.path,&input.account,&session,&mut engine,||Ok(()),||true)
     }
-    sent
+    #[cfg(not(target_os="linux"))]
+    {
+        let bridge = std::env::current_exe()
+            .map_err(|_| Error::Io)?
+            .with_file_name("mysync");
+        let mut child = Command::new(bridge).arg("kv")
+            .arg(&input.account)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|_| Error::Unavailable)?;
+        let result = (|| {
+            let mut source = child.stdout.take().ok_or(Error::Io)?;
+            let owner = device(&mut source)?;
+            let session = key(&input.account, input.password.as_bytes())?;
+            let (merged, bytes, _) = vault::prepare(
+                &input.account, &session, &engine, &owner, None, &mut source,
+            )?;
+            engine.accept_vault(&input.path, &merged, || Ok(()))?;
+            Ok(bytes)
+        })();
+        let mut sink = child.stdin.take().ok_or(Error::Io)?;
+        let sent = result.and_then(|bytes| {
+            sink.write_all(&(bytes.len() as u32).to_be_bytes())
+                .and_then(|_| sink.write_all(&bytes))
+                .map_err(|_| Error::Io)
+        });
+        drop(sink);
+        if !child.wait().map_err(|_| Error::Io)?.success() {
+            return Err(Error::Unavailable);
+        }
+        sent
+    }
 }
 pub fn sync_stdio() -> bool {
     let mut buf = Zeroizing::new(Vec::with_capacity(65537));
@@ -184,6 +201,7 @@ mod tests {
     };
     fn login(s: &str) -> Item {
         Item::Login {
+            notes: None, totp: None,
             title: "Fixture".into(),
             origin: "example.test".into(),
             username: "fixture".into(),
@@ -378,60 +396,16 @@ pub(crate) fn desktop(
     fence: impl FnOnce() -> Result<()> + Send,
     live: impl Fn() -> bool + Sync,
 ) -> Result<()> {
-    use std::{thread, time::Duration};
-    let bridge = std::env::current_exe()
-        .map_err(|_| Error::Unavailable)?
-        .with_file_name("centeral-passwords");
-    if !live() {
-        return Err(Error::Canceled);
-    }
-    let mut child = Command::new(bridge)
-        .arg(account)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| Error::Unavailable)?;
-    let mut source = child.stdout.take().ok_or(Error::Unavailable)?;
-    let mut sink = child.stdin.take().ok_or(Error::Unavailable)?;
-    thread::scope(|scope| {
-        let check = &live;
-        let work = scope.spawn(move || -> Result<()> {
-            let (merged, bytes) =
-                merge(account, key, engine, &mut source).map_err(|_| Error::Unavailable)?;
-            if !check() {
-                return Err(Error::Canceled);
-            }
-            engine.accept_logins(path, &merged, fence)?;
-            if !check() {
-                return Err(Error::Canceled);
-            }
-            sink.write_all(&(bytes.len() as u32).to_be_bytes())
-                .and_then(|_| sink.write_all(&bytes))
-                .map_err(|_| Error::Unavailable)
-        });
-        let success = loop {
-            if !live() {
-                let _ = child.kill();
-                let _ = child.wait();
-                break false;
-            }
-            match child.try_wait() {
-                Ok(Some(exit)) => break exit.success(),
-                Ok(None) => thread::sleep(Duration::from_millis(25)),
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
-                }
-            }
-        };
-        work.join().map_err(|_| Error::Closed)??;
-        if success {
-            Ok(())
-        } else {
-            Err(Error::Unavailable)
-        }
+    bridge::run(account,false,&live,|mut channel|{
+        let owner=device(&mut channel.source).map_err(|_|Error::Unavailable)?;
+        channel.check_owner(&owner)?;
+        let (merged,bytes,_)=vault::prepare(account,key,engine,&owner,None,&mut channel.source)
+            .map_err(|_|Error::Unavailable)?;
+        if !live(){return Err(Error::Canceled);}
+        engine.accept_vault(path,&merged,fence)?;
+        if !live(){return Err(Error::Canceled);}
+        channel.send(&bytes)?;
+        channel.finish()
     })
 }
 // Discover an existing login history without creating a vault. Verify every
@@ -439,22 +413,29 @@ pub(crate) fn desktop(
 #[cfg(target_os = "linux")]
 pub fn remote_vault(verify: Option<&str>) -> bool {
     let check = || -> Result<()> {
-        let helper = std::env::current_exe()
-            .map_err(|_| Error::Io)?
-            .with_file_name("centeral-passwords");
-        let identity = Command::new(&helper)
-            .arg("--identity")
-            .output()
-            .map_err(|_| Error::Io)?;
-        let account = std::str::from_utf8(&identity.stdout)
-            .map_err(|_| Error::Invalid)?
-            .trim();
-        if !identity.status.success()
-            || account.len() != 64
-            || !account.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(Error::Invalid);
-        }
+        #[cfg(feature="mysync-api")]
+        let (account,owner)=bridge::identity()?;
+        #[cfg(not(feature="mysync-api"))]
+        let (account,helper)={
+            let helper = std::env::current_exe()
+                .map_err(|_| Error::Io)?
+                .with_file_name("mysync");
+            let identity = Command::new(&helper).arg("kv")
+                .arg("--identity")
+                .output()
+                .map_err(|_| Error::Io)?;
+            let account = std::str::from_utf8(&identity.stdout)
+                .map_err(|_| Error::Invalid)?
+                .trim();
+            if !identity.status.success()
+                || account.len() != 64
+                || !account.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(Error::Invalid);
+            }
+            (account.to_owned(),helper)
+        };
+        let account=account.as_str();
         let key = if let Some(expected) = verify {
             if account != expected {
                 return Err(Error::Conflict);
@@ -468,13 +449,12 @@ pub fn remote_vault(verify: Option<&str>) -> bool {
         } else {
             None
         };
-        // The bridge stops after its terminator when stdin is closed.
-        let out = Command::new(helper)
-            .arg(account)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|_| Error::Io)?;
-        let mut data = out.stdout.as_slice();
+        #[cfg(feature="mysync-api")]
+        let bytes=bridge::discover(account,&owner)?;
+        #[cfg(not(feature="mysync-api"))]
+        let bytes=Command::new(helper).arg("kv").arg(account)
+            .stdin(Stdio::null()).output().map_err(|_|Error::Io)?.stdout;
+        let mut data=bytes.as_slice();
         let owner = device(&mut data)?;
         let mut seen = std::collections::HashSet::new();
         let mut merged = History::new();
@@ -495,17 +475,7 @@ pub fn remote_vault(verify: Option<&str>) -> bool {
             let (encrypted, rest) = data.split_at(len);
             data = rest;
             if let Some(session) = key.as_ref() {
-                let plain = session.decrypt(encrypted)?;
-                let snapshot: Snapshot =
-                    serde_json::from_slice(&plain).map_err(|_| Error::Authentication)?;
-                if snapshot.account != account
-                    || snapshot.device != source
-                    || snapshot.vault == [0; 16]
-                    || snapshot.logins.logins()?.count() != snapshot.logins.count()
-                {
-                    return Err(Error::Authentication);
-                }
-                merged.merge(&snapshot.logins)?;
+                merged.merge(&vault::verify(session,account,&source,encrypted)?)?;
             }
         }
         if seen.is_empty() || !data.is_empty() {

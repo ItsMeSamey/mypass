@@ -9,6 +9,8 @@
     const m=event.data
     if(m.action==='cancel'&&active?.id===m.request){active.port.disconnect();active=null;return}
     if(m.action!=='request'||active||typeof m.request!=='string'||document.visibilityState!=='visible'||!navigator.userActivation.hasBeenActive)return
+    const create=Object.hasOwn(m,'excludeCredentialIds')
+    if(create===Object.hasOwn(m,'allowCredentialIds'))return
     const port=chrome.runtime.connect({name:'mypass-portable-passkey-v2'})
     const job={id:m.request,port};active=job
     const reply=result=>{if(active!==job)return;active=null;
@@ -16,10 +18,11 @@
       try{port.disconnect()}catch{}
     }
     port.onMessage.addListener(reply)
-    port.onDisconnect.addListener(()=>reply({status:'unavailable'}))
+    port.onDisconnect.addListener(()=>reply({status:create?'denied':'unavailable'}))
     window.postMessage({channel,action:'accepted',request:job.id},location.origin)
-    port.postMessage({request:m.request,rpId:m.rpId,challenge:m.challenge,
-      allowCredentialIds:m.allowCredentialIds,timeout:m.timeout})
+    const base={request:m.request,rpId:m.rpId,challenge:m.challenge,timeout:m.timeout}
+    port.postMessage(create?{...base,excludeCredentialIds:m.excludeCredentialIds,userHandle:m.userHandle,username:m.username}:
+      {...base,allowCredentialIds:m.allowCredentialIds})
   })
   document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&active){const job=active;active=null;job.port.disconnect();window.postMessage({channel,action:'result',request:job.id,result:{status:'denied'}},location.origin)}})
   window.addEventListener('pagehide',()=>{active?.port.disconnect();active=null})
