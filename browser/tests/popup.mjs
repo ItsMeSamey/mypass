@@ -105,3 +105,51 @@ test('permission can be removed even when the scripting service is offline', asy
   assert.equal(granted, false)
   assert.equal(get('passkeyState').textContent, 'Off')
 })
+
+test('late launch and copy errors cannot overwrite a newer fill prompt', async () => {
+  const get = setup()
+  const launch = Promise.withResolvers()
+  const copy = Promise.withResolvers()
+  const fill = Promise.withResolvers()
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable:true, value:{writeText:()=>copy.promise}
+  })
+  chrome.tabs = {query:async()=>[{id:1,windowId:2,url:'https://login.example.test',status:'complete'}]}
+  chrome.runtime.sendNativeMessage = () => launch.promise
+  chrome.runtime.sendMessage = () => fill.promise
+  await import('../companion/popup.mjs?overlap')
+  const tap = id => get(id).onclick({isTrusted:true})
+  const pending = [tap('open'), tap('copy')]
+  const approval = tap('fill')
+  launch.resolve(false)
+  copy.reject(Error())
+  await Promise.all(pending)
+  assert.equal(get('footer').textContent, 'Confirm the site and login in MyPass.')
+  assert.equal(get('open').disabled, false)
+  assert.equal(get('fill').disabled, true)
+  fill.resolve(true)
+  await approval
+  assert.equal(get('footer').textContent, 'Login filled.')
+  assert.equal(get('fill').disabled, false)
+})
+
+test('only the newest copy can confirm, even for the same generated value', async () => {
+  const get = setup()
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  const queue = [first,second]
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable:true, value:{writeText:()=>queue.shift().promise}
+  })
+  await import('../companion/popup.mjs?copies')
+  const copy = get('copy')
+  const tap = () => copy.onclick({isTrusted:true})
+  const older = tap()
+  const newer = tap()
+  second.reject(Error())
+  await newer
+  first.resolve()
+  await older
+  assert.notEqual(copy.ariaLabel, 'Copied')
+  assert.match(get('footer').textContent, /Copy blocked/)
+})

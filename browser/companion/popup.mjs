@@ -9,6 +9,17 @@ const password = el('password')
 const size = el('size')
 const local = notice.textContent
 
+// Buttons finish independently, but only the latest action owns the footer.
+let noticeRevision = 0
+let copyRevision = 0
+function beginNotice(message = local) {
+  const revision = ++noticeRevision
+  notice.textContent = message
+  return result => {
+    if (revision === noticeRevision) notice.textContent = result
+  }
+}
+
 function reveal(on) {
   password.type = on ? 'text' : 'password'
   el('show').ariaLabel = el('show').title = on ? 'Hide password' : 'Show password'
@@ -27,16 +38,17 @@ function confirmAction(button, label) {
   feedback.set(button, setTimeout(() => clearFeedback(button), 1500))
 }
 function reset() {
+  ++copyRevision
   clearFeedback(el('copy'))
   reveal(false)
   el('count').value = size.value
   password.value = generate(size.valueAsNumber, types.map(input => input.checked), el('simple').checked)
-  notice.textContent = local
+  beginNotice()
 }
 document.querySelector('main').oninput = event => {
   if (!types.some(input => input.checked)) {
     event.target.checked = true
-    notice.textContent = 'Keep at least one character type.'
+    beginNotice('Keep at least one character type.')
     return
   }
   reset()
@@ -46,12 +58,13 @@ el('again').onclick = reset
 el('copy').onclick = async event => {
   if (!event.isTrusted || !password.value) return
   clearFeedback(el('copy'))
-  const value = password.value
+  const revision = ++copyRevision
+  const report = beginNotice()
   try {
-    await navigator.clipboard.writeText(value)
-    if (value === password.value) confirmAction(el('copy'), 'Copied')
+    await navigator.clipboard.writeText(password.value)
+    if (revision === copyRevision) confirmAction(el('copy'), 'Copied')
   } catch {
-    notice.textContent = 'Copy blocked. Select the password and press Ctrl+C.'
+    report('Copy blocked. Select the password and press Ctrl+C.')
   }
 }
 el('open').onclick = async event => {
@@ -59,11 +72,11 @@ el('open').onclick = async event => {
       !chrome.extension?.getViews({type:'popup'}).includes(window)) return
   clearFeedback(el('open'))
   el('open').disabled = true
-  notice.textContent = local
+  const report = beginNotice()
   el('open').ariaBusy = 'true'
   try {
     const issue = await launchDesktop(chrome.runtime)
-    if (issue) notice.textContent = issue
+    if (issue) report(issue)
     else confirmAction(el('open'), 'Launch requested')
   } finally {
     el('open').ariaBusy = 'false'
@@ -71,7 +84,7 @@ el('open').onclick = async event => {
   }
 }
 window.addEventListener('blur', () => reveal(false))
-window.addEventListener('pagehide', () => { password.value = '' })
+window.addEventListener('pagehide', () => { ++copyRevision; ++noticeRevision; password.value = '' })
 reset()
 
 
@@ -87,12 +100,12 @@ async function prepareFill() {
         !chrome.extension.getViews({type:'popup'}).includes(window)) return
     button.disabled = true
     button.ariaBusy = 'true'
-    notice.textContent = 'Confirm the site and login in MyPass.'
+    const report = beginNotice('Confirm the site and login in MyPass.')
     try {
       const ok = await chrome.runtime.sendMessage({action:'fill',origin,tabId:tab.id,windowId:tab.windowId})
-      notice.textContent = ok === true ? 'Login filled.' : 'No fill. Check the sign-in form and desktop approval.'
+      report(ok === true ? 'Login filled.' : 'No fill. Check the sign-in form and desktop approval.')
     } catch {
-      notice.textContent = 'Could not reach MyPass.'
+      report('Could not reach MyPass.')
     } finally {
       button.ariaBusy = 'false'
       button.disabled = false
@@ -135,6 +148,7 @@ async function refreshPasskeys() {
 passkeyButton.onclick = async event => {
   if (passkeyButton.disabled || !event.isTrusted || !navigator.userActivation.isActive) return
   pendingAccess(true)
+  const report = beginNotice()
   try {
     if (passkeyButton.getAttribute('aria-pressed') === 'true') {
       // Revoke first so a script cleanup error cannot leave host access enabled.
@@ -151,9 +165,9 @@ passkeyButton.onclick = async event => {
         throw error
       }
     }
-    notice.textContent = 'Reload open sites to apply the change.'
+    report('Reload open sites to apply the change.')
   } catch {
-    notice.textContent = 'Could not change passkey access.'
+    report('Could not change passkey access.')
   } finally {
     await refreshPasskeys()
   }
