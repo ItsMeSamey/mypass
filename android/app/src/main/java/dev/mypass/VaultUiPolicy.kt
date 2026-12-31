@@ -21,11 +21,11 @@ internal fun syncSetting(linked: String?, local: String?, disabled: Boolean,
 // A saved preference is not evidence of a working connection.
 internal fun syncGuidance(setting: SyncSetting, linked: String?, verified: String?, active: String?): String? = when {
     verified == null || !syncAccountPattern.matches(verified) ->
-        "Open MySync and check the connection, then reopen settings."
-    setting.confirmDevice -> "Turn on sync to confirm this MySync device, then unlock again."
+        "Sync · Check MySync connection"
+    setting.confirmDevice -> "Sync · Enable to confirm device"
     linked != null && linked != verified ->
-        "MySync is using a different account. Check the account before turning on sync."
-    setting.toggle.checked && active != verified -> "Lock and unlock this vault to start sync."
+        "Sync · MySync has a different account"
+    setting.toggle.checked && active != verified -> "Sync · Starts on next unlock"
     else -> null
 }
 
@@ -93,3 +93,13 @@ internal inline fun <T> useCurrentSecret(secret: CharArray, captured: Long,
         check(current() == captured)
         use(secret)
     } finally { secret.fill('\u0000') }
+
+internal fun emptyVaultTitle(folder: String, searching: Boolean, hideOlderTrash: Boolean) = when {
+    searching -> "No matching items"
+    folder == "Duplicates" -> "No duplicate logins"
+    folder == "Trash" -> if (hideOlderTrash) "No recent items in Trash" else "Trash is empty"
+    folder == "Archive" -> "Archive is empty"
+    folder == "Logins" -> "No logins yet"
+    folder == "All items" -> "No items yet"
+    else -> "No items in this folder"
+}

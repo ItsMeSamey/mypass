@@ -618,12 +618,12 @@ class MainActivity : Activity() {
     private fun section(title: String) {
         label(title, LABEL_LARGE).apply {
             isAccessibilityHeading = true
-            setPaddingRelative(dp(12), dp(12), 0, dp(4))
+            setPaddingRelative(dp(12), 0, 0, 0)
         }
     }
 
     private fun form() = group().also {
-        page.addView(it, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        page.addView(it, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(NativeScreenSpacing.CONTROL_GAP_DP) })
     }
 
     private fun fieldRow(panel: NativeGroupLayout? = null) = LinearLayout(this).apply {
@@ -795,7 +795,7 @@ class MainActivity : Activity() {
         }, dp(64), dp(64))
         page.addView(design.paragraph(this, "MyPass", HEADLINE_MEDIUM).apply {
             isAccessibilityHeading = true
-        }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, dp(8), 0, dp(20)) })
+        }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, dp(8), 0, dp(NativeScreenSpacing.CONTROL_GAP_DP)) })
         val panel = form()
         val password = field("Master password", sensitive = true, panel = panel)
         password.requestFocus()
@@ -977,22 +977,21 @@ class MainActivity : Activity() {
             notice = if (on) "Applies after the next password unlock." else ""
         }
         section("Appearance")
-        setting("Fetch site icons", iconPrefs.getBoolean("enabled", true), true,
-            mark(MaterialRoundedIcon.Download), form()) { on ->
+        val preferences = form()
+        setting("Fetch icons directly from sites", iconPrefs.getBoolean("enabled", true), true,
+            mark(MaterialRoundedIcon.Download), preferences) { on ->
             iconPrefs.edit().putBoolean("enabled", on).apply()
             if (!on) Favicon.retire()
         }
-        label("Contacts each login site directly to load its icon.")
         setting("Fuzzy search", listPrefs.getBoolean("fuzzySearch", true), true,
-            mark(MaterialRoundedIcon.Search), form()) { on ->
+            mark(MaterialRoundedIcon.Search), preferences) { on ->
             listPrefs.edit().putBoolean("fuzzySearch", on).apply()
         }
-        setting("Hide Trash items older than 30 days", listPrefs.getBoolean("hideOlderTrash", false), true,
-            mark(MaterialRoundedIcon.Delete), form()) { on ->
+        setting("Hide Trash older than 30 days here", listPrefs.getBoolean("hideOlderTrash", false), true,
+            mark(MaterialRoundedIcon.Delete), preferences) { on ->
             listPrefs.edit().putBoolean("hideOlderTrash", on).apply()
             olderTrashIds = if (on) null else emptySet()
         }
-        label("Only on this device. Turn this off to see all items again. Nothing is deleted.")
         val token = epoch
         val current = page
         worker.execute {
@@ -1015,9 +1014,8 @@ class MainActivity : Activity() {
                 val disabled = syncPrefs.getBoolean("off", false)
                 val local = syncPrefs.getString("local", null)
                 val state = syncSetting(linked, local, disabled, verified?.account, verified?.local)
-                section("Sync")
+                section(syncGuidance(state, linked, verified?.account, sessionAccount) ?: "Sync")
                 val sync = state.toggle
-                syncGuidance(state, linked, verified?.account, sessionAccount)?.let { label(it) }
                 setting("Sync with MySync", sync.checked, sync.available, mark(MaterialRoundedIcon.Devices), form(),
                     deferEnable = true) { on ->
                     if (on) {
@@ -1044,7 +1042,7 @@ class MainActivity : Activity() {
                                     }.apply()
                                 }
                                 settings(previous)
-                                notice = if (selected != null && unchanged) "Applies on next unlock."
+                                notice = if (selected != null && unchanged) ""
                                     else "MySync account changed. Try again."
                             }
                         }
@@ -1884,7 +1882,36 @@ class MainActivity : Activity() {
                 }
             }
         } else null
-        val empty = label(if (review) "No duplicate logins" else "No items", BODY_MEDIUM).apply { visibility = View.GONE }
+        var loadedOnce = false
+        var empty: ScrollView? = null
+        var emptyTitle: String? = null
+        fun showEmpty(title: String?, searching: Boolean) {
+            if (title == emptyTitle) return
+            emptyTitle = title
+            empty?.let { page.removeView(it) }
+            empty = null
+            list.visibility = if (title == null) View.VISIBLE else View.GONE
+            if (title == null) return
+            val glyph = when {
+                searching -> MaterialRoundedIcon.Search
+                review -> MaterialRoundedIcon.CheckCircle
+                else -> tools[folder] ?: MaterialRoundedIcon.Folder
+            }
+            val body = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                addView(NativeDecorativeIconView(this@MainActivity, mark(glyph), colors.muted), dp(40), dp(40))
+                addView(design.paragraph(this@MainActivity, title, TITLE_MEDIUM).apply {
+                    isAccessibilityHeading = true
+                    accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(NativeScreenSpacing.CONTROL_GAP_DP) })
+            }
+            empty = ScrollView(this).apply {
+                isFillViewport = true
+                addView(body)
+                page.addView(this, LinearLayout.LayoutParams(-1, 0, 1f))
+            }
+        }
         fun keyAt(index: Int) = when (val row = shown.getOrNull(index)) {
             is Entry -> row.id.take(32)
             is Group -> "header:" + row.key
@@ -1953,9 +1980,10 @@ class MainActivity : Activity() {
                 if (selection.count != before) confirming = false
             }
             selectionState()
-            create?.visibility = if (selection.count == 0) View.VISIBLE else View.GONE
-            empty.visibility = if (categories || shown.isNotEmpty()) View.GONE else View.VISIBLE
-            list.visibility = if (empty.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            val title = if (categories || shown.isNotEmpty() || !loadedOnce) null
+                else emptyVaultTitle(folder, !searchText.isEmpty, hideOlderTrash = olderTrashIds?.isNotEmpty() == true)
+            create?.visibility = if (selection.count == 0 && (title == null || searchText.isEmpty)) View.VISIBLE else View.GONE
+            showEmpty(title, !searchText.isEmpty)
             adapter.notifyDataSetChanged()
         }
         previous = { localCategories(folder, search.text.toString(), scope, restore, returnTo, grouping, folds, suggested) }
@@ -2014,7 +2042,6 @@ class MainActivity : Activity() {
             listWake = { if (syncWakeReady() && syncLink().permits(account)) exchange(account) }
             activateSyncWake()
         }
-        var loadedOnce = false
         fun loadCategories() {
             // This worker serializes exchanges and loads. If an exchange just
             // finished, the pending load is already ordered after its merge.

@@ -656,7 +656,7 @@ class Window final : public QWidget {
       iconRefresh.stop();mp::pauseFavicons(&tree);
     }
     if (active && target==tree.viewport() && (event->type()==QEvent::Resize || event->type()==QEvent::Show)) {
-      if (emptyTitle) emptyTitle->setGeometry(tree.viewport()->rect());
+      if (emptyTitle && !emptyTitle->isHidden()) layoutEmptyList();
       scheduleIconRefresh();
     }
     if (target==detailStack && detailStack && detailHeader && (event->type()==QEvent::Resize ||
@@ -846,7 +846,24 @@ class Window final : public QWidget {
   QScrollArea *detailPane=nullptr;
   QListWidget *navigation=nullptr;
   QWidget *rail=nullptr, *loginFields=nullptr;
-  QLabel *emptyTitle=nullptr, *detailMark=nullptr;
+  QLabel *emptyTitle=nullptr, *emptyGlyph=nullptr, *detailMark=nullptr;
+  void layoutEmptyList() {
+    const auto bounds=tree.viewport()->rect();
+    const int side=style()->pixelMetric(QStyle::PM_LargeIconSize,nullptr,this);
+    const int gap=fontMetrics().height()/2;
+    const int textHeight=qMax(emptyTitle->fontMetrics().height(),emptyTitle->heightForWidth(bounds.width()));
+    const bool fits=side>0 && bounds.width()>=side && bounds.height()>=textHeight+side+3*gap;
+    emptyGlyph->setVisible(fits);
+    if (fits) {
+      const QString symbol=search.text().trimmed().isEmpty()?typeSymbol(kinds.currentIndex()):QStringLiteral("edit-find");
+      if (emptyGlyph->property("symbol").toString()!=symbol || emptyGlyph->height()!=side) {
+        emptyGlyph->setProperty("symbol",symbol);
+        emptyGlyph->setPixmap(glyph(symbol).pixmap(side));
+      }
+      emptyGlyph->setGeometry((bounds.width()-side)/2,(bounds.height()-textHeight-side-gap)/2,side,side);
+    }
+    emptyTitle->setGeometry(bounds.adjusted(0,fits?side+gap:0,0,0));
+  }
   int visibleItems=0;
   QBoxLayout *passwordSlot{}, *codeSlot{};
   QLabel loginUser, loginSite, masked{"••••••••"}, loginNotes, linkedCode, codeCaption{"One-time code"};
@@ -2278,12 +2295,12 @@ class Window final : public QWidget {
     const bool empty = rows.isEmpty();
     const bool noItems=active && !visibleItems && trash==(kinds.currentIndex()==trashType);
     if (noItems) {
-      emptyTitle->setText(!search.text().isEmpty() ? "No matching items" :
+      emptyTitle->setText(!search.text().trimmed().isEmpty() ? "No matching items" :
           trash ? (empty ? "Trash is empty" : "No recent items in Trash") :
           kinds.currentIndex()==archiveType ? "Archive is empty" :
           empty && kinds.currentIndex()==0 ? "Use + to add your first item" : "No items in this folder");
-      emptyTitle->setGeometry(tree.viewport()->rect());
-    }
+      layoutEmptyList();
+    } else emptyGlyph->hide();
     emptyTitle->setVisible(noItems);
     navigation->setEnabled(browse);
     findButton->setVisible(active && !empty);
@@ -3780,7 +3797,7 @@ class Window final : public QWidget {
       if (epoch!=generation || busy || failed || stop || !isCreating() ||
           !password.text().isEmpty() || !confirmation.text().isEmpty()) return;
       if (!success || account.size()!=64 || QByteArray::fromHex(account).toHex()!=account) {
-        if (explicitCheck) status.setText("Could not retrieve a vault. Check MySync on both devices and try again.");
+        if (explicitCheck) status.setText("Check MySync on both devices and retry.");
         return;
       }
       incoming=account;
@@ -4648,8 +4665,10 @@ private:
     auto formLayout = gateForm = new QVBoxLayout;
     form->box()->setContentsMargins(0,0,0,0);
     form->box()->addLayout(formLayout);
-    formLayout->setContentsMargins(22,20,22,20);
-    formLayout->setSpacing(10);
+    // Use the platform layout metrics inside the shared panel.
+    const int gap = qBound(4, style()->pixelMetric(QStyle::PM_LayoutVerticalSpacing, nullptr, this), 8);
+    formLayout->setContentsMargins(2*gap,2*gap,2*gap,2*gap);
+    formLayout->setSpacing(gap);
     for (QWidget *control : QList<QWidget *>{&enter,&password,&confirmation,&lock,&search,&kinds})
       control->setMinimumHeight(unit+16);
     auto mark=new QLabel;
@@ -4660,7 +4679,7 @@ private:
     gate->addWidget(mark,0,Qt::AlignCenter);
     gate->addSpacing(6);
     gate->addWidget(appName,0,Qt::AlignCenter);
-    gate->addSpacing(18);
+    gate->addSpacing(2*gap);
     password.setTextMargins(6,0,6,0);
     confirmation.setTextMargins(6,0,6,0);
     enter.setDefault(true);
@@ -4678,7 +4697,6 @@ private:
     progress.setTextVisible(false);
     progress.setAccessibleName("Opening vault");
     formLayout->addWidget(&progress);
-    formLayout->addSpacing(1);
     formLayout->addWidget(&password);
     formLayout->addWidget(&confirmation);
     formLayout->addWidget(&enter);
@@ -4937,6 +4955,10 @@ private:
     entries->setStretchFactor(1,2);
     pageLayout->addWidget(entries,1);
     listLayout->addWidget(&tree,1);
+    emptyGlyph=new QLabel(tree.viewport());
+    emptyGlyph->setObjectName("emptyVaultGlyph");
+    emptyGlyph->setAttribute(Qt::WA_TransparentForMouseEvents);
+    emptyGlyph->hide();
     emptyTitle=new QLabel(tree.viewport());
     emptyTitle->setObjectName("emptyVaultList");
     emptyTitle->setAttribute(Qt::WA_TransparentForMouseEvents);

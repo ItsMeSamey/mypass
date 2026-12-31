@@ -34,6 +34,14 @@ class VaultUiPolicyTest {
         assertNull(hint(null, a, null))
     }
 
+    @Test fun emptySearchNeverClaimsTheFolderIsEmpty() {
+        for (folder in listOf("", "Trash", "Duplicates", "Archive", "Logins", "All items"))
+            assertEquals("No matching items", emptyVaultTitle(folder, true, false))
+        assertEquals("No recent items in Trash", emptyVaultTitle("Trash", false, true))
+        assertEquals("Trash is empty", emptyVaultTitle("Trash", false, false))
+        assertEquals("No duplicate logins", emptyVaultTitle("Duplicates", false, false))
+    }
+
     @Test fun demandAdmission() {
         assertEquals(SyncAdmission.START, syncAdmission(link, "account-a", false, false))
         assertEquals(SyncAdmission.DEFER, syncAdmission(link, "account-a", true, false))

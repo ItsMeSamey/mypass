@@ -13,17 +13,21 @@ function reveal(on) {
   password.type = on ? 'text' : 'password'
   el('show').ariaLabel = el('show').title = on ? 'Hide password' : 'Show password'
 }
+const feedback = new WeakMap()
+function clearFeedback(button) {
+  clearTimeout(feedback.get(button))
+  feedback.delete(button)
+  button.classList.remove('done')
+  button.removeAttribute('aria-label')
+}
 function confirmAction(button, label) {
+  clearFeedback(button)
   button.classList.add('done')
   button.ariaLabel = label
-  setTimeout(() => {
-    button.classList.remove('done')
-    button.removeAttribute('aria-label')
-  }, 1500)
+  feedback.set(button, setTimeout(() => clearFeedback(button), 1500))
 }
 function reset() {
-  el('copy').classList.remove('done')
-  el('copy').removeAttribute('aria-label')
+  clearFeedback(el('copy'))
   reveal(false)
   el('count').value = size.value
   password.value = generate(size.valueAsNumber, types.map(input => input.checked), el('simple').checked)
@@ -41,6 +45,7 @@ el('show').onclick = () => reveal(password.type === 'password')
 el('again').onclick = reset
 el('copy').onclick = async event => {
   if (!event.isTrusted || !password.value) return
+  clearFeedback(el('copy'))
   const value = password.value
   try {
     await navigator.clipboard.writeText(value)
@@ -52,6 +57,7 @@ el('copy').onclick = async event => {
 el('open').onclick = async event => {
   if (!event.isTrusted || !document.hasFocus() || !navigator.userActivation.isActive ||
       !chrome.extension?.getViews({type:'popup'}).includes(window)) return
+  clearFeedback(el('open'))
   el('open').disabled = true
   notice.textContent = local
   el('open').ariaBusy = 'true'

@@ -217,6 +217,8 @@ inline bool uiTest(Window &w) {
   CHECK(nav->isVisible() && listPane->isVisible() && column->isVisible() && column->currentIndex()==0);
   const auto priorWarning=w.message();
   auto *hint=w.findChild<QLabel*>("emptyVaultList");
+  auto *emptyIcon=w.findChild<QLabel*>("emptyVaultGlyph");
+  CHECK(emptyIcon);
   auto *plus=w.findChild<QToolButton*>("newItem");
   CHECK(hint && plus && plus->menu() && plus->menu()->actions().size()==6);
   CHECK(button("newLogin") && !button("newLogin")->isVisible() && !button("new")->isVisible());
@@ -417,6 +419,8 @@ inline bool uiTest(Window &w) {
   CHECK(search && types);
   search->setText("no matching fixture");
   CHECK(hint->isVisible() && hint->text()=="No matching items" && tree->isVisible());
+  CHECK(emptyIcon->isVisible() && emptyIcon->property("symbol").toString()=="edit-find");
+  CHECK(!emptyIcon->geometry().intersects(hint->geometry()) || emptyIcon->geometry().bottom()<hint->geometry().center().y()-hint->fontMetrics().height()/2);
   search->setText("synthetic-one");
   CHECK(!hint->isVisible());
   CHECK(!find(first)->isHidden() && find(second)->isHidden());
