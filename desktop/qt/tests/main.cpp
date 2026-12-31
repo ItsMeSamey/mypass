@@ -14,6 +14,15 @@ inline bool onboardingTest(const QString &root) {
   auto xdg = QFile::encodeName(root + "/onboarding-data");
   ONBOARD_CHECK(QDir().mkdir(QString::fromLocal8Bit(xdg)));
   ONBOARD_CHECK(chmod(xdg.constData(),0700)==0 && qputenv("XDG_DATA_HOME",xdg));
+  // This fixture exercises provider scheduling, not the host session keyring.
+  // Keep real retirement warnings visible in the separate session tests.
+  if (qEnvironmentVariableIsSet("MYPASS_TEST_CENTERAL")) {
+    const auto path=VaultDir("personal").path();
+    QSettings prefs("ItsMeSamey","MyPass");
+    prefs.setValue("resume/stay/"+QString::fromLatin1(QCryptographicHash::hash(path,QCryptographicHash::Sha256).toHex()),false);
+    prefs.sync();
+    ONBOARD_CHECK(prefs.status()==QSettings::NoError);
+  }
   auto wait = [](auto predicate) {
     QElapsedTimer timer; timer.start();
     do { QCoreApplication::processEvents(); QThread::msleep(3); }
@@ -226,8 +235,18 @@ inline bool onboardingTest(const QString &root) {
       ONBOARD_CHECK(wait([&]{return quiet.elapsed() > 500;}) && checked.size()==4);
       ONBOARD_CHECK(!settings->isVisible() && enter(w,false));
       ONBOARD_CHECK(wait([&]{return w->settled() && checked.size() == 6;}));
+      auto *syncProgress=w->findChild<QProgressBar*>("syncProgress");
+      ONBOARD_CHECK(syncProgress && !syncProgress->isVisible());
+      QElapsedTimer feedback;feedback.start();
+      syncNow->trigger();
+      ONBOARD_CHECK(syncProgress->isVisible() && !syncNow->isEnabled());
+      std::fprintf(stderr,"Manual sync feedback visible in %lld us\n",static_cast<long long>(feedback.nsecsElapsed()/1000));
+      ONBOARD_CHECK(wait([&]{return w->settled() && checked.size()==8;}) && !syncProgress->isVisible());
       sync->trigger();
-      ONBOARD_CHECK(wait([&]{return w->settled();}) && !sync->isChecked() && w->message().isEmpty());
+      ONBOARD_CHECK(wait([&]{return w->settled();}));
+      if (sync->isChecked() || !w->message().isEmpty())
+        std::fprintf(stderr,"Unlink check enabled=%d checked=%d message=%s\n",sync->isEnabled(),sync->isChecked(),qPrintable(w->message()));
+      ONBOARD_CHECK(!sync->isChecked() && w->message().isEmpty());
     }
     ONBOARD_CHECK(helper("mysync", "echo invalid") && denied());
 

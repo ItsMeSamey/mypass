@@ -916,7 +916,7 @@ class Window final : public QWidget {
   }
   void resizeEvent(QResizeEvent *e) override { QWidget::resizeEvent(e); adapt(); }
   QSplitter *entries=nullptr;
-  QProgressBar progress;
+  QProgressBar progress, syncProgress;
   smallthingz::IconButton *settings = nullptr;
   QAction *stay = nullptr, *sync = nullptr, *syncNow = nullptr;
   QPushButton checkMySync{"Check MySync"};
@@ -2316,6 +2316,7 @@ class Window final : public QWidget {
     const bool unlock = created || requiresUnlock;
     gateTitle.setText(!unlock && !incoming.isEmpty() ? tr("Unlock from MySync") : vaultName.text());
     progress.setVisible(gate && busy);
+    if (!active || !busy || stop) syncProgress.hide();
     adapt();
     status.setAlignment(active ? Qt::AlignLeft : Qt::AlignCenter);
     password.setVisible(gate);
@@ -3159,6 +3160,7 @@ class Window final : public QWidget {
     return std::exchange(pending,false);
   }
   void receive(int op, Answer &a) {
+    if (op==MYPASS_EXCHANGE) syncProgress.hide();
     // A retry may see a different vault. Consume consent on the first exchange receipt.
     const bool cleanup=op==MYPASS_EXCHANGE && std::exchange(cleanupRequested,false);
     if (cleanup && (a.status<0 || linked.isEmpty())) {
@@ -3995,6 +3997,7 @@ class Window final : public QWidget {
       return;
     }
     busy = true;
+    syncProgress.setVisible(active && op==MYPASS_EXCHANGE);
     controls();
     status.clear();
     auto input = std::make_shared<Buffer>();
@@ -4491,7 +4494,11 @@ private:
     sync->setObjectName("syncPasswords");
     syncNow=vaultMenu->addAction("Sync now");
     syncNow->setObjectName("syncNow");
-    connect(syncNow,&QAction::triggered,this,[this]{ scheduleExchange(); });
+    connect(syncNow,&QAction::triggered,this,[this]{
+      // Debounce background hints only. Keep the same admission checks.
+      scheduleExchange();
+      if (syncWake.isActive()) exchange();
+    });
     fetchIcons=vaultMenu->addAction("Fetch site icons");
     fetchIcons->setObjectName("fetchSiteIcons");
     fetchIcons->setCheckable(true);
@@ -4598,6 +4605,13 @@ private:
     detailHeader->box()->addWidget(&lock);
     heading->setObjectName("vaultHeader");
     root->addWidget(heading);
+    syncProgress.setObjectName("syncProgress");
+    syncProgress.setAccessibleName("Syncing vault");
+    syncProgress.setRange(0,0);
+    syncProgress.setTextVisible(false);
+    syncProgress.setFixedHeight(3);
+    syncProgress.hide();
+    root->addWidget(&syncProgress);
     kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities", "Authenticator", "Files", "Barcodes", "Archive", "Trash"});
     kinds.setObjectName("types");
     tree.setHeaderLabels({"Item", "Type", "Username"});

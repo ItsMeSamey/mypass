@@ -439,6 +439,60 @@ class VaultFlowTest {
         }
     }
 
+    @Test fun listOpensAndAcceptsInputBeforeMetadataAndCategoryReadsFinish() = withActor {
+        val session = LoginSession(app)
+        try {
+            session.unlock(password, true)
+            checkNotNull(session.save(null, "Mail", "https://example.org", "alex", "fixture".toCharArray(), ""))
+        } finally { session.lock() }
+        withVaultUi(create = false) {
+            fun hold(field: String): java.util.concurrent.CountDownLatch {
+                val executor = a.javaClass.getDeclaredField(field).apply { isAccessible = true }
+                    .get(a) as java.util.concurrent.Executor
+                val started = java.util.concurrent.CountDownLatch(1)
+                val release = java.util.concurrent.CountDownLatch(1)
+                executor.execute { started.countDown(); release.await(20, java.util.concurrent.TimeUnit.SECONDS) }
+                until("Paused $field") { started.count == 0L }
+                return release
+            }
+            val storage = hold("worker")
+            val index = hold("indexer")
+            try {
+                val logins = decor.walk().filterIsInstance<ParagraphView>().first { it.getText() == "Logins" }
+                // Paused Robolectric vsync measures layout. Render the first available
+                // frame explicitly and report the host duration separately.
+                val frame = android.graphics.Bitmap.createBitmap(decor.width, decor.height, android.graphics.Bitmap.Config.ARGB_8888)
+                val hostStart = System.nanoTime()
+                val start = android.os.SystemClock.uptimeMillis()
+                assertTrue((logins.parent as View).performClick())
+                assertNotNull(button("New login"))
+                val progress = a.javaClass.getDeclaredField("progress").apply { isAccessible = true }.get(a) as View
+                assertTrue(progress.isShown)
+                frames(1)
+                val list = decor.walk().filterIsInstance<ListView>().single()
+                assertTrue(list.isShown && list.width > 0 && list.height > 0)
+                assertFalse("No logins yet" in decor.labels())
+                val shell = android.os.SystemClock.uptimeMillis() - start
+                try { decor.draw(android.graphics.Canvas(frame)) } finally { frame.recycle() }
+                val hostMicros = (System.nanoTime() - hostStart) / 1000
+                assertTrue("First layout took $shell ms", shell <= 32)
+                index.countDown()
+                until("Partial login rows") { "example.org" in decor.labels() }
+                assertTrue(progress.isShown)
+                println("Host click through software draw $hostMicros us. Synthetic layout $shell ms, partial rows ${android.os.SystemClock.uptimeMillis()-start} ms (virtual clock)")
+                tap("Back")
+                assertNotNull(button("Lock"))
+            } finally {
+                index.countDown()
+                storage.countDown()
+            }
+            until("New screen loaded") {
+                !a.javaClass.getDeclaredField("categoryLoading").apply { isAccessible = true }.getBoolean(a)
+            }
+            assertFalse("example.org" in decor.labels())
+        }
+    }
+
     @Test fun slowDetailReadCannotBlockBackOrPublishOnAnotherScreen() = withActor {
         val session = LoginSession(app)
         try {

@@ -52,6 +52,10 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     private val session by lazy { LoginSession(applicationContext) }
     private val worker = Executors.newSingleThreadExecutor()
+    // Only immutable login metadata crosses to this worker. It must never
+    // queue behind a provider exchange or issue a vault command.
+    private val indexer = Executors.newSingleThreadExecutor()
+    @Volatile private var indexing: Any? = null
     private val timer = Handler(Looper.getMainLooper())
     private val screenSession by lazy { ScreenSession(applicationContext, session) }
     private val screenOff = object : BroadcastReceiver() {
@@ -313,6 +317,7 @@ class MainActivity : Activity() {
         timer.removeCallbacks(clipboardTimeout)
         retire(preserve = preserveSavedSession())
         motion.cancel()
+        indexer.shutdownNow()
         worker.shutdown()
         super.onDestroy()
     }
@@ -470,6 +475,7 @@ class MainActivity : Activity() {
         localDisclosure.retire()
         displayDisclosure.retire()
         localScreenOwner = null
+        indexing = null
         pendingFile = null
         afterMenu = null
         listWake = null
@@ -516,7 +522,7 @@ class MainActivity : Activity() {
                 }
                 if (displayOwner == null) {
                     busy = false
-                    progress.visibility = View.GONE
+                    updateProgress()
                 }
                 result.fold(done) { failure ->
                     if (unlocked && failure is StaleLoginRows && session.active()) {
@@ -537,6 +543,10 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun updateProgress() {
+        progress.visibility = if (busy || categoryLoading || indexing != null) View.VISIBLE else View.GONE
     }
 
     private fun screen(center: Boolean = false, list: Boolean = false, previous: (() -> Unit)? = null) {
@@ -1980,7 +1990,7 @@ class MainActivity : Activity() {
                 if (selection.count != before) confirming = false
             }
             selectionState()
-            val title = if (categories || shown.isNotEmpty() || !loadedOnce) null
+            val title = if (categories || shown.isNotEmpty() || !loadedOnce || indexing != null) null
                 else emptyVaultTitle(folder, !searchText.isEmpty, hideOlderTrash = olderTrashIds?.isNotEmpty() == true)
             create?.visibility = if (selection.count == 0 && (title == null || searchText.isEmpty)) View.VISIBLE else View.GONE
             showEmpty(title, !searchText.isEmpty)
@@ -1995,12 +2005,30 @@ class MainActivity : Activity() {
         var loginEntries = emptyList<Entry>()
         fun refresh(rows: List<LoginRow>) {
             if (restore == null) remember()
-            if (sources.logins && lastRows != rows) {
+            if (sources.logins && lastRows !== rows) {
                 lastRows = rows
-                loginEntries = rows.map { row -> Entry(row.id, row.title, "Logins", row.deleted, row.user, row.origin,
-                    hasTotp = row.hasTotp, conflict = row.conflict) {
-                    if (linking) loginEditor(row, false, linked, suggested, previous) else detail(row, previous)
-                } }
+                loginEntries = emptyList()
+                val ticket = if (rows.isEmpty()) null else Any()
+                indexing = ticket
+                updateProgress()
+                if (ticket != null) indexer.execute {
+                    if (indexing !== ticket) return@execute
+                    val indexed = ArrayList<Entry>(rows.size)
+                    for (row in rows) {
+                        if (indexing !== ticket) return@execute
+                        indexed.add(Entry(row.id, row.title, "Logins", row.deleted, row.user, row.origin,
+                            hasTotp = row.hasTotp, conflict = row.conflict) {
+                            if (linking) loginEditor(row, false, linked, suggested, previous) else detail(row, previous)
+                        })
+                    }
+                    timer.post {
+                        if (indexing !== ticket || localScreenOwner !== owner || !unlocked) return@post
+                        indexing = null
+                        updateProgress()
+                        if (currentRows === rows) loginEntries = indexed
+                        refresh(currentRows)
+                    }
+                }
             }
             var moving = 0
             entries = buildList {
@@ -2027,7 +2055,7 @@ class MainActivity : Activity() {
                 }
             }
             render()
-            restore?.let { place ->
+            if (loadedOnce && indexing == null) restore?.let { place ->
                 val index = place.resolve(shown.size, ::keyAt)
                 if (index >= 0) list.setSelectionFromTop(index, place.top)
                 restore = null
@@ -2047,19 +2075,24 @@ class MainActivity : Activity() {
             // finished, the pending load is already ordered after its merge.
             if (categoryLoading) return
             categoryLoading = true
+            updateProgress()
             worker.execute {
                 if (localScreenOwner !== owner) return@execute
                 val result = runCatching {
                     val archived = session.archived()
                     val older = if (hideOlder) session.olderTrash() else emptySet()
                     val loaded = buildList<Entry> {
-                        for (kind in LocalKind.entries) if (sources.includes(kind)) for (row in session.localItems(kind))
+                        for (kind in LocalKind.entries) if (sources.includes(kind)) for (row in session.localItems(kind)) {
+                            if (localScreenOwner !== owner) return@execute
                             add(Entry(row.id, row.title, kind.plural, row.deleted,
                                 conflict = row.conflict) { localDetail(row, previous) })
+                        }
+                        if (localScreenOwner !== owner) return@execute
                         if (sources.codes) for (item in session.codes())
                             add(Entry(item.id, item.title, "Authenticator", item.deleted, item.account,
                                 conflict = item.conflict) { codeDetail(item, previous) })
                         if (sources.imported) for (row in session.importedRows()) {
+                            if (localScreenOwner !== owner) return@execute
                             val type = when (row.getString("category")) {
                                 "login" -> "Logins"
                                 "note" -> "Secure notes"
@@ -2079,6 +2112,7 @@ class MainActivity : Activity() {
                                 } else importedDetail(row, previous)
                             })
                         }
+                        if (localScreenOwner !== owner) return@execute
                         if (sources.notes) for (row in session.notes()) if (sources.wants(row.kind.label, row.hasFiles, false))
                             add(Entry(row.id, row.title, row.kind.label, row.deleted, hasFiles = row.hasFiles,
                                 conflict = row.conflict) { noteDetail(row, previous) })
@@ -2088,6 +2122,7 @@ class MainActivity : Activity() {
                 timer.post {
                     if (localScreenOwner === owner && unlocked) {
                         categoryLoading = false
+                        updateProgress()
                         if (!session.active()) { lockNow(); return@post }
                         if (result.isFailure) notice = "Could not load all categories"
                         else {
@@ -2114,7 +2149,7 @@ class MainActivity : Activity() {
         // Restore only against the complete list, including asynchronously loaded imported items.
         repaintList = { refresh(currentRows) }
         updateList = { loadCategories() }
-        if (position == null && !review) refresh(currentRows)
+        refresh(currentRows)
         loadCategories()
     }
 
