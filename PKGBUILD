@@ -8,6 +8,7 @@ url='https://github.com/ItsMeSamey/mypass'
 license=('MIT')
 depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'hicolor-icon-theme' 'zint' 'libmysync' 'mysync-client-vault=1')
 makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf' 'openssl')
+checkdepends=('systemd')
 _ui_pin=b70dfc474b8cca1abb09a919369a6d102a83270f
 # Immutable public UI source; verify the official archive before building.
 source=("smallthingz-ui-${_ui_pin}.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/${_ui_pin}")

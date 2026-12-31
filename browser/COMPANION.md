@@ -11,6 +11,14 @@ The Linux package installs the files and native host manifests. Enable the exten
 3. Check that the extension ID is `oheopgkmpamjmcmembcoineijcmpblhc`. If it differs, check the package and directory before continuing. Keep the native host origin restriction intact.
 4. Choose **Open vault** in the extension popup and check that desktop MyPass opens.
 
+### Verify the Linux installation
+
+Brave reads `/etc/brave/native-messaging-hosts/dev.itsmesamey.mypass.json`. Chromium uses `/etc/chromium/native-messaging-hosts/` and Google Chrome uses `/etc/opt/chrome/native-messaging-hosts/` with the same filename. Each manifest names `dev.itsmesamey.mypass`, uses stdio, targets `/usr/bin/mypass`, and allows only `chrome-extension://oheopgkmpamjmcmembcoineijcmpblhc/`. The packaged files must be root-owned and protected against group and other writes.
+
+From this directory in the **matching source revision**, run `python3 -IB ../packaging/check-companion.py /` to check the installed files without opening a profile. A package upgrade updates files on disk. Reload MyPass in `brave://extensions` and then reload any open login tabs. If organizational policy forbids unpacked extensions, stop and use an approved distribution channel.
+
+**Open vault** tests launch only. For acceptance testing use an isolated profile and disposable vault. Verify the desktop shows the intended HTTPS origin before approving a synthetic fill. Test a passkey registration, lock and reopen the vault, then verify both discoverable and explicitly selected sign-ins. A passkey toggle marked **Incomplete** means registration is inconsistent. Turn it off, enable it again and reload the test tab. Never broaden the native host allowlist or disable parent verification. Supported Brave executables are the root-owned `/opt/brave.com/brave/brave` and `/opt/brave-bin/brave`.
+
 ## Using the companion
 
 - On a sign-in page, click **Fill login** beside the site name. Check the exact HTTPS site in desktop MyPass. Unlock, select a matching login and approve. Return to the same tab within ten seconds. Submit the form yourself.
@@ -32,6 +40,7 @@ Optional synthetic browser test with Playwright and Chromium, without installing
 
 ```sh
 python3 tests/companion_forms.py
+python3 tests/popup_layout.py
 ```
 
 To verify registration and two sign-ins across a vault lock, install Python Playwright, cryptography and Chromium at `/usr/bin/chromium`. This test uses the Rust vault and a temporary browser profile. It simulates the extension transport and the approval screen.

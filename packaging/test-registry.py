@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Actual release binary fixture; no user D-Bus, vault, or systemd service."""
+import errno
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import stat
@@ -144,8 +146,20 @@ def run(binary, fixture):
             reaped = True
             elapsed = time.monotonic() - started
             assert result == 0 and 14.5 <= elapsed <= 21, (result, elapsed)
-            # A present but unserved socket must time out, not read the local
-            # registry directly. In the real service systemd would reactivate it.
+            # Queue the actual first client before reactivating the service.
+            # The manager still owns the listener across a normal idle exit.
+            selection = vault_root / "selection-v1.json"
+            saved = selection.stat()
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                pending = worker.submit(cli, ["list"])
+                assert select.select([listener], [], [], 1)[0] == [listener]
+                pid = spawn("registry")
+                reaped = False
+                assert pending.result(timeout=3) == selected
+            assert cli(["list"]) == selected
+            assert wait(pid, 20) == 0
+            reaped = True
+            # Listener held but service not activated must time out.
             cli(["list"], success=False)
             print(f"Registry synthetic activation: selection persists, idle={elapsed:.2f}s CPU ticks={after-before}, RSS={max(rss, rss2)}KiB, exited; real vault untouched")
         finally:
@@ -155,8 +169,43 @@ def run(binary, fixture):
                 except ProcessLookupError:
                     pass
                 os.waitpid(pid, 0)
-    # Socket absent: the one-shot path returns the exact saved selection.
+    # Reproduce a manager losing its listening fd while the mode-0600
+    # pathname remains. Never fall back to an uncoordinated local snapshot.
+    with socket.socket(socket.AF_UNIX) as probe:
+        assert probe.connect_ex(str(address)) == errno.ECONNREFUSED
+    cli(["list"], success=False)
     address.unlink()
+
+    # Real systemd activation on a newly bound socket after runtime turnover.
+    # No running user manager, user bus, or installed unit is involved.
+    fresh = fixture / "session"
+    fresh.mkdir(mode=0o700)
+    (fresh / "mypass").mkdir(mode=0o700)
+    for session in (runtime, fresh):
+        endpoint = session / "mypass" / "registry.sock"
+        overrides = {"XDG_RUNTIME_DIR": str(session)}
+        command = ["systemd-socket-activate", "--fdname=registry", "--listen=" + str(endpoint),
+                   "-E", "XDG_RUNTIME_DIR", "-E", "XDG_DATA_HOME"]
+        if "LD_LIBRARY_PATH" in env:
+            command.extend(["-E", "LD_LIBRARY_PATH"])
+        with subprocess.Popen(command + [binary, "registry", "serve"], env=env | overrides,
+                              umask=0o177, stderr=subprocess.DEVNULL) as manager:
+            try:
+                until = time.monotonic() + 3
+                while not endpoint.is_socket():
+                    assert manager.poll() is None and time.monotonic() < until, "activation failed"
+                    time.sleep(0.01)
+                endpoint.chmod(0o600)
+                assert cli(["list"], overrides=overrides) == selected
+                assert manager.wait(timeout=20) == 0
+            finally:
+                if manager.poll() is None:
+                    manager.kill()
+        endpoint.unlink()
+    after_restart = selection.stat()
+    assert (saved.st_ino, saved.st_mtime_ns) == (after_restart.st_ino, after_restart.st_mtime_ns)
+    print("PASS queued reactivation, refused stale socket, same-path restart and fresh systemd activation, unchanged selection")
+    # Socket absent: the one-shot path returns the exact saved selection.
     assert cli(["list"])["selected"] == "work"
     # Insecure pathname: no connection and no fallback. No real target here.
     address.symlink_to(fixture / "missing-synthetic-socket")
