@@ -26,6 +26,37 @@ class NativeFillTest {
     private val text = InputType.TYPE_CLASS_TEXT
     private val secret = text or InputType.TYPE_TEXT_VARIATION_PASSWORD
 
+    @Test fun workerScanPreservesPolicyOrderAndDropsCancelledResults() {
+        val pins = NativePins(context)
+        val grant = offer()
+        assertSame(grant,GrantSlot.claim(grant.token))
+        val row = LoginRow("1".repeat(64),"Synthetic","","fixture",false,false)
+        val other = row.copy(id = "2".repeat(64))
+        val rows = listOf(other,row.copy(deleted = true),row.copy(origin = "https://example.test"),
+            row.copy(id = "A".repeat(64)),row.copy(user = ""),row.copy(conflict = true),row)
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            fun scan(input: List<LoginRow>) = worker.submit<List<LoginRow>> {
+                pins.candidates(grant,input)
+            }.get(5,java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals(listOf(other,row),scan(rows))
+            val reads = java.util.concurrent.atomic.AtomicInteger()
+            val interrupted = object : AbstractList<LoginRow>() {
+                override val size = 5000
+                override fun get(index: Int): LoginRow {
+                    if (reads.incrementAndGet() == 3) grant.signal.cancel()
+                    return row
+                }
+            }
+            assertTrue(scan(interrupted).isEmpty())
+            assertTrue(reads.get() in 3..32)
+            assertTrue(scan(rows).isEmpty())
+        } finally {
+            worker.shutdownNow()
+            GrantSlot.discard(grant)
+        }
+    }
+
     @Test fun focusedNativePartitionOnly() {
         val scan = FormScan()
         scan.field(username,View.AUTOFILL_HINT_USERNAME,text,false)

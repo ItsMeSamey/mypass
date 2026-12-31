@@ -239,8 +239,9 @@ internal fun Context.offerFill(request: FillRequest, signal: CancellationSignal)
     }
 }
 
+private val nativeItemId = Regex("[0-9a-f]{64}")
 internal fun LoginRow.nativeLogin() = origin.isEmpty() && !deleted && !conflict &&
-    user.isNotBlank() && id.matches(Regex("[0-9a-f]{64}"))
+    user.isNotBlank() && nativeItemId.matches(id)
 
 // Store the local signer and stable item id only, never autofill values.
 // A password change updates the revision (last 16 bytes), not the item id.
@@ -257,6 +258,17 @@ internal class NativePins(context: Context) {
         }.getOrNull()
     }
     fun allows(app: AppIdentity, row: LoginRow) = binding(app,row) != null
+    // Read-only candidate scan on the unlock worker. Never cache approval:
+    // release and pin each check the binding again on the main thread.
+    fun candidates(grant: FillGrant, rows: List<LoginRow>): List<LoginRow> {
+        val matches = ArrayList<LoginRow>()
+        for (i in rows.indices) {
+            if (i % 32 == 0 && !GrantSlot.active(grant)) return emptyList()
+            val row = rows[i]
+            if (allows(grant.app,row)) matches.add(row)
+        }
+        return if (GrantSlot.active(grant)) matches else emptyList()
+    }
     fun pin(own: ConfirmedFill): Boolean {
         // The approval Activity is the sole production writer; all calls
         // are on its main looper. No lock is held around preference I/O.

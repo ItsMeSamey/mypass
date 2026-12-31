@@ -25,7 +25,7 @@ import java.util.concurrent.Executors
 class FillApproval : Activity() {
     private var grant: FillGrant? = null
     private val vault by lazy { LoginSession(applicationContext) }
-    private val pins by lazy { NativePins(this) }
+    private val pins by lazy { NativePins(applicationContext) }
     private val worker = Executors.newSingleThreadExecutor()
     private val appearance = ReverbDesign.appearance.sharpControls()
     private val design by lazy { ReverbDesign.theme(this,NativeThemeMode.SYSTEM.isDark(resources.configuration)) }
@@ -107,10 +107,11 @@ class FillApproval : Activity() {
                     pass.fill('\u0000')
                     if (!GrantSlot.active(g)) vault.lock()
                 }
+                val candidates = rows?.let { pins.candidates(g,it) }
                 runOnUiThread {
                     if (!valid(g)) { finish(); return@runOnUiThread }
-                    if (rows == null) gate(g,true)
-                    else choose(g,rows.filter { pins.allows(g.app,it) })
+                    if (candidates == null) gate(g,true)
+                    else choose(g,candidates)
                 }
             }
         }
