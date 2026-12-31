@@ -901,7 +901,9 @@ class Window final : public QWidget {
   QSplitter *entries=nullptr;
   QProgressBar progress;
   smallthingz::IconButton *settings = nullptr;
-  QAction *stay = nullptr, *sync = nullptr;
+  QAction *stay = nullptr, *sync = nullptr, *syncNow = nullptr;
+  QPushButton checkMySync{"Check MySync"};
+  QPointer<QProcess> discovery;
   QString stayKey() const { return "stay/" + QString::fromLatin1(QCryptographicHash::hash(path,QCryptographicHash::Sha256).toHex()); }
   QVBoxLayout *gateForm = nullptr;
   QLabel vaultName, gateTitle, detailTitle, detailInfo, revealed, codeTime;
@@ -1692,7 +1694,7 @@ class Window final : public QWidget {
     auto origin=new QLabel(passkeyRequest->origin,&dialog);origin->setTextFormat(Qt::PlainText);layout.addWidget(origin);
     QListWidget choices;smallthingz::compact(choices);
     if(create){
-      auto target=new QLabel("Save a passkey in My Pass for "+passkeyRequest->rpId,&dialog);
+      auto target=new QLabel("Save a passkey in MyPass for "+passkeyRequest->rpId,&dialog);
       target->setTextFormat(Qt::PlainText);target->setWordWrap(true);layout.addWidget(target);
       choices.addItem(passkeyRequest->username);
     }
@@ -2295,7 +2297,7 @@ class Window final : public QWidget {
     newButton->setVisible(active && kinds.currentIndex()!=trashType);
     newButton->setEnabled(ready && !trash);
     const bool unlock = created || requiresUnlock;
-    gateTitle.setText(vaultName.text());
+    gateTitle.setText(!unlock && !incoming.isEmpty() ? tr("Unlock from MySync") : vaultName.text());
     progress.setVisible(gate && busy);
     adapt();
     status.setAlignment(active ? Qt::AlignLeft : Qt::AlignCenter);
@@ -2304,6 +2306,11 @@ class Window final : public QWidget {
     confirmation.setEnabled(gate && !busy && !failed);
     settings->setVisible(active && directory);
     settings->setEnabled(ready);
+    checkMySync.setVisible(gate && directory && isCreating() && incoming.isEmpty() &&
+                           path.endsWith("/personal/vault.mypass"));
+    checkMySync.setEnabled(!discovery && !busy && !failed && !stop);
+    syncNow->setVisible(!linked.isEmpty());
+    syncNow->setEnabled(ready && !linked.isEmpty() && !stop && !editor);
     sync->setChecked(!configuredLink.account.isEmpty());
     sync->setEnabled(ready && (configuredLink.state==LinkState::Unlinked || canUnlinkConfigured()));
     depositLogin.setVisible(gate && unlock && directory && !recovering() && directory->hasDepositKey());
@@ -3752,22 +3759,43 @@ class Window final : public QWidget {
     if (check.state() != QProcess::NotRunning) {check.kill();check.waitForFinished();return false;}
     return !stop && check.exitStatus()==QProcess::NormalExit && check.exitCode()==0;
   }
-  void discoverVault() {
-    if (!directory || !path.endsWith("/personal/vault.mypass") || !isCreating() || busy || stop) return;
+  void discoverVault(bool explicitCheck=false) {
+    if (discovery || !incoming.isEmpty() || !directory || !path.endsWith("/personal/vault.mypass") ||
+        !isCreating() || busy || failed || stop) return;
+    if (!password.text().isEmpty() || !confirmation.text().isEmpty()) {
+      if (explicitCheck) status.setText("Clear both fields before checking MySync.");
+      return;
+    }
     auto probe = new QProcess(this);
-    connect(probe,&QProcess::finished,this,[this,probe](int result,QProcess::ExitStatus state) {
-      auto account=probe->readAllStandardOutput().trimmed();
+    discovery=probe;
+    checkMySync.setEnabled(false);
+    checkMySync.setText("Checking MySync…");
+    const auto epoch=generation;
+    auto finish=[this,probe,epoch,explicitCheck](bool success) {
+      const auto account=success ? probe->readAllStandardOutput().trimmed() : QByteArray{};
       probe->deleteLater();
-      if (result || state!=QProcess::NormalExit || busy || stop || !isCreating() ||
-          !password.text().isEmpty() || !confirmation.text().isEmpty() ||
-          account.size()!=64 || QByteArray::fromHex(account).toHex()!=account) return;
+      discovery.clear();
+      checkMySync.setText("Check MySync");
+      checkMySync.setEnabled(!busy && !failed && !stop);
+      if (epoch!=generation || busy || failed || stop || !isCreating() ||
+          !password.text().isEmpty() || !confirmation.text().isEmpty()) return;
+      if (!success || account.size()!=64 || QByteArray::fromHex(account).toHex()!=account) {
+        if (explicitCheck) status.setText("No vault found. Check the MySync connection and try again.");
+        return;
+      }
       incoming=account;
+      if (explicitCheck) status.clear();
       controls();
+      password.setFocus();
+    };
+    connect(probe,&QProcess::finished,this,[finish](int result,QProcess::ExitStatus state) {
+      finish(result==0 && state==QProcess::NormalExit);
     });
-    connect(probe,&QProcess::errorOccurred,probe,[probe](auto error){
-      if(error==QProcess::FailedToStart)probe->deleteLater();
+    connect(probe,&QProcess::errorOccurred,this,[finish](auto error) {
+      if (error==QProcess::FailedToStart) finish(false);
     });
-    QTimer::singleShot(8000,probe,[probe]{probe->kill();});
+    // The typed client allows 5 s for identity and 60 s for a snapshot.
+    QTimer::singleShot(70000,probe,[probe]{probe->kill();});
     probe->start(ownCommand(),{"sync","--discover"}, QIODevice::ReadOnly);
   }
   // The synchronous MySync identity check runs only on the vault worker.
@@ -4302,7 +4330,7 @@ public:
 
 private:
   void setup() {
-    setWindowTitle("My Pass");
+    setWindowTitle("MyPass");
     syncRetry.setSingleShot(true);
     connect(&syncRetry, &QTimer::timeout, this, [this] { scheduleExchange(); });
     syncWake.setSingleShot(true);
@@ -4338,9 +4366,9 @@ private:
     brandHeader->box()->setSpacing(8);
     auto brand=new QLabel;
     brand->setPixmap(launcher.pixmap(28));
-    brand->setAccessibleName("My Pass");
+    brand->setAccessibleName("MyPass");
     brandHeader->box()->addWidget(brand);
-    brandTitle=new QLabel("My Pass");
+    brandTitle=new QLabel("MyPass");
     const auto nameFont=headingFont(font(),1.25);
     brandTitle->setFont(nameFont);
     brandHeader->box()->addWidget(brandTitle,1);
@@ -4444,6 +4472,9 @@ private:
     sync = vaultMenu->addAction("Sync with MySync");
     sync->setCheckable(true);
     sync->setObjectName("syncPasswords");
+    syncNow=vaultMenu->addAction("Sync now");
+    syncNow->setObjectName("syncNow");
+    connect(syncNow,&QAction::triggered,this,[this]{ scheduleExchange(); });
     fetchIcons=vaultMenu->addAction("Fetch site icons");
     fetchIcons->setObjectName("fetchSiteIcons");
     fetchIcons->setCheckable(true);
@@ -4623,7 +4654,7 @@ private:
       control->setMinimumHeight(unit+16);
     auto mark=new QLabel;
     mark->setPixmap(launcher.pixmap(56));
-    auto appName=new QLabel("My Pass");
+    auto appName=new QLabel("MyPass");
     appName->setFont(headingFont(font(),1.85));
     gate->addStretch();
     gate->addWidget(mark,0,Qt::AlignCenter);
@@ -4651,6 +4682,11 @@ private:
     formLayout->addWidget(&password);
     formLayout->addWidget(&confirmation);
     formLayout->addWidget(&enter);
+    checkMySync.setObjectName("checkMySync");
+    checkMySync.setFlat(true);
+    checkMySync.setIcon(glyph("view-refresh"));
+    formLayout->addWidget(&checkMySync);
+    connect(&checkMySync,&QPushButton::clicked,this,[this]{discoverVault(true);});
     depositLogin.setObjectName("depositLogin");
     depositLogin.setFlat(true);
     depositLogin.setIcon(glyph("list-add"));
@@ -5132,6 +5168,11 @@ public:
   bool settled() const { return !busy; }
   QString message() const { return status.text(); }
   ~Window() override {
+    if (discovery) {
+      // A child process can finish while QObject is destroying the remaining children.
+      disconnect(discovery.data(),nullptr,this,nullptr);
+      discovery->kill();
+    }
     clearSearchKeys();
     mp::pauseFavicons(&tree);
     qApp->removeEventFilter(this);

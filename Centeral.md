@@ -1,10 +1,10 @@
 # MySync vault sync
 
 1. Pair the devices in MySync and make sure the provider is available on each one. Use one linked vault per MySync account on each device.
-2. Use the same master password for that vault on every device. If MyPass detects existing history, choose **Unlock** to restore it. **Create vault** starts separate local storage.
+2. Use the same master password for that vault on every device. If MyPass detects existing history, choose **Unlock** to restore it. If the Personal vault screen still shows **Create vault**, leave both password fields empty and select **Check MySync** after the provider connects. Wait for **Unlock from MySync** before entering the password. **Create vault** starts separate local storage.
 3. For an existing local vault, check **Settings > Sync with MySync**. Verify the account before enabling the link. Confirmation locks the desktop vault. Android applies changes on the next unlock. Unlock each device to publish its first snapshot.
 
-After setup, MySync can replicate published ciphertext while MyPass is locked or closed. MyPass authenticates and merges incoming revisions on unlock and checks for changes while active. Opening a vault or saving a local change does not prove that another device received it. If sync is pending, check the account and provider, then unlock again. A local merge can succeed before publication fails.
+After setup, MySync can replicate published ciphertext while MyPass is locked or closed. MyPass authenticates and merges incoming revisions on unlock and checks for changes while active. Opening a vault or saving a local change does not prove that another device received it. For a linked, unlocked desktop vault, use **Settings > Sync now** to retry without changing the link. If sync is pending, check the account and provider, then unlock again. The desktop registry socket locates local vaults. It does not unlock or merge them. A local merge can succeed before publication fails.
 
 ## What travels
 

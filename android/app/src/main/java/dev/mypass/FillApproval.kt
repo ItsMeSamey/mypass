@@ -49,14 +49,14 @@ class FillApproval : Activity() {
         val g = GrantSlot.claim(intent.action)
         grant = g
         if (state != null || g == null || !valid(g)) { finish(); return }
-        ui = ApprovalScreen(this,"Unlock My Pass") { !busy }
+        ui = ApprovalScreen(this,"Unlock MyPass") { !busy }
         ui.page.postDelayed(expiry,g.expires-SystemClock.elapsedRealtime())
         gate(g)
     }
 
     private fun gate(g: FillGrant, error: Boolean = false) {
         clear()
-        ui.heading("Unlock My Pass")
+        ui.heading("Unlock MyPass")
         ui.detail(ui.group(),"Requesting app",g.app.pkg)
         val field = appearance.compactField.createField(this,colors).apply {
             hint = "Master password"
@@ -131,7 +131,7 @@ class FillApproval : Activity() {
         ui.heading("Choose login")
         ui.detail(ui.group(),"Requesting app",g.app.pkg)
         if (rows.isEmpty()) {
-            ui.label("No available app logins. Save a login without a website in My Pass.")
+            ui.label("No available app logins. Save a login without a website in MyPass.")
             return
         }
         val accounts = ui.group("Logins")

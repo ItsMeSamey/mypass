@@ -1137,6 +1137,11 @@ inline bool productPathTest(const QString &root) {
   auto location = std::make_unique<VaultDir>("personal");
   const auto path = location->path();
   CHECK(siteIconTest(root));
+  // Keep the product-path fixture independent of a host session keyring.
+  QSettings prefs("ItsMeSamey","MyPass");
+  prefs.setValue("resume/stay/"+QString::fromLatin1(QCryptographicHash::hash(path,QCryptographicHash::Sha256).toHex()),false);
+  prefs.sync();
+  CHECK(prefs.status()==QSettings::NoError);
   {
     Window w(std::move(location));
     auto *icons=w.findChild<QAction*>("fetchSiteIcons");
@@ -1483,7 +1488,7 @@ inline bool totpProductTest(const QString &root) {
     {
       auto dialog=startForm(w,button("replaceTotpSeed"));
       CHECK(dialog);
-      auto *secret=w->findChild<QLineEdit *>("totpSeed");
+      auto *secret=w.findChild<QLineEdit *>("totpSeed");
       auto change=dialog->findChild<QCheckBox*>("replaceSetupKey");
       CHECK(change && secret && secret->text().isEmpty() && !secret->isEnabled());
       change->click();

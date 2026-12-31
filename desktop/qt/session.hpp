@@ -306,6 +306,7 @@ public:
     case MYPASS_LOGIN_NOTES:
     case MYPASS_READ_LOCAL:
     case MYPASS_DUPLICATES:
+    case MYPASS_CLEAN_DUPLICATES:
     case MYPASS_ATTACHMENTS:
     case MYPASS_READ_ATTACHMENT:
     case MYPASS_SUPPLEMENTAL_FIELD:
@@ -571,10 +572,12 @@ public:
       return a;
     }
     if (op == MYPASS_EXCHANGE && l.length != 36) return a;
+    // Cleanup uses a core-owned revision token and returns four u32 counts.
+    if (op == MYPASS_CLEAN_DUPLICATES && l.length != 36 + 16) return a;
     if (op==MYPASS_EXCHANGE_PORTABLE && (l.length!=37 || quint8(b[36])>1)) return a;
     const bool portableMutation=op==MYPASS_PORTABLE_EDIT_BATCH || op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO;
     const bool noChange=portableMutation&&code==MYPASS_OK&&l.length==36;
-    if (!noChange&&!((op == MYPASS_EXCHANGE || op==MYPASS_EXCHANGE_PORTABLE) && code == MYPASS_COMMITTED) &&
+    if (!noChange&&!((op == MYPASS_EXCHANGE || op==MYPASS_EXCHANGE_PORTABLE || op==MYPASS_CLEAN_DUPLICATES) && code == MYPASS_COMMITTED) &&
         code != (p.durable == Id{} && op != MYPASS_DESKTOP_PASSKEY_CREATE ? MYPASS_OK : MYPASS_COMMITTED))
       return a;
     const bool promote = op == MYPASS_CREATE || op == MYPASS_UNLOCK || op == MYPASS_UNLOCK_LINKED;

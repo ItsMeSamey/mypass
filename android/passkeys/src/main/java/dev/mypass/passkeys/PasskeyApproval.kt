@@ -42,7 +42,7 @@ class PasskeyApproval : Activity() {
         ui = ApprovalScreen(this,task) { !busy }
         summary(request,client)
         if (request.options.create && !hasVault()) ui.label("This passkey stays on this device. It will not sync.")
-        if (client.web == null) ui.label("My Pass will contact the site to verify this app.")
+        if (client.web == null) ui.label("MyPass will contact the site to verify this app.")
         ui.action(if (client.web == null) "Verify app" else "Continue") {
             if (!live(request)) { finish(); return@action }
             busy = true
@@ -85,7 +85,7 @@ class PasskeyApproval : Activity() {
                 val available = hasVault()
                 if (request.options.create) {
                     val destinations = ui.group("Save passkey in")
-                    if (available) ui.choice(destinations,"My Pass","Syncs when My Sync is connected") {
+                    if (available) ui.choice(destinations,"MyPass","Syncs when My Sync is connected") {
                         unlockVault(request,client)
                     }
                     ui.choice(destinations,"This device only","Does not sync") { device(request,client,task,null) }
@@ -98,7 +98,7 @@ class PasskeyApproval : Activity() {
                         device(request,client,task,saved)
                     }
                 }
-                if (available) ui.choice(accounts,"My Pass","Choose a vault passkey") { unlockVault(request,client) }
+                if (available) ui.choice(accounts,"MyPass","Choose a vault passkey") { unlockVault(request,client) }
             }
         }
     }
@@ -170,10 +170,10 @@ class PasskeyApproval : Activity() {
 
     private fun unlockVault(request: Selection, client: NativeClient) {
         clear()
-        ui.heading("Unlock My Pass")
+        ui.heading("Unlock MyPass")
         summary(request,client)
-        val field = ui.password("My Pass vault password")
-        ui.action("Unlock My Pass") {
+        val field = ui.password("MyPass vault password")
+        ui.action("Unlock MyPass") {
             if (!live(request) || field.length() == 0) return@action
             val password = field.takePassword()
             busy = true
@@ -199,20 +199,20 @@ class PasskeyApproval : Activity() {
                     if (request.options.create) {
                         if (choices != null) return@runOnUiThread createVaultKey(request,client)
                         vault?.close()
-                        return@runOnUiThread problem("Could not open My Pass or this passkey is already registered.")
+                        return@runOnUiThread problem("Could not open MyPass or this passkey is already registered.")
                     }
                     if (choices.isNullOrEmpty()) {
                         vault?.close()
-                        problem(if (choices == null) "Could not open My Pass." else "No matching passkey in My Pass.")
+                        problem(if (choices == null) "Could not open MyPass." else "No matching passkey in MyPass.")
                         return@runOnUiThread
                     }
                     clear()
                     busy = false
                     ui.heading("Choose a passkey")
                     summary(request,client)
-                    val accounts = ui.group("My Pass")
+                    val accounts = ui.group("MyPass")
                     choices.forEachIndexed { index, choice ->
-                        ui.choice(accounts,choice.name.ifBlank { "Passkey ${index + 1}" },"My Pass") {
+                        ui.choice(accounts,choice.name.ifBlank { "Passkey ${index + 1}" },"MyPass") {
                             selectVault(request,client,choice)
                         }
                     }
@@ -223,8 +223,8 @@ class PasskeyApproval : Activity() {
 
     private fun createVaultKey(request: Selection, client: NativeClient) {
         val actor = vault ?: return finish()
-        ui.heading("Save passkey in My Pass")
-        prompt(request,"Save passkey in My Pass",null) {
+        ui.heading("Save passkey in MyPass")
+        prompt(request,"Save passkey in MyPass",null) {
             worker.execute {
                 val response = runCatching {
                     verifyClient(client)
@@ -233,7 +233,7 @@ class PasskeyApproval : Activity() {
                 }.also { actor.close() }.getOrNull()
                 runOnUiThread {
                     if (response == null && live(request))
-                        problem("Could not save this passkey. Reopen My Pass and try again.")
+                        problem("Could not save this passkey. Reopen MyPass and try again.")
                     else finishRequest(request,client,null,response)
                 }
             }
@@ -244,7 +244,7 @@ class PasskeyApproval : Activity() {
         clear()
         ui.heading("Sign in with a passkey")
         summary(request,client,choice.name)
-        val proof = if (choice.reprompt) ui.password("My Pass vault password") else null
+        val proof = if (choice.reprompt) ui.password("MyPass vault password") else null
         fun sign() {
             if (!live(request) || proof?.length() == 0) return
             busy = true

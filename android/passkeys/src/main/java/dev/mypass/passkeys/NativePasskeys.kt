@@ -139,7 +139,7 @@ class NativePasskeys : CredentialProviderService() {
             val ticket = Selection(options,client,cancellationSignal,request.clientDataHash)
             val sender = Pending.offer(this,ticket)
             offered = ticket
-            val entry = CreateEntry.Builder("My Pass",sender).build()
+            val entry = CreateEntry.Builder("MyPass",sender).build()
             BeginCreateCredentialResponse(listOf(entry))
         }.getOrNull()
         if (result == null || cancellationSignal.isCanceled) offered?.let { Pending.cancel(it) }

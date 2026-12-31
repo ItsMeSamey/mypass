@@ -2,6 +2,17 @@
 
 Use **companion/** as the extension root. The earlier site-specific preview under **extension/** remains a separate fixture.
 
+## Enable the packaged companion
+
+The Linux package installs the files and native host manifests. Enable the extension in each browser profile where you want to use it.
+
+1. Open `brave://extensions` in Brave or `chrome://extensions` in Chromium or Chrome.
+2. Turn on **Developer mode**, choose **Load unpacked** and select `/usr/share/mypass/companion`.
+3. Check that the extension ID is `oheopgkmpamjmcmembcoineijcmpblhc`. If it differs, check the package and directory before continuing. Keep the native host origin restriction intact.
+4. Choose **Open vault** in the extension popup and check that desktop MyPass opens.
+
+## Using the companion
+
 - On a sign-in page, click **Fill login** beside the site name. Check the exact HTTPS site in desktop MyPass. Unlock, select a matching login and approve. Return to the same tab within ten seconds. Submit the form yourself.
 - Enable **Create and use passkeys**, grant access to HTTPS sites and reload open sign-in pages. Check the site and account in desktop MyPass before approving with your vault password. MyPass can register a new ES256 passkey or sign in with an existing one. The website finishes enrollment, so wait for its confirmation.
 - New passkeys are discoverable. MyPass reports this when a site requests the `credProps` extension at registration. The browser handles other extensions, conditional UI, cross-frame requests, cross-platform security keys and requests for identifying attestation. MyPass requires an active top-level HTTPS page and a user interaction. A canceled desktop request stops the operation.

@@ -527,7 +527,8 @@ mod tests {
             assert!(!text.contains(private));
         }
         assert!(text.contains("PRIVATE_NOTE_MARKER"));
-        let token = &prepared["grant"];
+        let token = &prepared[0]["grant"];
+        assert!(token.is_string());
         let rejected = json!({"edit_batch":{"id":id,"grant":token,"edits":[
             {"type":"title","value":"should never be saved"},
             {"type":"totp","value":"bad-code"}
@@ -536,14 +537,16 @@ mod tests {
         assert_eq!(invoke(&mut engine, rejected), marker("stale_portable"));
         assert!(std::sync::Arc::ptr_eq(&original,&engine.snapshot()));
         let prepared = invoke(&mut engine, form.clone());
-        let token = &prepared["grant"];
+        let token = &prepared[0]["grant"];
+        assert!(token.is_string());
         let duplicate = json!({"edit_batch":{"id":id,"grant":token,"edits":[
             {"type":"title","value":"A"},{"type":"title","value":"B"}
         ]}});
         assert_eq!(invoke(&mut engine, duplicate), marker("invalid"));
         assert!(std::sync::Arc::ptr_eq(&original,&engine.snapshot()));
         let prepared = invoke(&mut engine, form.clone());
-        let token = &prepared["grant"];
+        let token = &prepared[0]["grant"];
+        assert!(token.is_string());
         let valid = json!({"edit_batch":{"id":id,"grant":token,"edits":[
             {"type":"field","kind":2,"index":0,"value":"new user"},
             {"type":"website","index":0,"uri":null,"match_mode":null},
@@ -566,7 +569,10 @@ mod tests {
         assert_eq!(login.password.as_deref(), Some("PRIVATE_PASSWORD_MARKER"));
         assert_eq!(entry.notes.as_deref(), Some("PRIVATE_NOTE_MARKER"));
         assert_eq!(entry.fields[0].value.as_deref(), Some("hidden-marker"));
-        assert_eq!(portable_local::totp(entry, true).unwrap().0.len(), 25);
+        let reply = portable_local::totp(entry, true).unwrap().0;
+        assert_eq!(reply.len(), 17 + 6);
+        assert_eq!(reply[16], 6);
+        assert!(reply[17..].iter().all(u8::is_ascii_digit));
     }
 
     #[test]

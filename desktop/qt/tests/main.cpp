@@ -50,6 +50,32 @@ inline bool onboardingTest(const QString &root) {
     }
     return wait([&] { return w->settled() && add->isEnabled() && add->isVisible() && settings->isVisible() && settings->isEnabled(); });
   };
+  // A late provider must be discoverable without restarting or creating a local vault.
+  {
+    const auto helper=root+"/discovery";
+    ONBOARD_CHECK(QDir().mkdir(helper));
+    Window w(std::make_unique<VaultDir>("personal"),true);
+    w.fixtureHelperDir(helper);
+    w.show();
+    auto *retry=w.findChild<QPushButton*>("checkMySync");
+    auto *pw=w.findChild<QLineEdit*>("password");
+    auto *confirmation=w.findChild<QLineEdit*>("confirmation");
+    ONBOARD_CHECK(retry && pw && confirmation);
+    ONBOARD_CHECK(wait([&]{return retry->isVisible() && retry->isEnabled();}));
+    ONBOARD_CHECK(confirmation->isVisible());
+    QFile command(helper+"/mypass");
+    const auto script=QByteArray("#!/bin/sh\ntest \"$*\" = \"sync --discover\" && echo ")+QByteArray(64,'a')+"\n";
+    ONBOARD_CHECK(command.open(QIODevice::WriteOnly|QIODevice::NewOnly) &&
+                  command.write(script)==script.size() && fchmod(command.handle(),0700)==0);
+    command.close();
+    pw->setText("synthetic draft");
+    retry->click();
+    ONBOARD_CHECK(pw->text()=="synthetic draft" && confirmation->isVisible() && retry->isEnabled());
+    pw->clear();
+    retry->click();
+    ONBOARD_CHECK(wait([&]{return !retry->isVisible() && !confirmation->isVisible();}));
+    ONBOARD_CHECK(pw->isVisible() && pw->text().isEmpty() && VaultDir("personal").inspect()==Presence::Absent);
+  }
   QByteArray second;
   {
     VaultShell shell; shell.resize(900,520); shell.show();
@@ -120,6 +146,8 @@ inline bool onboardingTest(const QString &root) {
 
     auto *sync = settings->menu()->findChild<QAction *>("syncPasswords");
     ONBOARD_CHECK(sync && sync->isCheckable() && !sync->isChecked());
+    auto *syncNow = settings->menu()->findChild<QAction *>("syncNow");
+    ONBOARD_CHECK(syncNow && !syncNow->isVisible() && !syncNow->isEnabled());
     auto denied = [&] {
       QApplication::setActiveWindow(&shell);
       sync->trigger();
@@ -175,6 +203,7 @@ inline bool onboardingTest(const QString &root) {
       ONBOARD_CHECK(enter(w,false));
       ONBOARD_CHECK(wait([&]{return w->settled() && checked.size() == 2;}) &&
                     w->message().contains("Sync pending"));
+      ONBOARD_CHECK(syncNow->isVisible() && syncNow->isEnabled());
       // A provider hint is deferred until the inline draft is canceled.
       auto *draft=startForm(*w,w->findChild<QPushButton *>("new"));
       ONBOARD_CHECK(draft && draft->findChild<QLineEdit*>("noteTitle"));

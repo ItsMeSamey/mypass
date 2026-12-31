@@ -156,6 +156,8 @@ class VaultShell final : public QWidget {
     response.clear(); overflow = false;
 #ifdef MYPASS_TEST_REGISTRY
     service.setProgram(fixtureInstalledRegistry?QStringLiteral("/usr/bin/mypass"):QStringLiteral(MYPASS_TEST_REGISTRY));
+#elif defined(MYPASS_SYNC_FIXTURE)
+    service.setProgram(QCoreApplication::applicationFilePath());
 #else
     service.setProgram("/usr/bin/mypass");
 #endif
@@ -206,14 +208,14 @@ class VaultShell final : public QWidget {
       }
     }
     const bool recovery = catalog.unavailable || personalUnavailable;
-    welcome.setText(catalog.vaults.isEmpty() ? (recovery ? "Vault unavailable" : "Welcome to My Pass")
+    welcome.setText(catalog.vaults.isEmpty() ? (recovery ? "Vault unavailable" : "Welcome to MyPass")
                                             : "Choose a vault");
     intro.setText(catalog.vaults.isEmpty() ? (recovery ? QString() : QStringLiteral("Store passwords in an encrypted vault."))
                                          : QStringLiteral("Select a local vault."));
   }
 public:
   explicit VaultShell() {
-    setWindowTitle("My Pass");
+    setWindowTitle("MyPass");
     layout = new QVBoxLayout(this);
     layout->setContentsMargins(0,0,0,0);
     layout->setSpacing(0);
@@ -292,7 +294,7 @@ public:
       selector.setCurrentIndex(selector.findData(slot));
       choosing = false; controls();
     });
-    welcome.setText("My Pass");
+    welcome.setText("MyPass");
     intro.clear();
     controls();
     invoke({"list"});

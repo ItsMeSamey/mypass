@@ -584,7 +584,7 @@ class VaultFlowTest {
             assertFalse(a.hasWindowFocus())
             assertFalse(decor.labels().any { it.matches(Regex("[0-9]{3} [0-9]{3}")) })
             controller.windowFocusChanged(true)
-            until("Code after returning to My Pass") { decor.labels().any { it.matches(Regex("[0-9]{3} [0-9]{3}")) } }
+            until("Code after returning to MyPass") { decor.labels().any { it.matches(Regex("[0-9]{3} [0-9]{3}")) } }
             val codes = decor.walk().filterIsInstance<ListView>().single()
             assertTrue(((codes.getChildAt(0) as ViewGroup).getChildAt(0)).performClick())
             until("Login with account, live code and notes") {

@@ -43,7 +43,7 @@ class EntryTest {
             val receiver = object : OutcomeReceiver<BeginCreateCredentialResponse,CreateCredentialException> {
                 override fun onResult(result: BeginCreateCredentialResponse) {
                     val entry = result.createEntries.single()
-                    assertEquals("My Pass",entry.accountName)
+                    assertEquals("MyPass",entry.accountName)
                     assertFalse(entry.isAutoSelectAllowed)
                     offers++
                 }

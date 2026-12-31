@@ -5,7 +5,6 @@
 #include <QImage>
 #include <QMenu>
 #include <QToolButton>
-#include <QLibrary>
 #include <QPixmap>
 #include <memory>
 #include <zint.h>
@@ -72,20 +71,21 @@ inline QPixmap barcodePixmap(const QString &body, QSize size) {
   const auto value=body.mid(kind.size()+1);
   if (!validBarcode(kind,value)) return {};
   const auto data=value.toUtf8();
-  const int type=kind=="CODE_128" ? BARCODE_CODE128 : kind=="QR_CODE" ? BARCODE_QRCODE : BARCODE_EAN13;
-  static QLibrary lib("libzint.so.2.16");
-  static auto create=reinterpret_cast<decltype(&ZBarcode_Create)>(lib.resolve("ZBarcode_Create"));
-  static auto release=reinterpret_cast<decltype(&ZBarcode_Delete)>(lib.resolve("ZBarcode_Delete"));
-  static auto encode=reinterpret_cast<decltype(&ZBarcode_Encode_and_Buffer)>(lib.resolve("ZBarcode_Encode_and_Buffer"));
-  if (!create || !release || !encode) return {};
-  std::unique_ptr<zint_symbol,decltype(release)> symbol(create(),release);
+  // Earlier Zint releases expose the checked EAN family by one name.
+#ifdef BARCODE_EAN13
+  constexpr int ean13=BARCODE_EAN13;
+#else
+  constexpr int ean13=BARCODE_EANX_CHK;
+#endif
+  const int type=kind=="CODE_128" ? BARCODE_CODE128 : kind=="QR_CODE" ? BARCODE_QRCODE : ean13;
+  std::unique_ptr<zint_symbol,decltype(&ZBarcode_Delete)> symbol(ZBarcode_Create(),ZBarcode_Delete);
   if (!symbol) return {};
   symbol->symbology=type;
   symbol->input_mode=UNICODE_MODE;
   symbol->show_hrt=0;
   symbol->scale=2;
   symbol->output_options |= BARCODE_QUIET_ZONES;
-  if (encode(symbol.get(),reinterpret_cast<const unsigned char*>(data.constData()),data.size(),0)>=ZINT_ERROR ||
+  if (ZBarcode_Encode_and_Buffer(symbol.get(),reinterpret_cast<const unsigned char*>(data.constData()),data.size(),0)>=ZINT_ERROR ||
       !symbol->bitmap) return {};
   QImage source(symbol->bitmap,symbol->bitmap_width,symbol->bitmap_height,
                 3*symbol->bitmap_width,QImage::Format_RGB888);

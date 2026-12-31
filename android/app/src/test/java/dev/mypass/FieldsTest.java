@@ -60,7 +60,7 @@ public class FieldsTest {
             var row = (View) field.getParent();
             var titles = new ArrayList<ImageView>();
             collect(root, ImageView.class, titles);
-            var title = titles.stream().filter(v -> "My Pass".equals(v.getContentDescription())).findFirst().orElseThrow();
+            var title = titles.stream().filter(v -> "MyPass".equals(v.getContentDescription())).findFirst().orElseThrow();
             assertSame(title.getParent(), row.getParent());
             assertEquals(View.VISIBLE, title.getVisibility());
             assertEquals(View.GONE, row.getVisibility());

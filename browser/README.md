@@ -1,4 +1,6 @@
-# MyPass browser preview · Linux
+# MyPass legacy browser preview · Linux
+
+For the packaged extension, use the [MyPass companion setup guide](COMPANION.md).
 
 Run `make test` with GNU Make, a C11 compiler, /usr/bin/python3 (tested 3.13) and Node 24. No downloaded packages. The build embeds native/host.py in build/mypass-native, an ELF launcher using isolated system Python without site imports. The repository tracks reproducible source and test inputs, not build products, raw test reports or signing keys. Tests use synthetic JS API objects, Python streams and a real child process. Browser installation, popup rendering, actual Chrome invocation and the separate Rust desktop are untested.
 

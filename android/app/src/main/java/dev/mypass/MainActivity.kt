@@ -793,7 +793,7 @@ class MainActivity : Activity() {
             setImageResource(R.mipmap.mypass)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, dp(64), dp(64))
-        page.addView(design.paragraph(this, "My Pass", HEADLINE_MEDIUM).apply {
+        page.addView(design.paragraph(this, "MyPass", HEADLINE_MEDIUM).apply {
             isAccessibilityHeading = true
         }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, dp(8), 0, dp(20)) })
         val panel = form()
@@ -1240,7 +1240,7 @@ class MainActivity : Activity() {
         ), colors)
         val title = ImageView(this).apply {
             setImageResource(R.mipmap.mypass)
-            contentDescription = "My Pass"
+            contentDescription = "MyPass"
             isAccessibilityHeading = true
             scaleType = ImageView.ScaleType.FIT_CENTER
         }

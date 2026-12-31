@@ -63,7 +63,7 @@ class ApprovalScreenTest {
             ui.detail(summary,"Requesting app","https://example.com · Chrome")
             ui.detail(summary,"Account","test@example.com")
             val choices = ui.group("Save passkey in")
-            ui.choice(choices,"My Pass","Syncs when My Sync is connected") { selected = "vault" }
+            ui.choice(choices,"MyPass","Syncs when My Sync is connected") { selected = "vault" }
             ui.choice(choices,"This device only","Does not sync") { selected = "device" }
             frames()
             val cancel = decor.tree().single { it.tooltipText == "Cancel" }
@@ -83,14 +83,14 @@ class ApprovalScreenTest {
             ready = true
             assertTrue(rows.last().performClick())
             assertEquals("device",selected)
-            repeat(24) { ui.choice(choices,"Login $it","My Pass") {} }
+            repeat(24) { ui.choice(choices,"Login $it","MyPass") {} }
             frames()
             scroll.scrollTo(0,800)
             assertTrue(scroll.scrollY > 0)
             assertTrue(cancel.isShown)
             ui.clear()
-            ui.heading("Unlock My Pass")
-            val password = ui.password("My Pass vault password")
+            ui.heading("Unlock MyPass")
+            val password = ui.password("MyPass vault password")
             assertFalse(password.isSaveEnabled)
             assertTrue(password.filterTouchesWhenObscured)
             password.setText("synthetic")
