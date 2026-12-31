@@ -5,6 +5,21 @@ import org.junit.Test
 
 class VaultUiPolicyTest {
     private val link = SyncLink(true, "account-a", "account-a", false)
+    @Test fun legacyLinkRequiresExplicitDeviceConfirmationWhenReviewedProviderAppears() {
+        val account = "a".repeat(64)
+        val device = "b".repeat(64)
+        val linked = SyncSetting(SyncToggleState(true, true), false)
+        val confirm = SyncSetting(SyncToggleState(false, true), true)
+        assertEquals(linked, syncSetting(account, null, false, account, null))
+        assertEquals(confirm, syncSetting(account, null, false, account, device))
+        assertEquals(confirm, syncSetting(account, "c".repeat(64), false, account, device))
+        assertEquals(linked, syncSetting(account, device, false, account, device))
+        assertEquals(SyncSetting(SyncToggleState(false, true), false),
+            syncSetting(null, null, true, account, device))
+        assertEquals(SyncSetting(SyncToggleState(false, true), false),
+            syncSetting(account, device, false, "d".repeat(64), device))
+    }
+
     @Test fun demandAdmission() {
         assertEquals(SyncAdmission.START, syncAdmission(link, "account-a", false, false))
         assertEquals(SyncAdmission.DEFER, syncAdmission(link, "account-a", true, false))

@@ -1,13 +1,13 @@
 # Maintainer: ItsMeSamey
 pkgname=itsmesamey.mypass
 pkgver=0.1.0
-pkgrel=40
+pkgrel=41
 pkgdesc='Local personal password manager with encrypted Rust vault and Qt desktop'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
 license=('MIT')
-depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'openssl' 'hicolor-icon-theme' 'zint' 'libmysync' 'mysync-client-vault=1')
-makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf')
+depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'hicolor-icon-theme' 'zint' 'libmysync' 'mysync-client-vault=1')
+makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf' 'openssl')
 _ui_pin=b70dfc474b8cca1abb09a919369a6d102a83270f
 # Immutable public UI source; verify the official archive before building.
 source=("smallthingz-ui-${_ui_pin}.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/${_ui_pin}")
@@ -63,17 +63,29 @@ check(){
     # The TOTP release touches the local actor, persistent history, wire framing
     # and locator. Exercise the actual lib + integration + daemon tests in one
     # release-profile invocation, reusing the same dependency target.
-    cargo test --features mysync-api --manifest-path "$startdir/core/Cargo.toml" --release --lib --test local --locked --offline -- --test-threads=1 || return 1
+    # Match the desktop entry point when creating private subprocess fixtures.
+    (umask 077; cargo test --features mysync-api --manifest-path "$startdir/core/Cargo.toml" --release --lib --test local --locked --offline -- --test-threads=1) || return 1
     XDG_RUNTIME_DIR="$registry_fixture/runtime" XDG_DATA_HOME="$registry_fixture/data" \
       python3 -I -B "$startdir/packaging/test-registry.py" "$srcdir/qt/bin/mypass" "$registry_fixture" || return 1
     python3 -I -B "$startdir/browser/tests/unified-native-host.py" "$srcdir/qt/bin/mypass" || return 1
     ctest --test-dir "$srcdir/qt" --output-on-failure --no-tests=error --parallel 1
 }
 
+_mypass_crypto_dependency(){
+    # Arch ships OpenSSL 3 and 4 separately. Require the ABI this ELF imports.
+    local crypto
+    crypto=$(LC_ALL=C readelf -dW "$pkgdir/usr/bin/mypass" |
+        sed -n 's/.*(NEEDED).*\[libcrypto\.so\.\([0-9]*\)\].*/\1/p')
+    [[ $crypto == 3 || $crypto == 4 ]] || return 1
+    depends+=("libcrypto.so=${crypto}-64")
+}
+
 package(){
     make -C "$startdir/browser" -f Companion.mk stage DESTDIR="$pkgdir" || return 1
     _mypass_approved || return 1
     DESTDIR="$pkgdir" cmake --install "$srcdir/qt" || return 1
+    _mypass_crypto_dependency || return 1
+    python3 -I -B "$startdir/packaging/check-companion.py" "$pkgdir" || return 1
     # Desktop artwork can be updated without rebuilding the tested Qt binary.
     install -Dm644 "$startdir/desktop/qt/org.smallthingz.MyPass.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.smallthingz.MyPass.svg" || return 1
     install -Dm644 "$startdir/desktop/service/mypass.socket" "$pkgdir/usr/lib/systemd/user/mypass.socket" || return 1

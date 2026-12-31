@@ -1014,10 +1014,9 @@ class MainActivity : Activity() {
                 val linked = syncPrefs.getString("account", null)
                 val disabled = syncPrefs.getBoolean("off", false)
                 val local = syncPrefs.getString("local", null)
-                val rebind = verified?.local != null && linked == verified.account && local != verified.local
-                val sync = syncToggleState(if (rebind) null else linked, verified?.account, disabled)
+                val (sync, confirmDevice) = syncSetting(linked, local, disabled, verified?.account, verified?.local)
                 section("Sync")
-                if (rebind) label("Turn on sync to confirm this MySync device.")
+                if (confirmDevice) label("Turn on sync to confirm this MySync device, then unlock again.")
                 setting("Sync with MySync", sync.checked, sync.available, mark(MaterialRoundedIcon.Devices), form(),
                     deferEnable = true) { on ->
                     if (on) {

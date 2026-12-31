@@ -10,6 +10,14 @@ internal fun syncToggleState(configured: String?, verified: String?, disabled: B
     val checked = linked != null && (candidate == null || candidate == linked)
     return SyncToggleState(checked, candidate != null || checked)
 }
+// Presentation only. A legacy account alone cannot confirm a reviewed device.
+internal data class SyncSetting(val toggle: SyncToggleState, val confirmDevice: Boolean)
+internal fun syncSetting(linked: String?, local: String?, disabled: Boolean,
+                         verifiedAccount: String?, verifiedLocal: String?): SyncSetting {
+    val confirm = verifiedLocal != null && linked != null && linked == verifiedAccount && local != verifiedLocal
+    return SyncSetting(syncToggleState(if (confirm) null else linked, verifiedAccount, disabled), confirm)
+}
+
 // Discovery is only a candidate. Persist the user's exact explicit choice
 // only if the provider still reports that same verified account at opt-in.
 internal fun confirmedSyncOptIn(expected: String?, observed: String?): String? =
