@@ -48,13 +48,24 @@ import smallthingz.ui.text.style.TextOverflow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity() {
     private val session by lazy { LoginSession(applicationContext) }
     private val worker = Executors.newSingleThreadExecutor()
     // Only immutable login metadata crosses to this worker. It must never
     // queue behind a provider exchange or issue a vault command.
-    private val indexer = Executors.newSingleThreadExecutor()
+    private val indexer = ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, LinkedBlockingQueue()).apply {
+        allowCoreThreadTimeOut(true)
+    }
+    // Only the UI thread submits work here. Drop queued screen closures and
+    // their metadata immediately. The active task observes the ticket change.
+    private fun replaceIndex(ticket: Any?) {
+        indexing = ticket
+        indexer.queue.clear()
+    }
     @Volatile private var indexing: Any? = null
     private val timer = Handler(Looper.getMainLooper())
     private val screenSession by lazy { ScreenSession(applicationContext, session) }
@@ -475,7 +486,7 @@ class MainActivity : Activity() {
         localDisclosure.retire()
         displayDisclosure.retire()
         localScreenOwner = null
-        indexing = null
+        replaceIndex(null)
         pendingFile = null
         afterMenu = null
         listWake = null
@@ -2009,7 +2020,7 @@ class MainActivity : Activity() {
                 lastRows = rows
                 loginEntries = emptyList()
                 val ticket = if (rows.isEmpty()) null else Any()
-                indexing = ticket
+                replaceIndex(ticket)
                 updateProgress()
                 if (ticket != null) indexer.execute {
                     if (indexing !== ticket) return@execute

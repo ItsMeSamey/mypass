@@ -106,30 +106,56 @@ const passkeyScripts=[
   {id:'mypass-passkey-isolated',js:['passkeys-isolated.js'],matches:['https://*/*'],runAt:'document_start',allFrames:false,world:'ISOLATED',persistAcrossSessions:true},
   {id:'mypass-passkey-main',js:['passkeys-main.js'],matches:['https://*/*'],runAt:'document_start',allFrames:false,world:'MAIN',persistAcrossSessions:true}
 ]
-async function passkeyEnabled(){
-  const granted=await chrome.permissions.contains({origins:['https://*/*']})
-  const scripts=await chrome.scripting.getRegisteredContentScripts({ids:passkeyScripts.map(s=>s.id)})
-  return granted&&scripts.length===2
+const hostAccess = {origins:['https://*/*']}
+const scriptIds = {ids:passkeyScripts.map(s=>s.id)}
+function pendingAccess(pending) {
+  passkeyButton.disabled = pending
+  passkeyButton.ariaBusy = String(pending)
 }
-async function refreshPasskeys(){
-  const enabled=await passkeyEnabled()
-  passkeyButton.setAttribute('aria-pressed',String(enabled))
-  el('passkeyState').textContent=enabled?'On':'Off'
+async function clearPasskeyScripts() {
+  const existing = await chrome.scripting.getRegisteredContentScripts(scriptIds)
+  if (existing.length) await chrome.scripting.unregisterContentScripts({ids:existing.map(s=>s.id)})
 }
-passkeyButton.onclick=async event=>{
-  if(!event.isTrusted||!navigator.userActivation.isActive)return
-  try{
-    if(passkeyButton.getAttribute('aria-pressed')==='true'){
-      await chrome.scripting.unregisterContentScripts({ids:passkeyScripts.map(s=>s.id)})
-      await chrome.permissions.remove({origins:['https://*/*']})
-    }else{
-      if(!await chrome.permissions.request({origins:['https://*/*']}))return
-      const existing=await chrome.scripting.getRegisteredContentScripts({ids:passkeyScripts.map(s=>s.id)})
-      if(existing.length)await chrome.scripting.unregisterContentScripts({ids:existing.map(s=>s.id)})
-      await chrome.scripting.registerContentScripts(passkeyScripts)
+async function refreshPasskeys() {
+  pendingAccess(true)
+  try {
+    const granted = await chrome.permissions.contains(hostAccess)
+    const scripts = granted
+      ? await chrome.scripting.getRegisteredContentScripts(scriptIds).catch(() => [])
+      : []
+    // A leftover grant still needs an off switch even if registration failed.
+    passkeyButton.setAttribute('aria-pressed', String(granted))
+    el('passkeyState').textContent = !granted ? 'Off' : scripts.length === scriptIds.ids.length ? 'On' : 'Incomplete'
+    pendingAccess(false)
+  } catch {
+    passkeyButton.ariaBusy = 'false'
+    el('passkeyState').textContent = 'Unavailable'
+  }
+}
+passkeyButton.onclick = async event => {
+  if (passkeyButton.disabled || !event.isTrusted || !navigator.userActivation.isActive) return
+  pendingAccess(true)
+  try {
+    if (passkeyButton.getAttribute('aria-pressed') === 'true') {
+      // Revoke first so a script cleanup error cannot leave host access enabled.
+      const removed = await chrome.permissions.remove(hostAccess)
+      await clearPasskeyScripts()
+      if (!removed && await chrome.permissions.contains(hostAccess)) throw Error()
+    } else {
+      if (!await chrome.permissions.request(hostAccess)) return
+      try {
+        await clearPasskeyScripts()
+        await chrome.scripting.registerContentScripts(passkeyScripts)
+      } catch (error) {
+        await chrome.permissions.remove(hostAccess)
+        throw error
+      }
     }
+    notice.textContent = 'Reload open sites to apply the change.'
+  } catch {
+    notice.textContent = 'Could not change passkey access.'
+  } finally {
     await refreshPasskeys()
-    notice.textContent='Reload open sites to apply the change.'
-  }catch{notice.textContent='Could not change passkey access.'}
+  }
 }
-refreshPasskeys().catch(()=>{})
+refreshPasskeys()

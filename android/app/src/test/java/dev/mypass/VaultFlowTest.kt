@@ -493,6 +493,44 @@ class VaultFlowTest {
         }
     }
 
+    @Test fun repeatedFolderSearchRetiresQueuedIndexesAndUsesLatestQuery() = withActor {
+        val session = LoginSession(app)
+        try {
+            session.unlock(password, true)
+            for (host in listOf("alpha.test", "beta.test"))
+                checkNotNull(session.save(null, "Mail", "https://$host", "alex", "fixture".toCharArray(), ""))
+        } finally { session.lock() }
+        withVaultUi(create = false) {
+            val indexer = a.javaClass.getDeclaredField("indexer").apply { isAccessible = true }
+                .get(a) as java.util.concurrent.ThreadPoolExecutor
+            val started = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            indexer.execute { started.countDown(); release.await(20, java.util.concurrent.TimeUnit.SECONDS) }
+            try {
+                until("Index worker paused") { started.count == 0L }
+                fun open(query: String) {
+                    val logins = decor.walk().filterIsInstance<ParagraphView>().first { it.getText() == "Logins" }
+                    assertTrue((logins.parent as View).performClick())
+                    tap("Search logins")
+                    fields().single().setText(query)
+                    frames(1)
+                    assertEquals(1, indexer.queue.size)
+                    assertFalse("No matching items" in decor.labels())
+                }
+                open("alpha")
+                tap("Close search")
+                tap("Back")
+                assertEquals(1, indexer.queue.size)
+                open("beta")
+                fields().single().setText("alpha")
+                fields().single().setText("beta")
+            } finally { release.countDown() }
+            until("Final query published") { "beta.test" in decor.labels() }
+            assertFalse("alpha.test" in decor.labels())
+            assertEquals(0, indexer.queue.size)
+        }
+    }
+
     @Test fun slowDetailReadCannotBlockBackOrPublishOnAnotherScreen() = withActor {
         val session = LoginSession(app)
         try {
