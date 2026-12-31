@@ -2,6 +2,7 @@
 // Independent implementation of the documented native messaging + local
 // approval protocol. Qt local socket, bounded framing, exact request receipt.
 #include "native_host.hpp"
+#include "native_endpoint.hpp"
 #include "browser_request.hpp"
 #include <QCoreApplication>
 #include <QLocalSocket>
@@ -37,13 +38,6 @@ bool launchVault(){
   process.setStandardInputFile(QProcess::nullDevice());process.setStandardOutputFile(QProcess::nullDevice());
   process.setStandardErrorFile(QProcess::nullDevice());
   return process.startDetached();
-}
-bool privateSocket(const QByteArray &directory,const QByteArray &path,bool &absent){
-  struct stat d{},s{};absent=false;
-  if(!directory.startsWith('/')||::lstat(directory.constData(),&d)||!S_ISDIR(d.st_mode)||
-     d.st_uid!=geteuid()||(d.st_mode&0077))return false;
-  if(::lstat(path.constData(),&s)){absent=errno==ENOENT;return absent;}
-  return S_ISSOCK(s.st_mode)&&s.st_uid==geteuid();
 }
 bool writeLine(QLocalSocket &socket,const QByteArray &message,QDeadlineTimer deadline){
   if(socket.write(message)!=message.size())return false;
@@ -105,18 +99,8 @@ QByteArray route(const QByteArray &frame){
   else if(frame.size()>512||frame.count(',')!=2||!BrowserRequest::parse(frame))return "false";
   const auto directory=qgetenv("XDG_RUNTIME_DIR");
   const auto path=directory+(passkey?"/mypass-passkey-v2.socket":"/mypass-fill-v1.socket");
-  QDeadlineTimer startup(5000);bool launched=false;QLocalSocket socket;
-  while(!startup.hasExpired()){
-    bool absent=false;if(!privateSocket(directory,path,absent))return "false";
-    if(absent){
-      if(!launched){if(!launchVault())return "false";launched=true;}
-      usleep(100000);continue;
-    }
-    socket.connectToServer(QFile::decodeName(path),QIODevice::ReadWrite);
-    if(socket.state()!=QLocalSocket::ConnectedState&&!socket.waitForConnected(qMax(1,int(startup.remainingTime()))))return "false";
-    break;
-  }
-  if(socket.state()!=QLocalSocket::ConnectedState)return "false";
+  QLocalSocket socket;
+  if(!native_endpoint::connectDesktop(socket,directory,path,QDeadlineTimer(5000),launchVault))return "false";
   ucred peer{};socklen_t n=sizeof(peer);
   if(getsockopt(socket.socketDescriptor(),SOL_SOCKET,SO_PEERCRED,&peer,&n)||n!=sizeof(peer)||peer.uid!=geteuid())return "false";
   socket.setReadBufferSize(ReplyMax+1);
