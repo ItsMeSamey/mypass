@@ -10,6 +10,7 @@ import android.util.LruCache
 import android.view.View
 import android.view.ViewTreeObserver
 import android.graphics.Rect
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import okhttp3.Call
 import java.util.concurrent.Future
@@ -81,7 +82,27 @@ internal object Favicon {
     internal class Target(val view: WeakReference<ImageView>, val host: String, val fallback: Drawable?) :
         View.OnAttachStateChangeListener, ViewTreeObserver.OnGlobalLayoutListener, ViewTreeObserver.OnScrollChangedListener {
         private var observer: ViewTreeObserver? = null
+        private val visibleBounds = Rect()
+        private var pending = false
+        private val dispatch = Runnable {
+            pending = false
+            schedule()
+        }
+
+        fun postSchedule() {
+            val image = view.get() ?: return
+            // Detached rows schedule once on attach. Rebinding before then needs no queued work.
+            if (pending || paused || image.tag !== this || !image.isAttachedToWindow) return
+            pending = main.post(dispatch)
+        }
+
+        fun visible(image: ImageView) = image.isShown && image.getGlobalVisibleRect(visibleBounds)
+
         fun removeObserver() {
+            if (pending) {
+                main.removeCallbacks(dispatch)
+                pending = false
+            }
             observer?.takeIf { it.isAlive }?.let { it.removeOnGlobalLayoutListener(this); it.removeOnScrollChangedListener(this) }
             observer = null
         }
@@ -95,12 +116,12 @@ internal object Favicon {
                     it.addOnScrollChangedListener(this)
                 }
             }
-            if (image.isShown && image.getGlobalVisibleRect(Rect())) enqueue(this)
+            if (visible(image)) enqueue(this)
             else unlink(this)
         }
         override fun onGlobalLayout() = schedule()
         override fun onScrollChanged() = schedule()
-        override fun onViewAttachedToWindow(v: View) { v.post { schedule() } }
+        override fun onViewAttachedToWindow(v: View) = postSchedule()
         override fun onViewDetachedFromWindow(v: View) { removeObserver(); unlink(this) }
     }
 
@@ -125,7 +146,7 @@ internal object Favicon {
     fun resume() {
         paused = false
         targets.toList().forEach { target ->
-            target.view.get()?.post { target.schedule() } ?: targets.remove(target)
+            if (target.view.get() == null) targets.remove(target) else target.postSchedule()
         }
     }
     fun retire() {
@@ -415,9 +436,9 @@ internal object Favicon {
 
     private fun show(target: Target, bitmap: Bitmap?): Boolean {
         val image = target.view.get() ?: return false
-        if (image.tag !== target || !image.isAttachedToWindow || !image.isShown ||
-            !image.getGlobalVisibleRect(Rect()) || paused) return false
-        if (bitmap == null) image.setImageDrawable(target.fallback) else image.setImageBitmap(bitmap)
+        if (image.tag !== target || !image.isAttachedToWindow || paused || !target.visible(image)) return false
+        if (bitmap == null) image.setImageDrawable(target.fallback)
+        else if ((image.drawable as? BitmapDrawable)?.bitmap !== bitmap) image.setImageBitmap(bitmap)
         image.alpha = if (bitmap == null && target.fallback == null) 0f else 1f
         image.visibility = View.VISIBLE
         return true
@@ -432,15 +453,15 @@ internal object Favicon {
     }
 
     fun bind(image: ImageView, origin: String, fallback: Drawable? = null) {
-        val host = host(origin)
         val enabled = image.context.getSharedPreferences("site-icons", Context.MODE_PRIVATE).getBoolean("enabled", true)
+        val host = if (enabled) host(origin) else null
         val old = image.tag as? Target
-        if (enabled && host != null && old != null && old.host == host && old.fallback === fallback) {
-            image.post { old.schedule() }
+        if (host != null && old != null && old.host == host && old.fallback === fallback) {
+            old.postSchedule()
             return
         }
         clear(image, fallback)
-        if (!enabled || host == null) return
+        if (host == null) return
         val target = Target(WeakReference(image), host, fallback)
         targets.add(target)
         image.tag = target
@@ -449,7 +470,7 @@ internal object Favicon {
         image.visibility = View.VISIBLE
         image.alpha = if (fallback == null) 0f else 1f
         image.addOnAttachStateChangeListener(target)
-        image.post { target.schedule() }
+        target.postSchedule()
     }
 
     private fun enqueue(target: Target) {

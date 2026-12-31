@@ -93,6 +93,55 @@ class FaviconTest {
         }
     }
 
+    @Test fun recycledRowOnlyPaintsTheLatestCachedHostOnce() {
+        val controller = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup().visible()
+        val activity = controller.get()
+        val image = object : android.widget.ImageView(activity) {
+            var paints = 0
+            override fun setImageBitmap(bitmap: Bitmap?) {
+                paints++
+                super.setImageBitmap(bitmap)
+            }
+        }
+        val root = android.widget.FrameLayout(activity)
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        val prefs = activity.getSharedPreferences("site-icons", android.content.Context.MODE_PRIVATE)
+        val previous = prefs.getBoolean("enabled", true)
+        prefs.edit().putBoolean("enabled", true).commit()
+        try {
+            activity.setContentView(root)
+            val first = "old.example.org"
+            val last = "new.example.org"
+            val expiry = android.os.SystemClock.elapsedRealtime() + 60_000L
+            val old = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888)
+            val newIcon = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888)
+            Favicon.publishTargets(first, Favicon.Entry(old, expiry), emptyList(), true)
+            Favicon.publishTargets(last, Favicon.Entry(newIcon, expiry), emptyList(), true)
+            Favicon.bind(image, first)
+            root.addView(image, 48, 48)
+            repeat(5) { Favicon.bind(image, last) }
+            val exact = android.view.View.MeasureSpec.makeMeasureSpec(240, android.view.View.MeasureSpec.EXACTLY)
+            root.measure(exact, exact)
+            root.layout(0, 0, 240, 240)
+            main.idle()
+            assertSame(newIcon, (image.drawable as android.graphics.drawable.BitmapDrawable).bitmap)
+            Favicon.bind(image, last)
+            main.idle()
+            assertEquals(1, image.paints)
+            Favicon.bind(image, first)
+            Favicon.clear(image)
+            main.idle()
+            assertNull(image.drawable)
+            assertNull(image.tag)
+            assertEquals(1, image.paints)
+        } finally {
+            Favicon.clear(image)
+            Favicon.retire()
+            prefs.edit().putBoolean("enabled", previous).commit()
+            controller.pause().stop().destroy()
+        }
+    }
+
     @Test fun disabledBindingKeepsGenericIconAndCreatesNoRequestTarget() {
         val app = RuntimeEnvironment.getApplication()
         val prefs = app.getSharedPreferences("site-icons", android.content.Context.MODE_PRIVATE)

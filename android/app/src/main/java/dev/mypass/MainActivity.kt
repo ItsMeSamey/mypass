@@ -707,7 +707,7 @@ class MainActivity : Activity() {
         // Do not leave a stale Create or Unlock form active after a
         // failed storage observation. Retry must recheck the original path.
         screen(center = true)
-        notice = "Cannot open vault storage."
+        label("Cannot open vault storage.", TITLE_MEDIUM).isAccessibilityHeading = true
         primaryAction("Retry") { checkVault() }
     }
 
@@ -776,10 +776,10 @@ class MainActivity : Activity() {
 
     private fun recoveryRequired() {
         screen(center = true)
-        label("Vault missing", TITLE_MEDIUM)
-        notice = if (syncPrefs.contains("account"))
+        label("Vault missing", TITLE_MEDIUM).isAccessibilityHeading = true
+        label(if (syncPrefs.contains("account"))
             "Keep the MySync link and restore the existing vault. New vault setup is separate."
-        else "Restore the existing vault before continuing. New vault setup is separate."
+        else "Restore the existing vault before continuing. New vault setup is separate.")
         primaryAction("Retry") { checkVault() }
     }
 
@@ -1336,6 +1336,9 @@ class MainActivity : Activity() {
             item.minimumHeight = dp(56)
             item.setPaddingRelative(dp(12), dp(8), dp(4), dp(8))
             item.filterTouchesWhenObscured = true
+            // The clickable row owns the label and selected state. Keep inline actions separate.
+            item.isScreenReaderFocusable = true
+            marker.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             item.addView(marker, dp(36), dp(36))
             val stack = LinearLayout(context).apply {
                 orientation = VERTICAL
@@ -1359,13 +1362,13 @@ class MainActivity : Activity() {
                 initial = letter
                 marker.removeAllViews()
                 NativeDetailCardMarker(context, appearance.typography[TITLE_MEDIUM], density, fonts,
-                    appearance.detailCards.copy(markerRadiusDp = 0f), markerText = letter).also {
+                    appearance.detailCards, markerText = letter).also {
                     it.bind(colors)
                     marker.addView(it.view, -1, -1)
                 }
                 marker.addView(favicon, -1, -1)
             }
-            if (!checked && origin.isNotBlank() && iconPrefs.getBoolean("enabled", true)) Favicon.bind(favicon, origin)
+            if (!checked && origin.isNotBlank()) Favicon.bind(favicon, origin)
             else Favicon.clear(favicon)
             item.isSelected = checked
             item.setOnLongClickListener(if (select == null) null else View.OnLongClickListener {
