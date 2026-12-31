@@ -19,6 +19,28 @@ import smallthingz.ui.components.NativeSegmentedChoice;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk=35)
 public class FieldsTest {
+    @Test public void generatorStopsUpdatingDetachedLengthLabel() throws Exception {
+        try (var ctrl = Robolectric.buildActivity(MainActivity.class).setup()) {
+            var activity = ctrl.get();
+            var generator = MainActivity.class.getDeclaredMethod("generator");
+            generator.setAccessible(true);
+            generator.invoke(activity);
+            var root = activity.getWindow().getDecorView();
+            var sliders = new ArrayList<SeekBar>();
+            collect(root, SeekBar.class, sliders);
+            assertEquals(1, sliders.size());
+            var slider = sliders.get(0);
+            var labels = new ArrayList<ParagraphView>();
+            collect(root, ParagraphView.class, labels);
+            var label = labels.stream().filter(v -> "24 characters".contentEquals(v.getText())).findFirst().orElseThrow();
+            slider.setProgress(28);
+            assertEquals("28 characters", label.getText().toString());
+            generator.invoke(activity);
+            slider.setProgress(32);
+            assertEquals("28 characters", label.getText().toString());
+        }
+    }
+
     @Test public void unlockHomeRendersEveryCategoryIcon() throws Exception {
         try (var ctrl = Robolectric.buildActivity(MainActivity.class).setup()) {
             var activity = ctrl.get();

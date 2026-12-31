@@ -2,6 +2,7 @@
 **/build/
 **/target/
 **/.gradle/
+**/.kotlin/
 **/__pycache__/
 *.pyc
 *.apk

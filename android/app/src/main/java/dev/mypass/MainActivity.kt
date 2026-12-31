@@ -2100,7 +2100,7 @@ class MainActivity : Activity() {
             filterTouchesWhenObscured = true
             isSaveEnabled = false
         }
-        controls.add(slider)
+        controls.add(AutoCloseable { slider.setOnSeekBarChangeListener(null) })
         options.addView(slider, -1, dp(48))
         var alphabet = PasswordGenerator.Alphabet.SYMBOLS
         fun generate() {

@@ -363,6 +363,7 @@ class VaultFlowTest {
             openLogin()
             val setup = fields().single { it.hint.toString() == "Enter key or scan QR" }
             val original = fields().single { it.text.toString() == note }
+            tap("Set up authenticator")
             readImage(setup, "otpauth://totp/Example:fixture?secret=GEZDGNBVGY3TQOJQ&digits=8&period=60")
             assertTrue(original.isShown)
             assertEquals(note, original.text.toString())
@@ -430,8 +431,9 @@ class VaultFlowTest {
             val reveal = decor.walk().first { it.isClickable && it.contentDescription == "Show Key or license text" }
             assertTrue(reveal.performClick())
             until("Reveal key in place") { fields().single().text.toString() == "Synthetic key" }
+            frames(2)
             controller.windowFocusChanged(false)
-            clock.idle()
+            frames(2)
             assertFalse(a.hasWindowFocus())
             assertTrue(fields().single().text.isEmpty())
         }
@@ -446,7 +448,7 @@ class VaultFlowTest {
         withVaultUi(create = false) {
             val logins = decor.walk().filterIsInstance<ParagraphView>().first { it.getText() == "Logins" }
             assertTrue((logins.parent as View).performClick())
-            until("Login list") { "Mail" in decor.labels() && button("New login") != null }
+            until("Login list") { "example.org" in decor.labels() && button("New login") != null }
             val worker = a.javaClass.getDeclaredField("worker").apply { isAccessible = true }
                 .get(a) as java.util.concurrent.Executor
             val blocked = java.util.concurrent.CountDownLatch(1)
@@ -485,12 +487,12 @@ class VaultFlowTest {
             deliverImage("otpauth://totp/Mail:alex?secret=GEZDGNBVGY3TQOJQ&issuer=Mail&digits=8&period=45")
             until("Attach from review") { button("Add to existing login") != null }
             tap("Add to existing login")
-            until("Choose login") { "Mail" in decor.labels() && "Choose login" in decor.labels() }
+            until("Choose login") { "example.org" in decor.labels() && "Choose login" in decor.labels() }
             val list = decor.walk().filterIsInstance<ListView>().single()
             assertTrue((list.getChildAt(0) as ViewGroup).getChildAt(0).performClick())
-            until("Single transfer prefills key") { fields().getOrNull(3)?.text?.contains("digits=8&period=45") == true }
+            until("Single transfer prefills key") { fields().singleOrNull { it.hint?.toString() == "Enter key or scan QR" }?.text?.contains("digits=8&period=45") == true }
             tap("Save")
-            until("Linked code") { button("Add authenticator") != null && "Mail" in decor.labels() }
+            until("Linked code") { button("Add authenticator") != null && "example.org" in decor.labels() }
             val codes = decor.walk().filterIsInstance<ListView>().single()
             assertTrue((codes.getChildAt(0) as ViewGroup).getChildAt(0).performClick())
             until("Edit linked login") { button("Edit login") != null }
@@ -532,8 +534,8 @@ class VaultFlowTest {
             assertEquals(listOf("Login", "Secure note", "Card", "Identity", "Authenticator", "File", "Barcode"), menu().labels())
             captureMenu("create-menu")
             choose("Login")
-            assertEquals(6, fields().size)
-            listOf("Mail","alex","fixture","","https://example.org","Note").zip(fields()).forEach { (value, input) ->
+            assertEquals(5, fields().size)
+            listOf("alex","fixture","","https://example.org","Note").zip(fields()).forEach { (value, input) ->
                 input.setText(value)
             }
             tap("Save")
@@ -548,7 +550,7 @@ class VaultFlowTest {
             assertEquals(listOf("Scan QR code","Read from image","Enter manually","Add to existing login"),menu().labels())
             captureMenu("auth-menu")
             choose("Add to existing login")
-            until("Login picker") { "Choose login" in decor.labels() && "Mail" in decor.labels() }
+            until("Login picker") { "Choose login" in decor.labels() && "example.org" in decor.labels() }
             val list = decor.walk().filterIsInstance<ListView>().single()
             ((list.getChildAt(0) as ViewGroup).getChildAt(0)).performClick()
             until("Login editor with notes") { fields().lastOrNull()?.text?.toString() == "Note" }
@@ -558,16 +560,16 @@ class VaultFlowTest {
             assertTrue(menu().labels().containsAll(listOf("Scan QR code","Read from image")))
             captureMenu("attach-menu")
             choose("Enter manually")
-            val setup = fields()[3]
+            val setup = fields().single { it.hint?.toString() == "Enter key or scan QR" }
             assertTrue(setup.hasFocus())
             fields().last().setText("Note in progress")
             tap("Set up authenticator")
             readImage(setup, "otpauth://totp/Example:alex?secret=JBSWY3DPEHPK3PXP&issuer=Example")
-            assertSame(setup, fields()[3])
+            assertSame(setup, fields().single { it.hint?.toString() == "Enter key or scan QR" })
             assertEquals("Note in progress", fields().last().text.toString())
             fields().last().setText("Note")
             tap("Save")
-            until("Saved to Authenticator") { button("Add authenticator") != null && "Mail" in decor.labels() }
+            until("Saved to Authenticator") { button("Add authenticator") != null && "example.org" in decor.labels() }
             tap("Back")
             val authRow = decor.walk().filterIsInstance<ParagraphView>().first { it.getText() == "Authenticator" }
             assertTrue((authRow.parent as View).performClick())
