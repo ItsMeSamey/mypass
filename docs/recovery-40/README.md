@@ -21,7 +21,13 @@ Rust archive. These source trees cannot establish binary reproducibility.
   installed header and pkg-config file for reference. The recorded library revision
   was `01ce169` based on [ItsMeSamey/mysync](https://github.com/ItsMeSamey/mysync/tree/c04bb0418325eebc0d166381d518ef071efc3c21).
   Local packaging revision `9040f47` advertised mysync-client-vault=1. The public base
-  alone lacks the vault implementation. These files do not supply a library.
+  alone lacks the vault implementation. The [source patch](mysync-vault.patch) restores the vault API and capability checks
+  from archived edits against that exact base. The dependency list in Cargo.lock was
+  reconstructed from the manifest and locked versions. The resulting header matches
+  the installed header byte for byte. Applying the patch to the base index produced tree
+  `3c24a61e9f12ec3a038dd9a6a14e7046d3d94b3b`. This is a reconstruction, with
+  no build or runtime verification. Apply from the MySync repository root using
+  `git apply /path/to/mysync-vault.patch` on the linked base only.
 * Android used the mysync-client Gradle module. Its exact revision and resolved UI checkout
   remain unverified.
 
@@ -29,6 +35,7 @@ Rust archive. These source trees cannot establish binary reproducibility.
 
 The desktop package, executable, shared library and header were rehashed during recovery.
 The other hashes are from release records.
+
 | Artifact | SHA-256 |
 | --- | --- |
 | DC /usr/bin/mypass | 4bf11cfc2d7d0201e9c6ac68b7497165247cf1a0a5729c9f855793a06d630b6d |
