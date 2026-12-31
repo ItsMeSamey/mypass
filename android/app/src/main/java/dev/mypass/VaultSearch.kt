@@ -1,11 +1,19 @@
 package dev.mypass
 
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
 
 internal enum class SearchBy(val label: String) { ALL("All"), SITE("Site"), DOMAIN("Domain"), USER("Username") }
 
 internal fun foldSearch(value: String) = value.uppercase(Locale.ROOT).lowercase(Locale.ROOT)
+
+private fun parseSite(raw: String): HttpUrl? {
+    val value = raw.trim()
+    if (value.isEmpty()) return null
+    return (if ("://" in value) value else "https://$value")
+        .toHttpUrlOrNull()?.takeIf { it.username.isEmpty() && it.password.isEmpty() }
+}
 
 internal class VaultSearch(val name: String, val user: String = "", origin: String = "", login: Boolean = false) {
     val site: String
@@ -18,21 +26,28 @@ internal class VaultSearch(val name: String, val user: String = "", origin: Stri
 
     init {
         // Keep parsed URLs and their paths and queries out of the retained search index.
-        val urls = origin.lineSequence().mapNotNull { raw ->
-            val value = raw.trim()
-            if (value.isEmpty()) null else (if ("://" in value) value else "https://$value")
-                .toHttpUrlOrNull()?.takeIf { it.username.isEmpty() && it.password.isEmpty() }
-        }.toList()
-        val sites = urls.map { it.host.trimEnd('.') }.filter { it.isNotEmpty() }.distinct()
-        val domains = urls.map { it.topPrivateDomain() ?: it.host }.map { it.trimEnd('.') }.filter { it.isNotEmpty() }.distinct()
+        val sites = linkedSetOf<String>()
+        val domains = linkedSetOf<String>()
+        if (origin.isNotEmpty()) for (line in origin.lineSequence()) {
+            val url = parseSite(line) ?: continue
+            val host = url.host.trimEnd('.')
+            if (host.isNotEmpty()) sites.add(host)
+            val root = (url.topPrivateDomain() ?: url.host).trimEnd('.')
+            if (root.isNotEmpty()) domains.add(root)
+        }
         site = sites.firstOrNull().orEmpty()
         domain = domains.firstOrNull().orEmpty()
         label = if (login) site.ifEmpty { user.ifEmpty { "Login" } } else name
         siteKeys = sites.map(::foldSearch)
-        domainKeys = domains.map(::foldSearch)
+        domainKeys = if (sites.size == 1 && sites == domains) siteKeys else domains.map(::foldSearch)
         userKey = foldSearch(user)
-        allKeys = (siteKeys + domainKeys + listOf(userKey, foldSearch(label)) +
-            if (!login || site.isEmpty()) listOf(foldSearch(name)) else emptyList()).distinct()
+        allKeys = buildSet {
+            addAll(siteKeys)
+            if (domainKeys !== siteKeys) addAll(domainKeys)
+            add(userKey)
+            if (!login || site.isEmpty()) add(foldSearch(name))
+            if (login && site.isEmpty() && user.isEmpty()) add(foldSearch(label))
+        }.toList()
     }
 
     fun group(by: SearchBy) = when (by) {
@@ -61,8 +76,13 @@ internal class VaultSearch(val name: String, val user: String = "", origin: Stri
     fun matches(by: SearchBy, query: String, fuzzy: Boolean = false) = rank(by, SearchText(query, fuzzy)) < 4
 }
 
-internal fun loginDisplay(origin: String, username: String) =
-    VaultSearch("", username, origin, login = true).label
+internal fun loginDisplay(origin: String, username: String): String {
+    for (line in origin.lineSequence()) {
+        val host = parseSite(line)?.host?.trimEnd('.') ?: continue
+        if (host.isNotEmpty()) return host
+    }
+    return username.ifEmpty { "Login" }
+}
 
 /** Exact/prefix/substring first; bounded one-edit fuzzy substring second.
  * Adjacent transposition is one edit (chbs matches cbhs). */

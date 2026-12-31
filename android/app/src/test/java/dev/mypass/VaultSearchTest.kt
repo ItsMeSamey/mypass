@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VaultSearchTest {
+    @Test fun displayAndIndexAgreeOnFirstUsableHost() {
+        val origins = "  \nhttps://ignored@example.test/\n Example.COM. \nsecond.test"
+        val row = VaultSearch("Old", "Account", origins, login = true)
+        assertEquals("example.com", loginDisplay(origins, "Account"))
+        assertEquals(row.label, loginDisplay(origins, "Account"))
+        assertTrue(row.matches(SearchBy.SITE, "second.test"))
+        assertFalse(row.matches(SearchBy.ALL, "ignored"))
+        assertEquals("Account", loginDisplay("https://ignored@example.test/", "Account"))
+        val unnamed = VaultSearch("Old", login = true)
+        assertTrue(unnamed.matches(SearchBy.ALL, "Login"))
+        assertTrue(unnamed.matches(SearchBy.ALL, "Old"))
+    }
+
     @Test fun fuzzyLoginRankingAndMultiOrigin() {
         val row = VaultSearch("Old custom title", "account", "https://cbhs.example/private?q=secret\nhttps://other.example/", login = true)
         assertEquals("cbhs.example", row.label)

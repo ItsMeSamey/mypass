@@ -1,3 +1,4 @@
+import {launchDesktop} from './launch.mjs'
 import {generate} from './generate.mjs'
 import {site} from './fill.mjs'
 
@@ -55,14 +56,9 @@ el('open').onclick = async event => {
   notice.textContent = local
   el('open').ariaBusy = 'true'
   try {
-    const ok = await Promise.race([
-      chrome.runtime.sendNativeMessage('dev.itsmesamey.mypass', 'open-desktop'),
-      new Promise(resolve => setTimeout(() => resolve(false), 4000))
-    ])
-    if (ok !== true) throw Error()
-    confirmAction(el('open'), 'Launch requested')
-  } catch {
-    notice.textContent = 'Check the MyPass desktop app and browser connector.'
+    const issue = await launchDesktop(chrome.runtime)
+    if (issue) notice.textContent = issue
+    else confirmAction(el('open'), 'Launch requested')
   } finally {
     el('open').ariaBusy = 'false'
     el('open').disabled = false

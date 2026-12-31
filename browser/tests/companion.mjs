@@ -208,3 +208,24 @@ test('invalid or changing worker monotonic origin cannot launch or deliver appro
   assert.equal(await fill(f.api,target,()=>({...clock})),false)
   assert.equal(f.calls.length,1)
 })
+
+import {launchDesktop} from '../companion/launch.mjs'
+test('desktop launch requires explicit success and keeps native details private', async () => {
+  const calls = []
+  const runtime = {sendNativeMessage: async (...args) => { calls.push(args); return true }}
+  assert.equal(await launchDesktop(runtime), '')
+  assert.deepEqual(calls, [['dev.itsmesamey.mypass', 'open-desktop']])
+  assert.match(await launchDesktop({sendNativeMessage: async () => 'true'}), /Launch failed/)
+  const fail = message => launchDesktop({sendNativeMessage: async () => { throw Error(message) }})
+  assert.match(await fail('Specified native messaging host not found.'), /Connector missing/)
+  assert.doesNotMatch(await fail('private details'), /private details/)
+})
+
+test('desktop launch stops waiting without sending a duplicate request', async t => {
+  t.mock.timers.enable({apis:['setTimeout']})
+  let calls = 0
+  const pending = launchDesktop({sendNativeMessage: () => { calls++; return new Promise(() => {}) }})
+  t.mock.timers.tick(4000)
+  assert.match(await pending, /slow/)
+  assert.equal(calls, 1)
+})
