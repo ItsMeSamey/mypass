@@ -3780,7 +3780,7 @@ class Window final : public QWidget {
       if (epoch!=generation || busy || failed || stop || !isCreating() ||
           !password.text().isEmpty() || !confirmation.text().isEmpty()) return;
       if (!success || account.size()!=64 || QByteArray::fromHex(account).toHex()!=account) {
-        if (explicitCheck) status.setText("No vault found. Check the MySync connection and try again.");
+        if (explicitCheck) status.setText("Could not retrieve a vault. Check MySync on both devices and try again.");
         return;
       }
       incoming=account;

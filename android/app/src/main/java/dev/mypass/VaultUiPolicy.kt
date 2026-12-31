@@ -18,6 +18,17 @@ internal fun syncSetting(linked: String?, local: String?, disabled: Boolean,
     return SyncSetting(syncToggleState(if (confirm) null else linked, verifiedAccount, disabled), confirm)
 }
 
+// A saved preference is not evidence of a working connection.
+internal fun syncGuidance(setting: SyncSetting, linked: String?, verified: String?, active: String?): String? = when {
+    verified == null || !syncAccountPattern.matches(verified) ->
+        "Open MySync and check the connection, then reopen settings."
+    setting.confirmDevice -> "Turn on sync to confirm this MySync device, then unlock again."
+    linked != null && linked != verified ->
+        "MySync is using a different account. Check the account before turning on sync."
+    setting.toggle.checked && active != verified -> "Lock and unlock this vault to start sync."
+    else -> null
+}
+
 // Discovery is only a candidate. Persist the user's exact explicit choice
 // only if the provider still reports that same verified account at opt-in.
 internal fun confirmedSyncOptIn(expected: String?, observed: String?): String? =

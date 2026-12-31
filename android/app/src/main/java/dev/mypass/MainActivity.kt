@@ -1014,9 +1014,10 @@ class MainActivity : Activity() {
                 val linked = syncPrefs.getString("account", null)
                 val disabled = syncPrefs.getBoolean("off", false)
                 val local = syncPrefs.getString("local", null)
-                val (sync, confirmDevice) = syncSetting(linked, local, disabled, verified?.account, verified?.local)
+                val state = syncSetting(linked, local, disabled, verified?.account, verified?.local)
                 section("Sync")
-                if (confirmDevice) label("Turn on sync to confirm this MySync device, then unlock again.")
+                val sync = state.toggle
+                syncGuidance(state, linked, verified?.account, sessionAccount)?.let { label(it) }
                 setting("Sync with MySync", sync.checked, sync.available, mark(MaterialRoundedIcon.Devices), form(),
                     deferEnable = true) { on ->
                     if (on) {
@@ -1050,6 +1051,7 @@ class MainActivity : Activity() {
                     } else {
                         syncPrefs.edit().clear().putBoolean("off", true).apply()
                         sessionAccount = null
+                        settings(previous)
                         notice = ""
                     }
                 }

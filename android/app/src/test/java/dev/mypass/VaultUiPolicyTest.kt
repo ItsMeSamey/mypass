@@ -20,6 +20,20 @@ class VaultUiPolicyTest {
             syncSetting(account, device, false, "d".repeat(64), device))
     }
 
+    @Test fun savedPreferenceDoesNotImplyActiveSync() {
+        val a = "a".repeat(64)
+        val b = "b".repeat(64)
+        fun hint(linked: String?, observed: String?, active: String?, device: String? = null) =
+            syncGuidance(syncSetting(linked, null, false, observed, device), linked, observed, active)
+        assertTrue(hint(a, null, a)!!.contains("connection"))
+        assertTrue(hint(null, null, null)!!.contains("connection"))
+        assertTrue(hint(a, b, a)!!.contains("different account"))
+        assertTrue(hint(a, a, null, b)!!.contains("confirm"))
+        assertTrue(hint(a, a, null)!!.contains("unlock"))
+        assertNull(hint(a, a, a))
+        assertNull(hint(null, a, null))
+    }
+
     @Test fun demandAdmission() {
         assertEquals(SyncAdmission.START, syncAdmission(link, "account-a", false, false))
         assertEquals(SyncAdmission.DEFER, syncAdmission(link, "account-a", true, false))

@@ -63,6 +63,9 @@ inline bool onboardingTest(const QString &root) {
     ONBOARD_CHECK(retry && pw && confirmation);
     ONBOARD_CHECK(wait([&]{return retry->isVisible() && retry->isEnabled();}));
     ONBOARD_CHECK(confirmation->isVisible());
+    retry->click();
+    ONBOARD_CHECK(wait([&]{return retry->isEnabled() && w.message().contains("Check MySync");}));
+    ONBOARD_CHECK(confirmation->isVisible() && VaultDir("personal").inspect()==Presence::Absent);
     QFile command(helper+"/mypass");
     const auto script=QByteArray("#!/bin/sh\ntest \"$*\" = \"sync --discover\" && echo ")+QByteArray(64,'a')+"\n";
     ONBOARD_CHECK(command.open(QIODevice::WriteOnly|QIODevice::NewOnly) &&
@@ -74,7 +77,7 @@ inline bool onboardingTest(const QString &root) {
     pw->clear();
     retry->click();
     ONBOARD_CHECK(wait([&]{return !retry->isVisible() && !confirmation->isVisible();}));
-    ONBOARD_CHECK(pw->isVisible() && pw->text().isEmpty() && VaultDir("personal").inspect()==Presence::Absent);
+    ONBOARD_CHECK(w.message().isEmpty() && pw->isVisible() && pw->text().isEmpty() && VaultDir("personal").inspect()==Presence::Absent);
   }
   QByteArray second;
   {
