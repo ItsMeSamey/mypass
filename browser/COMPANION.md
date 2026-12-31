@@ -43,7 +43,7 @@ python3 tests/companion_forms.py
 python3 tests/popup_layout.py
 ```
 
-To verify registration and two sign-ins across a vault lock, install Python Playwright, cryptography and Chromium at `/usr/bin/chromium`. This test uses the Rust vault and a temporary browser profile. It simulates the extension transport and the approval screen.
+To test two accounts on the same site, install Python Playwright, cryptography and Chromium at `/usr/bin/chromium`. The test registers both passkeys, locks and reopens the Rust vault after each registration, and verifies six signatures in a temporary browser profile. It checks both discoverable and explicitly requested credentials, including the selected user handle. It simulates the extension transport and the approval screen.
 
 ```sh
 cargo build --manifest-path ../core/Cargo.toml --locked --release --features centeral --lib

@@ -40,6 +40,9 @@ def verify(reply, challenge, kind):
 
 class TestVault:
     def __init__(self, path):
+        self.expected = set()
+        self.allowed = []
+        self.selected = None
         self.lib = c.CDLL(os.environ["MYPASS_TEST_LIB"])
         self.lib.mypass_local_v2_now_ms.restype = c.c_uint64
         self.client, session = c.create_string_buffer(16), c.create_string_buffer(16)
@@ -91,7 +94,13 @@ class TestVault:
         if "excludeCredentialIds" in request:
             envelope["registration"] = json.loads(self.call(47, framed + self.password))
         else:
-            row, = json.loads(self.call(32, query))
+            # The fixture stands in for the Qt user choice. Require the actual
+            # actor to return all and only eligible credentials before choosing.
+            assert request["allowCredentialIds"] == self.allowed
+            rows = json.loads(self.call(32, query))
+            assert len(rows) == len(self.expected)
+            assert {r["credentialId"] for r in rows} == self.expected
+            row, = (r for r in rows if r["credentialId"] == self.selected)
             refs = decode(row["itemId"]) + decode(row["revisionId"])
             key = decode(row["credentialId"])
             body = framed + refs + struct.pack("<H", len(key)) + key + self.password
@@ -131,20 +140,21 @@ window.chrome.runtime=runtime
 window.chrome.permissions={onRemoved:event(),contains:async()=>true}
 await import('/worker.mjs')
 await import('/passkeys-isolated.js')
+window.registered=[]
 document.querySelector('button').onclick=async()=>{
   try {
     const c=new Uint8Array(32).fill(window.step)
-    const key=window.step===1 ? await navigator.credentials.create({publicKey:{
-      challenge:c, rp:{id:'example.org',name:'Test'}, user:{id:new Uint8Array([1,2,3]),name:'test',displayName:'Test'},
+    const key=window.createKey ? await navigator.credentials.create({publicKey:{
+      challenge:c, rp:{id:'example.org',name:'Test'}, user:{id:new Uint8Array([1,2,3+window.account]),name:'test'+window.account,displayName:'Test '+window.account},
       pubKeyCredParams:[{type:'public-key',alg:-7}],extensions:{credProps:true},
       authenticatorSelection:{userVerification:'required',residentKey:'required'}}})
       : await navigator.credentials.get({publicKey:{
         challenge:c,rpId:'example.org',userVerification:'required',
-        allowCredentials:window.step===2?[]:[{type:'public-key',id:window.registered}]}})
+        allowCredentials:window.discover?[]:[{type:'public-key',id:window.registered[window.account]}]}})
     if (!(key instanceof PublicKeyCredential)) throw Error('Credential type')
-    if (window.step===1) {
+    if (window.createKey) {
       if (!key.getClientExtensionResults().credProps.rk) throw Error('Not discoverable')
-      window.registered=key.rawId
+      window.registered[window.account]=key.rawId
     }
     window.reply=key.toJSON()
   } catch(error) { window.failure ||= error.message }
@@ -169,21 +179,35 @@ def exercise(vault, browser):
     page.route("**/*", route)
     page.goto(ORIGIN)
     page.wait_for_function("!!document.querySelector('button').onclick", timeout=5000)
-    for step in (1, 2, 3):
-        page.evaluate("n=>{window.reply=null;window.step=n}", step)
+    accounts = {}
+    # Retain the single-account path, then select both identities in each
+    # mode after a second enrollment at the same relying party.
+    cases = [(0, "create"), (0, "discover"), (0, "allow"), (1, "create"),
+             (1, "discover"), (0, "discover"), (0, "allow"), (1, "allow")]
+    for step, (account, mode) in enumerate(cases, 1):
+        create = mode == "create"
+        if not create:
+            vault.selected, public = accounts[account]
+            vault.allowed = [] if mode == "discover" else [vault.selected]
+            vault.expected = {key for key, _ in accounts.values()} if mode == "discover" else {vault.selected}
+        page.evaluate("state=>{Object.assign(window,state)}",
+                      dict(reply=None, step=step, account=account, createKey=create, discover=mode == "discover"))
         page.get_by_role("button").click()
         page.wait_for_function("window.reply||window.failure", timeout=20000)
         assert not page.evaluate("window.failure"), page.evaluate("window.failure")
         reply = page.evaluate("window.reply")
-        data = verify(reply, bytes([step]) * 32, "create" if step == 1 else "get")
-        if step == 1:
+        data = verify(reply, bytes([step]) * 32, "create" if create else "get")
+        if create:
             assert reply["clientExtensionResults"] == {"credProps": {"rk": True}}
             public = serialization.load_der_public_key(decode(reply["response"]["publicKey"]))
             credential = reply["id"]
             assert decode(credential) == data[55:87]
+            assert credential not in {key for key, _ in accounts.values()}
+            accounts[account] = (credential, public)
             vault.reopen()
         else:
-            assert reply["id"] == credential and reply["response"]["userHandle"] == "AQID"
+            assert reply["id"] == vault.selected
+            assert decode(reply["response"]["userHandle"]) == bytes([1, 2, 3 + account])
             public.verify(decode(reply["response"]["signature"]), data, ec.ECDSA(hashes.SHA256()))
 
 
@@ -198,4 +222,4 @@ if __name__ == "__main__":
             browser.close()
         finally:
             assert vault.lib.mypass_local_v2_close_join(vault.client) == 0
-    print("PASS Chromium page and desktop vault, registration, reopen, two verified sign-ins")
+    print("PASS Chromium page and desktop vault, two registrations, reopen, six verified sign-ins")
