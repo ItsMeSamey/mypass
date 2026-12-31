@@ -15,6 +15,17 @@ import java.io.*
 class ReviewedSyncTest {
     private val owner = Identity("a".repeat(64), "b".repeat(64), "c".repeat(64))
 
+    @Test fun encryptedInboxReceiptMatchesLinuxRegardlessOfArrivalOrder() {
+        val phone = "b".repeat(64)
+        val desktop = "c".repeat(64)
+        val blocks = listOf((phone+"one").toByteArray(),(desktop+"two").toByteArray())
+        val expected = "KV_OK local=1 remote=1 tag=11914c19a28a98c57d12f3cc"
+        assertEquals(expected,VaultInbox.receipt(phone,blocks))
+        assertEquals(expected,VaultInbox.receipt(desktop,blocks.reversed()))
+        assertNotEquals(expected,VaultInbox.receipt(phone,blocks.drop(1)))
+        assertNotEquals(expected,VaultInbox.receipt(phone,blocks + ("d".repeat(64)+"third").toByteArray()))
+    }
+
     @Test fun savedPasskeySignalsOnlyLinkedAccountsAndNeverPublishesAfterDisconnect() {
         val app = RuntimeEnvironment.getApplication() as MyPassApplication
         app.syncPrefs.edit().clear().commit()

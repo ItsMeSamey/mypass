@@ -21,23 +21,26 @@ internal object VaultInbox {
             if (expected != owner.account) return "ACCOUNT_CHANGED"
             owner.open()
         }
-        val frames = sortedMapOf<String, ByteArray>()
-        var own = 0
         stream.use {
             val channel = VaultChannel(it)
             if (pass != null) check(app.matchesOwner(pass))
             val local = String(channel.writer(pass), Charsets.US_ASCII)
-            for (block in channel.blocks()) {
-                val device = String(block, 0, 64, Charsets.US_ASCII)
-                val hash = MessageDigest.getInstance("SHA-256")
-                hash.update(block, 64, block.size - 64)
-                frames[device] = hash.digest()
-                if (device == local) own++
-            }
+            return receipt(local, channel.blocks())
         }
+    }
+
+    // VaultChannel has already validated unique canonical writers and frame bounds.
+    internal fun receipt(local: String, blocks: List<ByteArray>): String {
+        val frames = sortedMapOf<String, ByteArray>()
         val digest = MessageDigest.getInstance("SHA-256")
+        for (block in blocks) {
+            val device = String(block, 0, 64, Charsets.US_ASCII)
+            digest.update(block, 64, block.size - 64)
+            frames[device] = digest.digest() // digest() resets the provider for the next frame.
+        }
+        val own = if (local in frames) 1 else 0
         frames.values.forEach { digest.update(it) }
-        val tag = digest.digest().take(12).joinToString("") { "%02x".format(it) }
+        val tag = digest.digest().toHexString(0, 12)
         return "KV_OK local=$own remote=${frames.size - own} tag=$tag"
     }
 }
