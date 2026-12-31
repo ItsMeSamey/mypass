@@ -91,9 +91,11 @@ inline QStringList loginHosts(const QString &origin) {
   }
   return hosts;
 }
+inline QString loginLabel(const QString &host,const QString &user) {
+  return !host.isEmpty()?host:!user.isEmpty()?user:QStringLiteral("Login");
+}
 inline QString loginDisplay(const QString &origin,const QString &user) {
-  const auto hosts=loginHosts(origin);
-  return !hosts.isEmpty()?hosts.first():!user.isEmpty()?user:QStringLiteral("Login");
+  return loginLabel(loginHosts(origin).value(0),user);
 }
 inline std::u16string foldSearch(const QString &text) { return text.toUpper().toLower().toStdU16String(); }
 inline QByteArray note(const QString &title, const QString &body) {
@@ -933,13 +935,11 @@ class Window final : public QWidget {
   smallthingz::IconButton *findButton=nullptr, *groupButton=nullptr, *newButton=nullptr;
   enum class Group { None, Site, Domain, Username };
   Group grouping=Group::None;
-  QString groupKey(const Row &r,Group mode) const {
+  QString groupKey(const Row &r,Group mode,const QString &host) const {
     if (r.conflict) return {};
     if (mode==Group::Username) return r.username;
     if ((r.kind!=1 && r.kind!=6) || r.origin.isEmpty()) return {};
     // Display only. Never use these labels to decide whether to fill a login.
-    const auto hosts=loginHosts(r.origin);
-    auto host=hosts.isEmpty()?QString{}:hosts.first();
     if (mode!=Group::Domain || host.isEmpty() || host.contains(':')) return host;
     const auto encoded=host.toLatin1();
     in_addr address{};
@@ -2391,12 +2391,21 @@ class Window final : public QWidget {
     const auto needle=foldSearch(query);
     const bool fuzzy=fuzzySearch && fuzzySearch->isChecked();
     bool reorder=false;
+    const int category=kinds.currentIndex();
     const auto cutoff=recentTrash && recentTrash->isChecked() ?
         quint64(QDateTime::currentSecsSinceEpoch()-30*86400) : quint64(0);
     for (QTreeWidgetItemIterator iter(&tree,QTreeWidgetItemIterator::NoChildren); *iter; ++iter) {
       auto *it=*iter;
       const auto index=it->data(0,Qt::UserRole).toInt();
       const auto &r = rows.at(index);
+      const bool included=category==trashType ? (r.trashed && (r.conflict || r.deleted>=cutoff)) : !r.trashed && (category==archiveType ? r.archived :
+          !r.archived && (category==0 || (category==5 && r.hasTotp) || (category==filesType ? r.hasFiles :
+          category==barcodeType ? isBarcode(r) : categoryIndex(r.kind)==category)));
+      // Rank only visible candidates. Category changes run this filter again.
+      if (!included || (!hiddenMoves.isEmpty() && hiddenMoves.contains(reference(r.ref)))) {
+        it->setHidden(true);
+        continue;
+      }
       int rank=query.isEmpty()?0:4;
       if (!query.isEmpty() && index>=0 && size_t(index)<searchKeys.size())
         for (const auto &key:searchKeys[size_t(index)]) {
@@ -2405,11 +2414,7 @@ class Window final : public QWidget {
         }
       const bool match=rank<4;
       if (it->data(0,SearchRankRole).toInt()!=rank) {it->setData(0,SearchRankRole,rank);reorder=true;}
-      const int category=kinds.currentIndex();
-      const bool included=category==trashType ? (r.trashed && (r.conflict || r.deleted>=cutoff)) : !r.trashed && (category==archiveType ? r.archived :
-          !r.archived && (category==0 || (category==5 && r.hasTotp) || (category==filesType ? r.hasFiles :
-          category==barcodeType ? isBarcode(r) : categoryIndex(r.kind)==category)));
-      it->setHidden(!match || !included || (!hiddenMoves.isEmpty() && hiddenMoves.contains(reference(r.ref))));
+      it->setHidden(!match);
       if (!it->isHidden()) ++visibleItems;
       if (restore != Id{} && r.ref.id == restore && !r.conflict && !it->isHidden())
         restoreItem = it;
@@ -2510,9 +2515,11 @@ class Window final : public QWidget {
     QMap<QString,QTreeWidgetItem *> groups;
     clearSearchKeys();
     searchKeys.reserve(rows.size());
-    for (const auto &r:rows) {
+    for (int i = 0; i < rows.size(); ++i) {
+      const auto &r = rows.at(i);
       const bool login=categoryIndex(r.kind)==1;
       const auto hosts=loginHosts(r.origin);
+      const auto primaryHost=hosts.value(0);
       std::vector<std::u16string> keys;
       keys.reserve(hosts.size()+1+(!login || hosts.isEmpty())+(r.kind==0)+
                    (login && hosts.isEmpty() && r.username.isEmpty()));
@@ -2522,21 +2529,18 @@ class Window final : public QWidget {
       if (r.kind==0) keys.push_back(foldSearch(kindName(0)));
       if (login && hosts.isEmpty() && r.username.isEmpty()) keys.push_back(u"login");
       searchKeys.push_back(std::move(keys));
-    }
-    for (int i = 0; i < rows.size(); ++i) {
-      const auto &r = rows.at(i);
       const auto ref=reference(r.ref);
       const int duplicate=duplicateGroups.value(ref);
       if (reviewing() && !duplicate) continue;
       auto hex = ref.left(16).toHex();
       auto *parent=tree.invisibleRootItem();
       if (grouped()) {
-        const auto key=duplicate ? QString::number(duplicate).rightJustified(6,'0') : groupKey(r,grouping);
+        const auto key=duplicate ? QString::number(duplicate).rightJustified(6,'0') : groupKey(r,grouping,primaryHost);
         auto &group=groups[key];
         if (!group) {
           auto label=key.isEmpty() ? QStringLiteral("Ungrouped") : key;
           if (duplicate) {
-            const auto host=groupKey(r,Group::Site);
+            const auto host=groupKey(r,Group::Site,primaryHost);
             label=QString("Group %1").arg(duplicate);
             if (!host.isEmpty()) label+=" · "+host;
           }
@@ -2558,7 +2562,7 @@ class Window final : public QWidget {
         item=new RankedRow;
         item->setData(0,Revision,ref);
         item->setData(0,Qt::UserRole+1,QString::fromLatin1(hex));
-        item->setText(0,categoryIndex(r.kind)==1 ? loginDisplay(r.origin,r.username) :
+        item->setText(0,login ? loginLabel(primaryHost,r.username) :
                         r.title.isEmpty() ? kindName(r.kind) : r.title);
         item->setText(2,r.username);
         item->setIcon(0,glyph(typeSymbol(categoryIndex(r.kind))));

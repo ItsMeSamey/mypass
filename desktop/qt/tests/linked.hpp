@@ -427,7 +427,10 @@ inline bool uiTest(Window &w) {
   auto fuzzy=w.findChild<QAction *>("fuzzySearch");
   CHECK(fuzzy && fuzzy->isCheckable());
   if (!fuzzy->isChecked()) fuzzy->trigger();
+  types->setCurrentIndex(2);
   search->setText("synthetic-noe");
+  CHECK(find(first)->isHidden());
+  types->setCurrentIndex(1);
   CHECK(!find(first)->isHidden());
   fuzzy->trigger();
   CHECK(find(first)->isHidden());

@@ -48,6 +48,7 @@ inline bool parseCatalog(const QByteArray &wire, Catalog &out) {
 class VaultShell final : public QWidget {
   QWidget options;
   QComboBox selector;
+  QProgressBar registryProgress;
   QPushButton create{"Create a vault"}, refresh{"Check for vaults"}, switchVault{"Switch vault"};
   QLabel banner;
   QStackedWidget stack;
@@ -75,7 +76,9 @@ class VaultShell final : public QWidget {
                         (!current || current->canSwitch());
     stack.setVisible(current);
     welcome.setVisible(!current);
-    intro.setVisible(!current);
+    const bool loading = !current && service.state() != QProcess::NotRunning;
+    registryProgress.setVisible(loading);
+    intro.setVisible(!current && !intro.text().isEmpty());
     layout->setStretch(0, current ? 0 : 1);
     layout->setStretch(layout->count()-1, current ? 0 : 1);
     banner.setVisible(!banner.text().isEmpty());
@@ -86,13 +89,13 @@ class VaultShell final : public QWidget {
     create.setText(catalog.vaults.isEmpty() && !catalog.unavailable && !personalUnavailable
                        ? "Create a vault" : "Create another vault");
     const bool creating = current && current->isCreating();
-    create.setVisible(!current || choosing);
+    create.setVisible((!current && ready && !loading) || choosing);
     create.setDefault(!current);
-    refresh.setText(creating ? "Cancel" : "Check for vaults");
-    refresh.setToolTip(creating ? "Cancel vault creation" : "Search again for local MyPass vaults");
+    refresh.setText(creating || choosing ? "Cancel" : "Check for vaults");
+    refresh.setToolTip(choosing ? "Keep the current vault" : creating ? "Cancel vault creation" : "Search again for local MyPass vaults");
     create.setEnabled(change);
     refresh.setEnabled(service.state() == QProcess::NotRunning && (!current || current->canSwitch()));
-    refresh.setVisible(!current || (creating && current->canSwitch() &&
+    refresh.setVisible((!current && !loading) || choosing || (creating && current->canSwitch() &&
                         (!catalog.vaults.isEmpty() || catalog.unavailable)));
     options.setVisible(!current || (current->canSwitch() &&
                        (choosing || catalog.vaults.size()>1 || (creating && !catalog.vaults.isEmpty()) || catalog.unavailable)));
@@ -239,6 +242,12 @@ public:
     switchVault.setObjectName("switchVault");
     for (auto *b : {&create, &refresh, &switchVault})
       b->setMinimumHeight(fontMetrics().height()+10);
+    registryProgress.setObjectName("vaultRegistryProgress");
+    registryProgress.setAccessibleName("Checking local vaults");
+    registryProgress.setRange(0,0);
+    registryProgress.setTextVisible(false);
+    registryProgress.setFixedHeight(3);
+    bar->addWidget(&registryProgress);
     bar->addWidget(&selector);
     for (auto *button : {&switchVault, &create, &refresh})
       bar->addWidget(button, 0, Qt::AlignHCenter);
@@ -280,9 +289,19 @@ public:
       }
       controls();
     });
-    connect(&switchVault, &QPushButton::clicked, this, [this] { choosing = true; controls(); });
+    connect(&switchVault, &QPushButton::clicked, this, [this] {
+      choosing = true;
+      controls();
+      selector.setFocus(Qt::OtherFocusReason);
+    });
     connect(&create, &QPushButton::clicked, this, [this] { startCreate(); });
     connect(&refresh, &QPushButton::clicked, this, [this] {
+      if (choosing && current) {
+        choosing = false;
+        controls();
+        switchVault.setFocus(Qt::OtherFocusReason);
+        return;
+      }
       if (current && current->isCreating() && current->canSwitch()) discard();
       invoke({"list"});
     });

@@ -91,7 +91,10 @@ inline bool onboardingTest(const QString &root) {
   QByteArray second;
   {
     VaultShell shell; shell.resize(900,520); shell.show();
+    auto *loading=shell.findChild<QProgressBar*>("vaultRegistryProgress");
+    ONBOARD_CHECK(loading && loading->isVisible() && !shell.fixtureWindow());
     ONBOARD_CHECK(wait([&]{return shell.fixtureReady();}));
+    ONBOARD_CHECK(!loading->isVisible());
     ONBOARD_CHECK(shell.fixtureCatalogState().vaults.isEmpty() && shell.fixtureWindow());
     ONBOARD_CHECK(!shell.findChild<QComboBox *>("vaultSelector")->isVisible());
     ONBOARD_CHECK(!shell.findChild<QPushButton *>("createVault")->isVisible());
@@ -291,6 +294,15 @@ inline bool onboardingTest(const QString &root) {
     auto *create = shell.findChild<QPushButton *>("createVault");
     auto *previous = shell.fixtureWindow();
     ONBOARD_CHECK(status && !status->isVisible() && create && switcher);
+    auto *cancel=shell.findChild<QPushButton *>("openExistingVault");
+    auto *picker=shell.findChild<QComboBox *>("vaultSelector");
+    QApplication::setActiveWindow(&shell);
+    switcher->click();
+    ONBOARD_CHECK(picker && picker->isVisible() && picker->hasFocus());
+    ONBOARD_CHECK(cancel && cancel->isVisible() && cancel->text()=="Cancel");
+    cancel->click();
+    ONBOARD_CHECK(!picker->isVisible() && switcher->hasFocus());
+    ONBOARD_CHECK(shell.fixtureWindow()==previous && shell.fixtureSlot()==second && shell.fixtureReady());
     switcher->click();
     ONBOARD_CHECK(create->isVisible() && create->isEnabled());
     ONBOARD_CHECK(qputenv("XDG_DATA_HOME", "synthetic-relative-invalid-vault-root"));
