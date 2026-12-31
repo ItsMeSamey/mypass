@@ -20,6 +20,20 @@ class VaultSearchTest {
         assertEquals(3, SearchText("chbs", true).rank("cbhs"))
     }
 
+    @Test fun bestRankAcrossOriginsAndEmptyFields() {
+        val row = VaultSearch("Title", "Straße", "example.com.au\nexample.com", login = true)
+        val query = SearchText("example.com", true)
+        assertEquals(0, row.rank(SearchBy.SITE, query))
+        assertEquals(0, row.rank(SearchBy.ALL, query))
+        assertEquals(0, row.rank(SearchBy.USER, SearchText("STRASSE", false)))
+        assertEquals(1, row.rank(SearchBy.USER, SearchText("stra", false)))
+        val empty = SearchText("", true)
+        val note = VaultSearch("Recipe")
+        assertEquals(0, note.rank(SearchBy.ALL, empty))
+        assertEquals(4, note.rank(SearchBy.USER, empty))
+        assertEquals(1, row.rank(SearchBy.USER, empty))
+    }
+
     @Test fun searchesMetadataAndGroupsByPublicSuffix() {
         val login = VaultSearch("Work", "Alice", "https://mail.Example.co.uk:8443/path?token=hidden")
         val imported = VaultSearch("Personal", "Bob", "drive.example.co.uk")

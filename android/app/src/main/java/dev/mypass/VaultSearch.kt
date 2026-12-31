@@ -8,21 +8,32 @@ internal enum class SearchBy(val label: String) { ALL("All"), SITE("Site"), DOMA
 internal fun foldSearch(value: String) = value.uppercase(Locale.ROOT).lowercase(Locale.ROOT)
 
 internal class VaultSearch(val name: String, val user: String = "", origin: String = "", login: Boolean = false) {
-    private val urls = origin.lineSequence().mapNotNull { raw ->
-        val value = raw.trim()
-        if (value.isEmpty()) null else (if ("://" in value) value else "https://$value")
-            .toHttpUrlOrNull()?.takeIf { it.username.isEmpty() && it.password.isEmpty() }
-    }.toList()
-    private val sites = urls.map { it.host.trimEnd('.') }.filter { it.isNotEmpty() }.distinct()
-    private val domains = urls.map { it.topPrivateDomain() ?: it.host }.map { it.trimEnd('.') }.filter { it.isNotEmpty() }.distinct()
-    val site = sites.firstOrNull().orEmpty()
-    private val domain = domains.firstOrNull().orEmpty()
-    val label = if (login) site.ifEmpty { user.ifEmpty { "Login" } } else name
-    private val siteKeys = sites.map(::foldSearch)
-    private val domainKeys = domains.map(::foldSearch)
-    private val userKey = foldSearch(user)
-    private val allKeys = (siteKeys + domainKeys + listOf(userKey, foldSearch(label)) +
-        if (!login || site.isEmpty()) listOf(foldSearch(name)) else emptyList()).distinct()
+    val site: String
+    private val domain: String
+    val label: String
+    private val siteKeys: List<String>
+    private val domainKeys: List<String>
+    private val userKey: String
+    private val allKeys: List<String>
+
+    init {
+        // Keep parsed URLs and their paths and queries out of the retained search index.
+        val urls = origin.lineSequence().mapNotNull { raw ->
+            val value = raw.trim()
+            if (value.isEmpty()) null else (if ("://" in value) value else "https://$value")
+                .toHttpUrlOrNull()?.takeIf { it.username.isEmpty() && it.password.isEmpty() }
+        }.toList()
+        val sites = urls.map { it.host.trimEnd('.') }.filter { it.isNotEmpty() }.distinct()
+        val domains = urls.map { it.topPrivateDomain() ?: it.host }.map { it.trimEnd('.') }.filter { it.isNotEmpty() }.distinct()
+        site = sites.firstOrNull().orEmpty()
+        domain = domains.firstOrNull().orEmpty()
+        label = if (login) site.ifEmpty { user.ifEmpty { "Login" } } else name
+        siteKeys = sites.map(::foldSearch)
+        domainKeys = domains.map(::foldSearch)
+        userKey = foldSearch(user)
+        allKeys = (siteKeys + domainKeys + listOf(userKey, foldSearch(label)) +
+            if (!login || site.isEmpty()) listOf(foldSearch(name)) else emptyList()).distinct()
+    }
 
     fun group(by: SearchBy) = when (by) {
         SearchBy.ALL -> label
@@ -36,10 +47,16 @@ internal class VaultSearch(val name: String, val user: String = "", origin: Stri
             SearchBy.ALL -> allKeys
             SearchBy.SITE -> siteKeys
             SearchBy.DOMAIN -> domainKeys
-            SearchBy.USER -> listOf(userKey)
+            SearchBy.USER -> return if (userKey.isEmpty()) 4 else query.rankFolded(userKey)
         }
-        return keys.asSequence().filter { it.isNotEmpty() || by == SearchBy.ALL }
-            .minOfOrNull(query::rankFolded) ?: 4
+        // Site and domain keys are nonempty by construction. ALL permits empty keys.
+        var best = 4
+        for (index in keys.indices) {
+            val score = query.rankFolded(keys[index])
+            if (score == 0) return 0
+            if (score < best) best = score
+        }
+        return best
     }
 
     fun matches(by: SearchBy, query: String, fuzzy: Boolean = false) = rank(by, SearchText(query, fuzzy)) < 4
