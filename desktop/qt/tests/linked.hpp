@@ -840,6 +840,14 @@ inline bool uiTest(Window &w) {
   clipboard->setText("untouched",QClipboard::Clipboard);
   button("copyPassword")->click();
   CHECK(tree->isEnabled() && category->isEnabled());
+  // The pending read must not swallow keyboard navigation or leak its result.
+  tree->setFocus();
+  QKeyEvent findKey(QEvent::KeyPress,Qt::Key_F,Qt::ControlModifier);
+  QApplication::sendEvent(tree,&findKey);
+  CHECK(search->isVisible() && search->hasFocus());
+  QKeyEvent escapeKey(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+  QApplication::sendEvent(search,&escapeKey);
+  CHECK(!search->isVisible() && tree->hasFocus());
   tree->setCurrentItem(find(second));
   CHECK(wait() && clipboard->text(QClipboard::Clipboard)=="untouched");
   CHECK(tree->selectionMode()==QAbstractItemView::ExtendedSelection);

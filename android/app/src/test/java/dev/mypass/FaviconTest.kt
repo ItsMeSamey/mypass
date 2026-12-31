@@ -224,6 +224,28 @@ class FaviconTest {
         } finally { staged.delete(); destination.delete(); dir.delete() }
     }
 
+    @Test fun unchangedRevalidationKeepsFileAndFreshReadsSkipDownload() {
+        val app = RuntimeEnvironment.getApplication()
+        val host = "unchanged.example.org"
+        val icon = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+        var calls = 0
+        fun load() = Favicon.load(app, host) { calls++; icon }
+        load()
+        val file = File(app.cacheDir, "site-icons").listFiles()!!.single()
+        val stale = System.currentTimeMillis() - 8L * 86400000
+        assertTrue(file.setLastModified(stale))
+        val path = file.toPath()
+        val inode = java.nio.file.Files.getAttribute(path, "unix:ino")
+        assertEquals(Color.BLUE, load().bitmap!!.getPixel(0,0))
+        assertEquals(inode, java.nio.file.Files.getAttribute(path, "unix:ino"))
+        val renewed = file.lastModified()
+        assertTrue(renewed > stale)
+        repeat(10) { load() }
+        assertEquals(2, calls)
+        assertEquals(renewed, file.lastModified())
+        assertEquals(inode, java.nio.file.Files.getAttribute(path, "unix:ino"))
+    }
+
     @Test fun existingPngCacheSurvivesTransientFailures() {
         val app = RuntimeEnvironment.getApplication()
         val host = "cache.example.org"

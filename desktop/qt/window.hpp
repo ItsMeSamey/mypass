@@ -5129,7 +5129,7 @@ private:
       if (on) search.setFocus();
       else {
         search.setText({});
-        if (active && !busy) tree.setFocus();
+        if (active && tree.isEnabled()) tree.setFocus();
       }
     });
     auto closeSearch=new QShortcut(QKeySequence(Qt::Key_Escape),&search);
@@ -5137,7 +5137,7 @@ private:
     connect(closeSearch,&QShortcut::activated,this,[this]{ findButton->setChecked(false); });
     auto find = new QShortcut(QKeySequence::Find, this);
     connect(find, &QShortcut::activated, this, [this] {
-      if (!active || busy || editor || rows.isEmpty() || recovering() || failed || stop) return;
+      if (!active || !findButton->isEnabled() || editor || rows.isEmpty() || recovering() || failed || stop) return;
       compactDetail=false;
       findButton->setChecked(true);
       adapt();

@@ -64,7 +64,7 @@ class FillApproval : Activity() {
             filterTouchesWhenObscured = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_ACTION_DONE
             setSingleLine()
         }
         master = field
@@ -114,9 +114,17 @@ class FillApproval : Activity() {
                 }
             }
         }
-        ui.action("Unlock") {
-            if (!biometric.prompting) submit(CharArray(field.length()) { field.text[it] })
+        fun unlock() {
+            if (!busy && !biometric.prompting && master === field && hasWindowFocus())
+                submit(CharArray(field.length()) { field.text[it] })
         }
+        field.setOnEditorActionListener { _, action, event ->
+            val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER
+            if (action != EditorInfo.IME_ACTION_DONE && !enter) return@setOnEditorActionListener false
+            if (event == null || event.action == KeyEvent.ACTION_UP) unlock()
+            true
+        }
+        ui.action("Unlock") { unlock() }
         if (!error && biometric.enabled && biometric.available) field.post {
             if (valid(g) && master === field) biometric.authenticate({
                 !isFinishing && !isDestroyed && master === field && GrantSlot.active(g)

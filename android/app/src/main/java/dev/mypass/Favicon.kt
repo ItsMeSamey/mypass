@@ -353,20 +353,21 @@ internal object Favicon {
         return original.resolve("/favicon.png")?.let(::icon)
     }
 
-    private class Cached(val file: File, val entry: Entry)
+    private class Cached(val file: File, val entry: Entry, val modified: Long)
     private fun readCache(context: Context, host: String): Cached {
         val directory = File(context.cacheDir, "site-icons")
         val hash = MessageDigest.getInstance("SHA-256").digest(host.toByteArray())
             .toHexString()
         val file = File(directory, hash)
-        val age = System.currentTimeMillis() - file.lastModified()
+        val modified = file.lastModified()
+        val age = System.currentTimeMillis() - modified
         val cached = if (age in 0 until WEEK * 4 && file.length() in 1L..LIMIT.toLong())
             runCatching { file.inputStream().use { decode(it.readNBytes(LIMIT + 1)) } }.getOrNull()
         else null
 
         // Invalid cache data is an ordinary miss. Do not unlink a pathname
         // which a different visible generation might have just replaced.
-        return Cached(file, Entry(cached, if (cached == null) 0 else SystemClock.elapsedRealtime() + WEEK - age))
+        return Cached(file, Entry(cached, if (cached == null) 0 else SystemClock.elapsedRealtime() + WEEK - age), modified)
     }
 
     internal fun load(context: Context, host: String, download: (String) -> Bitmap?): Entry {
@@ -403,6 +404,15 @@ internal object Favicon {
         val icon = runCatching { download(host) }.getOrNull()
             ?: return Entry(cached, SystemClock.elapsedRealtime() + RETRY)
         if (!active()) return Entry(cached, 0)
+        // A successful revalidation of identical pixels only needs a new
+        // freshness timestamp. Never replace a newer cache generation here.
+        if (cached != null && cached.sameAs(icon)) {
+            val touch = {
+                file.lastModified() == cacheFile.modified && file.setLastModified(System.currentTimeMillis())
+            }
+            val updated = if (job == null) active() && touch() else job.commit(active, touch)
+            return Entry(cached, SystemClock.elapsedRealtime() + if (updated) WEEK else RETRY)
+        }
         runCatching {
             val staged = stageIcon(file, icon) ?: return@runCatching
             try {

@@ -48,6 +48,44 @@ class ApprovalScreenTest {
         bitmap.recycle()
     }
 
+    @Test @Config(qualifiers = "w320dp-h480dp-night-mdpi")
+    fun narrowFillApprovalScrollsWithoutHidingCancelOrTruncatingIdentity() {
+        org.robolectric.RuntimeEnvironment.setFontScale(1.6f)
+        try {
+            Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+                controller.windowFocusChanged(true)
+                ShadowChoreographer.setPaused(true)
+                ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+                val activity = controller.get()
+                val decor = activity.window.decorView
+                val ui = ApprovalScreen(activity, "Fill this login?") { true }
+                val app = ui.group("Only for this app and signer")
+                val name = "org.example.verylongapplicationname.android"
+                ui.detail(app,"Requesting app",name)
+                ui.detail(app,"Signing certificate","0123456789abcdef".repeat(4).chunked(16).joinToString("\n"))
+                var confirmed = false
+                ui.action("Confirm and fill") { confirmed = true }
+                frames()
+                val identity = decor.tree().filterIsInstance<ParagraphView>().single { it.getText() == name }
+                assertTrue(identity.height > 32)
+                val scroll = ui.page.parent as ScrollView
+                scroll.fullScroll(View.FOCUS_DOWN)
+                frames()
+                render(decor,"narrow-fill")
+                val confirm = decor.tree().filterIsInstance<NativeMaterialButtonView>().single()
+                val visible = android.graphics.Rect()
+                assertTrue(confirm.getGlobalVisibleRect(visible))
+                assertEquals(confirm.height,visible.height())
+                assertTrue(confirm.height >= 48)
+                assertTrue(decor.tree().single { it.tooltipText == "Cancel" }.isShown)
+                assertFalse(confirmed)
+                assertTrue(confirm.performClick())
+                assertTrue(confirmed)
+                ui.clear()
+            }
+        } finally { org.robolectric.RuntimeEnvironment.setFontScale(1f) }
+    }
+
     @Test fun choicesStayBelowOnePinnedHeaderAndRequireLiveConsent() {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             controller.windowFocusChanged(true)
