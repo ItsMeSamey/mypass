@@ -8,25 +8,21 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
-import javax.crypto.spec.GCMParameterSpec
 
-/** One resident credential per native signer, package and RP. No export or backup. */
-internal class DeviceKey(context: Context, private val options: Options, client: NativeClient) : AutoCloseable {
-    private val scope = options.scope(client)
+internal class DeviceKey(context: Context, private val options: Options, client: NativeClient,
+                         saved: SavedKey? = null) : AutoCloseable {
+    private val base = options.scope(client)
+    private val scope = saved?.slot ?: "$base.${java.util.UUID.randomUUID()}"
     private val prefs = context.getSharedPreferences("passkeys",Context.MODE_PRIVATE)
     private val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private val item = if (options.create) {
-        check(!prefs.contains(scope))
+        require(saved == null)
+        val existing = SavedKey.load(context,options,client)
+        require(existing.size < 64 && existing.none { it.record.id in options.ids })
         Record(ByteArray(32).also { SecureRandom().nextBytes(it) }.encode(),requireNotNull(options.handle))
     } else {
-        val packed = requireNotNull(prefs.getString(scope,null)).decode(29..256)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE,store.getKey(scope,null),GCMParameterSpec(128,packed,0,12))
-        cipher.updateAAD(scope.toByteArray())
-        val data = cipher.doFinal(packed,12,packed.size - 12)
-        require(data.size in 33..96)
-        Record(data.copyOfRange(0,32).encode(),data.copyOfRange(32,data.size).encode())
-            .also { require(it.accepts(options)) }
+        require(scope == base || scope.startsWith("$base."))
+        requireNotNull(saved).record.also { require(it.accepts(options)) }
     }
     private val alias = "$scope.${item.id}"
     private val ceremony = Ceremony(options,client,item)
@@ -82,12 +78,17 @@ internal class DeviceKey(context: Context, private val options: Options, client:
         cipher.init(Cipher.ENCRYPT_MODE,seal)
         cipher.updateAAD(scope.toByteArray())
         check(cipher.iv.size == 12)
-        val record = cipher.iv + cipher.doFinal(item.id.decode(32..32)+item.handle.decode(1..64))
+        val handle = item.handle.decode(1..64)
+        val plain = item.id.decode(32..32) + handle.size.toByte() + handle + options.account.orEmpty().toByteArray()
+        val record = try { cipher.iv + cipher.doFinal(plain) } finally { plain.fill(0); handle.fill(0) }
         check(prefs.edit().putString(scope,record.encode()).commit())
         temporary = false
     }
     @Synchronized override fun close() {
-        if (temporary) runCatching { store.deleteEntry(alias) }
+        if (temporary) {
+            runCatching { store.deleteEntry(alias) }
+            runCatching { store.deleteEntry(scope) }
+        }
         temporary = false
     }
 }

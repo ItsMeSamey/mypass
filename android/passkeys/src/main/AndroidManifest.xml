@@ -1,6 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
+    <queries><package android:name="com.android.chrome"/></queries>
     <application>
         <service android:name=".NativePasskeys" android:exported="true"
             android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE">
@@ -10,6 +11,6 @@
             <meta-data android:name="android.credentials.provider" android:resource="@xml/native_passkeys"/>
         </service>
         <activity android:name=".PasskeyApproval" android:exported="false"
-            android:excludeFromRecents="true"/>
+           />
     </application>
 </manifest>

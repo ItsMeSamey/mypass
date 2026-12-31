@@ -34,7 +34,7 @@ class EntryTest {
         "user":{"id":"dGVzdA","name":"fixture","displayName":"Fixture"},
         "pubKeyCredParams":[{"type":"public-key","alg":-7}]}"""
 
-    @Test fun frameworkEntryIsGenericAndRejectsDelegatedHash() {
+    @Test fun frameworkEntryIsGenericAndRejectsMalformedCandidateHash() {
         val service = Robolectric.buildService(NativePasskeys::class.java).create()
         try {
             val provider = service.get()
@@ -43,20 +43,61 @@ class EntryTest {
             val receiver = object : OutcomeReceiver<BeginCreateCredentialResponse,CreateCredentialException> {
                 override fun onResult(result: BeginCreateCredentialResponse) {
                     val entry = result.createEntries.single()
-                    assertEquals("MyPass on this device",entry.accountName)
+                    assertEquals("My Pass",entry.accountName)
                     assertFalse(entry.isAutoSelectAllowed)
                     offers++
                 }
                 override fun onError(error: CreateCredentialException) { rejected++ }
             }
-            for (hash in listOf(null,ByteArray(32))) {
+            for (hash in listOf(null,ByteArray(32),ByteArray(31))) {
                 val request = BeginCreatePublicKeyCredentialRequest(options,null,Bundle(),hash)
                 provider.onBeginCreateCredentialRequest(request,CancellationSignal(),receiver)
                 provider.onBeginCreateCredentialRequest(request,CancellationSignal().apply { cancel() },receiver)
             }
-            assertEquals(1,offers)
+            assertEquals(2,offers)
             assertEquals(1,rejected)
         } finally { service.destroy() }
+    }
+
+    @Test fun delegatedOriginRequiresChromeReleaseAndCannotFallBackToNative() {
+        val input = Options.parse(options,true)
+        val signing = SigningInfo().also { shadowOf(it).setSignatures(arrayOf(Signature(byteArrayOf(1,2,3)))) }
+        for (pkg in listOf("com.android.chrome","org.example.app")) {
+            val origin = CallingAppInfo(pkg,signing,"https://example.org")
+            assertTrue(runCatching { origin.checkedClient(input,ByteArray(32)) }.isFailure)
+            assertTrue(runCatching { origin.checkedClient(input,null) }.isFailure)
+            val direct = CallingAppInfo(pkg,signing,null)
+            assertTrue(runCatching { direct.checkedClient(input,ByteArray(32)) }.isFailure)
+            assertNull(direct.checkedClient(input,null).web)
+        }
+    }
+
+    @Test fun mixedPasswordAndPasskeyRequestOffersOneGenericEntryForVault() {
+        val service = Robolectric.buildService(NativePasskeys::class.java).create()
+        val app = RuntimeEnvironment.getApplication()
+        val vault = java.io.File(app.noBackupFilesDir,"personal.mypass")
+        check(vault.createNewFile())
+        try {
+            val options = """{"rpId":"example.org","challenge":"QW5kcm9pZFRlc3RGaXh0dXJl"}"""
+            val passkey = BeginGetPublicKeyCredentialOption(Bundle(),"fixture",options)
+            val password = androidx.credentials.provider.BeginGetPasswordOption(emptySet(),Bundle(),"other")
+            var count = -1
+            val callback = object : OutcomeReceiver<BeginGetCredentialResponse,GetCredentialException> {
+                override fun onResult(result: BeginGetCredentialResponse) { count = result.credentialEntries.size }
+                override fun onError(error: GetCredentialException) { fail("Unexpected error") }
+            }
+            val provider = service.get()
+            provider.onBeginGetCredentialRequest(BeginGetCredentialRequest(listOf(password,passkey),null),
+                CancellationSignal(),callback)
+            assertEquals(1,count)
+            provider.onBeginGetCredentialRequest(BeginGetCredentialRequest(listOf(passkey,passkey),null),
+                CancellationSignal(),callback)
+            assertEquals(0,count)
+        } finally {
+            Pending.cancel()
+            vault.delete()
+            service.destroy()
+        }
     }
 
     @Test fun cancellationExpiryAndSupersessionBlockSelection() {

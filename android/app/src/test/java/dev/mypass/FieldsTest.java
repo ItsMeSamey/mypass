@@ -8,6 +8,8 @@ import android.view.*;
 import android.widget.*;
 import android.os.Looper;
 import java.util.*;
+import org.json.JSONObject;
+import smallthingz.ui.text.view.ParagraphView;
 import java.time.Duration;
 import smallthingz.ui.components.NativeStandardIconButtonView;
 import smallthingz.ui.components.NativeTextField;
@@ -17,6 +19,117 @@ import smallthingz.ui.components.NativeSegmentedChoice;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk=35)
 public class FieldsTest {
+    @Test public void unlockHomeRendersEveryCategoryIcon() throws Exception {
+        try (var ctrl = Robolectric.buildActivity(MainActivity.class).setup()) {
+            var activity = ctrl.get();
+            var home = MainActivity.class.getDeclaredMethod("localCategories", String.class, String.class);
+            home.setAccessible(true);
+            home.invoke(activity, "", "");
+            var page = MainActivity.class.getDeclaredField("page");
+            page.setAccessible(true);
+            var container = (LinearLayout)page.get(activity);
+            ListView list = null;
+            for (int i = 0; i < container.getChildCount(); i++)
+                if (container.getChildAt(i) instanceof ListView) list = (ListView)container.getChildAt(i);
+            assertNotNull(list);
+            var adapter = list.getAdapter();
+            assertEquals(12, adapter.getCount());
+            for (int i = 0; i < adapter.getCount(); i++) {
+                var row = (LinearLayout)adapter.getView(i, null, list);
+                assertNotNull(((ImageView)row.getChildAt(0)).getDrawable());
+            }
+        }
+    }
+
+    @Test public void homeSearchIsCollapsedUntilRequested() throws Exception {
+        try (var ctrl = Robolectric.buildActivity(MainActivity.class).setup()) {
+            ctrl.windowFocusChanged(true);
+            var activity = ctrl.get();
+            var home = MainActivity.class.getDeclaredMethod("localCategories", String.class, String.class);
+            home.setAccessible(true);
+            var rows = MainActivity.class.getDeclaredField("currentRows");
+            rows.setAccessible(true);
+            rows.set(activity, List.of(new LoginRow("01","Mail","https://mail.example.org","alice",false,false)));
+            home.invoke(activity, "", "");
+            var busy = MainActivity.class.getDeclaredField("busy");
+            busy.setAccessible(true);
+            busy.setBoolean(activity, false);
+            var root = activity.getWindow().getDecorView();
+            scan(root);
+            var field = fields.get(0);
+            var row = (View) field.getParent();
+            var titles = new ArrayList<ImageView>();
+            collect(root, ImageView.class, titles);
+            var title = titles.stream().filter(v -> "My Pass".equals(v.getContentDescription())).findFirst().orElseThrow();
+            assertSame(title.getParent(), row.getParent());
+            assertEquals(View.VISIBLE, title.getVisibility());
+            assertEquals(View.GONE, row.getVisibility());
+            var tools = new ArrayList<NativeMaterialButtonView>();
+            collect(root, NativeMaterialButtonView.class, tools);
+            var find = tools.stream()
+                .filter(v -> "Search vault".equals(v.getTooltipText())).findFirst().orElseThrow();
+            find.performClick();
+            assertEquals(View.GONE, title.getVisibility());
+            assertEquals(View.VISIBLE, row.getVisibility());
+            var lists = new ArrayList<ListView>();
+            collect(root, ListView.class, lists);
+            var results = lists.get(0).getAdapter();
+            field.setText("ALICE");
+            assertEquals(1, results.getCount());
+            field.setText("example.org");
+            assertEquals(1, results.getCount());
+            field.setText("absent");
+            assertEquals(0, results.getCount());
+            eyes.stream().filter(v -> "Close search".equals(v.getTooltipText())).findFirst().orElseThrow().performClick();
+            assertEquals(View.GONE, row.getVisibility());
+            assertEquals(View.VISIBLE, title.getVisibility());
+            assertEquals("", field.getText().toString());
+            assertEquals(12, results.getCount());
+        }
+    }
+
+    @Test public void importedLoginShowsOrdinaryValuesAndHonorsReprompt() throws Exception {
+        try (var ctrl = Robolectric.buildActivity(MainActivity.class).setup()) {
+            var activity = ctrl.get();
+            var screen = MainActivity.class.getDeclaredMethod("screen", boolean.class, boolean.class, kotlin.jvm.functions.Function0.class);
+            screen.setAccessible(true);
+            var render = MainActivity.class.getDeclaredMethod("importedFields", Object.class, String.class, JSONObject.class);
+            render.setAccessible(true);
+            var preview = new JSONObject("""
+                {"folder":"Personal","passkeys":[{"rp_id":"example.org","username":"passkey-user","display_name":"Display Name"}],"totp":true,"fields":[
+                  {"kind":1,"label":"Notes","value":"ordinary note","concealed":false},
+                  {"kind":2,"label":"Username","value":"alice","concealed":false},
+                  {"kind":3,"label":"Password","value":"never show","concealed":true},
+                  {"kind":4,"label":"Website","value":"https://example.org","concealed":false},
+                  {"kind":5,"label":"Hidden","value":"hidden value","concealed":true}]}
+                """);
+            for (boolean protectedItem : new boolean[]{false, true}) {
+                screen.invoke(activity, false, false, null);
+                render.invoke(activity, new Object(), "01", preview.put("reprompt", protectedItem));
+                var root = activity.getWindow().getDecorView();
+                var paragraphs = new ArrayList<ParagraphView>();
+                collect(root, ParagraphView.class, paragraphs);
+                var values = paragraphs.stream().map(ParagraphView::getText).toList();
+                assertFalse(values.contains("never show"));
+                assertFalse(values.contains("hidden value"));
+                assertTrue(values.contains("Personal"));
+                for (var value : List.of("alice", "ordinary note", "https://example.org", "passkey-user", "Display Name"))
+                    assertEquals(!protectedItem, values.contains(value));
+                assertTrue(values.indexOf("Login details") < values.indexOf("Passkeys"));
+                assertTrue(values.indexOf("Passkeys") < values.indexOf("Verification code"));
+                assertTrue(values.indexOf("Verification code") < values.indexOf("Website"));
+                eyes.clear();
+                scan(root);
+                var actions = eyes.stream().map(View::getContentDescription).toList();
+                assertTrue(actions.contains("Copy Username"));
+                assertTrue(actions.contains("Show password"));
+                assertTrue(actions.contains("Show Hidden"));
+                assertEquals(protectedItem, actions.contains("Show Username"));
+                assertEquals(protectedItem, actions.contains("Show Notes"));
+            }
+        }
+    }
+
     List<EditText> fields = new ArrayList<>();
     List<View> eyes = new ArrayList<>();
     private void scan(View v) {
@@ -69,7 +182,11 @@ public class FieldsTest {
             }
             assertEquals(2,fields.size());
             var icon=(android.graphics.drawable.AdaptiveIconDrawable)a.getApplicationInfo().loadIcon(a.getPackageManager());
-            assertNotNull(icon.getMonochrome());
+            assertNull(icon.getMonochrome());
+            assertNotNull(icon.getForeground());
+            var info=a.getPackageManager().getActivityInfo(a.getComponentName(),0);
+            assertEquals(0,info.flags & (android.content.pm.ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS |
+                android.content.pm.ActivityInfo.FLAG_NO_HISTORY | android.content.pm.ActivityInfo.FLAG_AUTO_REMOVE_FROM_RECENTS));
             var color = new android.util.TypedValue();
             assertTrue(a.getTheme().resolveAttribute(android.R.attr.colorAccent, color, true));
             assertEquals(a.getColor(android.R.color.system_primary_light),color.data);
@@ -185,49 +302,163 @@ public class FieldsTest {
             unlocked.setAccessible(true);
             unlocked.setBoolean(a,true);
             settings.invoke(a,back);
-            for(int i=0;i<100&&switches(decor)<3;i++){Thread.sleep(10);clock.idle();}
-            assertEquals(3,switches(decor));
+            for(int i=0;i<100&&switches(decor)<5;i++){Thread.sleep(10);clock.idle();}
+            assertEquals(5,switches(decor));
             capture(a,"settings");
-            var rows=MainActivity.class.getDeclaredMethod("showRows",List.class,boolean.class,String.class,boolean.class);
+            var categories=MainActivity.class.getDeclaredMethod("localCategories",String.class,String.class);
+            categories.setAccessible(true);
+            categories.invoke(a,"","");
+            capture(a,"home");
+            var homeActions=new ArrayList<NativeMaterialButtonView>();
+            collect(decor,NativeMaterialButtonView.class,homeActions);
+            assertEquals(1,homeActions.stream().filter(v->"Lock".equals(v.getContentDescription())).count());
+            assertTrue(homeActions.stream().anyMatch(v->"New item".equals(v.getContentDescription())));
+            assertFalse(homeActions.stream().anyMatch(v->"Group by".equals(v.getContentDescription())));
+            var mark = a.getDrawable(R.drawable.mypass_mark);
+            var bitmap = android.graphics.Bitmap.createBitmap(108,108,android.graphics.Bitmap.Config.ARGB_8888);
+            mark.setBounds(0,0,108,108);
+            mark.draw(new android.graphics.Canvas(bitmap));
+            assertEquals(a.getColor(android.R.color.system_accent1_300), bitmap.getPixel(32,52));
+            assertEquals(a.getColor(android.R.color.system_neutral1_50), bitmap.getPixel(48,52));
+            assertNotEquals(bitmap.getPixel(32,52),bitmap.getPixel(48,52));
+            var add = MainActivity.class.getDeclaredMethod("newBarcode", NoteRow.class, String.class, String.class);
+            add.setAccessible(true);
+            add.invoke(a, null, "", "");
+            capture(a,"barcode-add");
+            add.invoke(a, new NoteRow("fixture","Barcode: Example market",false,false,false),
+                "EAN_13\n4006381333931", "Example market");
+            capture(a,"barcode-edit");
+            var selectors = new ArrayList<NativeSegmentedChoice>();
+            collect(decor,NativeSegmentedChoice.class,selectors);
+            assertTrue(selectors.isEmpty());
+            var editFields = new ArrayList<EditText>();
+            collect(decor, EditText.class, editFields);
+            assertEquals(2, editFields.size());
+            assertEquals("4006381333931",editFields.get(1).getText().toString());
+            var review = MainActivity.class.getDeclaredMethod("reviewBarcodes",List.class,Map.class,int.class);
+            review.setAccessible(true);
+            review.invoke(a,List.of("EAN_13\n4006381333931", "CODE_128\nTest 12"),Map.of(),2);
+            var inputs = new ArrayList<EditText>();
+            collect(decor, EditText.class, inputs);
+            assertEquals(2, inputs.size());
+            inputs.get(0).setText("Example market");
+            for(int i=0;i<12;i++){Thread.sleep(15);clock.idle();}
+            capture(a,"barcode-review");
+            categories.invoke(a,"Logins","");
+            capture(a,"login-folder");
+            var rows=MainActivity.class.getDeclaredField("currentRows");
             rows.setAccessible(true);
-            rows.invoke(a,List.of(),false,"",false);
-            capture(a,"empty");
             var login=new LoginRow("01","Mail","https://mail.example.org","alex@example.org",false,false);
-            rows.invoke(a,List.of(login,
+            rows.set(a,List.of(login,
                 new LoginRow("02","Calendar","https://example.org","alex@example.org",false,false),
                 new LoginRow("03","Studio","https://example.net","work",false,false),
-                new LoginRow("04","Library","https://library.example.org","",false,false)),false,"",false);
+                new LoginRow("04","Library","https://library.example.org","",false,false)));
+            categories.invoke(a,"Logins","");
             capture(a,"list");
-            fields.clear();
-            scan(a.getWindow().getDecorView());
-            var search=fields.get(0); search.setText("mail");
-            var update=MainActivity.class.getDeclaredField("updateList");
-            update.setAccessible(true);
-            @SuppressWarnings("unchecked")
-            var refresh=(kotlin.jvm.functions.Function1<List<LoginRow>,kotlin.Unit>)update.get(a);
-            refresh.invoke(List.of());
-            assertTrue(search.isAttachedToWindow());
-            assertEquals("mail", search.getText().toString());
-            refresh.invoke(List.of(login));
+            fields.clear(); eyes.clear(); scan(decor);
+            var grouping=eyes.stream().filter(v->"Group by".equals(v.getTooltipText())).findFirst().orElseThrow();
+            assertTrue(grouping.isShown());
+            var lists=new ArrayList<ListView>();
+            collect(decor,ListView.class,lists);
+            var list=lists.get(0);
+            assertEquals(4,list.getAdapter().getCount());
+            var first=(ViewGroup)list.getAdapter().getView(0,null,list);
+            assertTrue(first.getChildAt(0).performLongClick());
+            assertFalse(grouping.isShown());
+            capture(a,"selection");
+            eyes.clear(); scan(decor);
+            eyes.stream().filter(v->"Cancel selection".equals(v.getTooltipText())).findFirst().orElseThrow().performClick();
+            assertTrue(grouping.isShown());
+            var search=fields.get(0);
+            eyes.stream().filter(v->"Search logins".equals(v.getTooltipText())).findFirst().orElseThrow().performClick();
+            assertFalse(grouping.isShown());
+            assertTrue(search.isShown());
+            search.setText("mail");
+            assertEquals(1,list.getAdapter().getCount());
+            capture(a,"search");
             var detail=MainActivity.class.getDeclaredMethod("detail",LoginRow.class,kotlin.jvm.functions.Function0.class);
             detail.setAccessible(true);
             detail.invoke(a,login,(kotlin.jvm.functions.Function0<kotlin.Unit>)(()->kotlin.Unit.INSTANCE));
             capture(a,"detail");
+            eyes.clear();
+            scan(decor);
+            var entryActions = eyes.stream().map(View::getContentDescription).toList();
+            assertFalse(entryActions.contains("Lock"));
+            assertTrue(entryActions.contains("Archive"));
+            var archiveButton=eyes.stream().filter(v->"Archive".equals(v.getContentDescription())).findFirst().orElseThrow();
+            var trashButton=eyes.stream().filter(v->"Move to Trash".equals(v.getContentDescription())).findFirst().orElseThrow();
+            assertSame(((View)trashButton.getParent()).getParent(),((View)archiveButton.getParent()).getParent());
             var edit=MainActivity.class.getDeclaredMethod("edit",LoginRow.class,kotlin.jvm.functions.Function0.class);
             edit.setAccessible(true);
             edit.invoke(a,null,back);
             capture(a,"edit");
-            var codes=MainActivity.class.getDeclaredMethod("showCodes",List.class,boolean.class);
-            codes.setAccessible(true);
+            edit.invoke(a,login,back);
+            capture(a,"login-edit");
+            var form=MainActivity.class.getDeclaredMethod("importedEditor",String.class,JSONObject.class,boolean.class,
+                kotlin.jvm.functions.Function0.class,kotlin.jvm.functions.Function0.class,AuthenticatorTransfer.Account.class);
+            form.setAccessible(true);
+            var prepared=new JSONObject("""
+                {"grant":"AAAAAAAAAAAAAAAAAAAAAA","editors":[
+                {"selector":{"type":"title"},"view":{"label":"Title","present":true,"concealed":false,"value":"Mail"}},
+                {"selector":{"type":"field","kind":2,"index":0},"view":{"label":"Username","present":true,"concealed":false,"value":"alex@example.org"}},
+                {"selector":{"type":"field","kind":3,"index":0},"view":{"label":"Password","present":true,"concealed":true}},
+                {"selector":{"type":"totp"},"view":{"label":"Authenticator setup key","present":false,"concealed":true}},
+                {"selector":{"type":"website","index":0},"view":{"label":"Website","present":true,"concealed":false,"value":"https://mail.example.org","default_match":0}},
+                {"selector":{"type":"website","index":1},"view":{"label":"Website","present":false,"concealed":false,"default_match":0}},
+                {"selector":{"type":"field","kind":1,"index":0},"view":{"label":"Notes","present":true,"concealed":false,"value":"Example note"}},
+                {"selector":{"type":"custom","index":0},"view":{"label":"Custom field","present":false,"concealed":false}},
+                {"selector":{"type":"favorite"},"view":{"label":"Favorite","present":true,"concealed":false,"flag":true}}
+                ]}
+                """);
+            form.invoke(a,"a".repeat(64),prepared,false,back,back,null);
+            capture(a,"imported-edit");
+            fields.clear();eyes.clear();scan(decor);
+            var values=fields.stream().map(v->v.getText().toString()).toList();
+            assertTrue(values.containsAll(List.of("Mail","alex@example.org","https://mail.example.org","Example note")));
+            var editTools=eyes.stream().map(View::getContentDescription).toList();
+            assertTrue(editTools.contains("Set up authenticator"));
+            assertTrue(editTools.contains("Save"));
+            assertFalse(editTools.contains("Undo last edit"));
+            assertFalse(editTools.contains("Lock"));
+            var itemEdit=MainActivity.class.getDeclaredMethod("editLocalItem",LocalKind.class,LocalRow.class,
+                LocalEditFields.class,kotlin.jvm.functions.Function0.class);
+            itemEdit.setAccessible(true);
+            var holder="Avery".toCharArray();
+            itemEdit.invoke(a,LocalKind.Card,new LocalRow("fixture",LocalKind.Card,"Travel",false,false),
+                new LocalEditFields.Card(holder,4,2031,"4242",true),back);
+            capture(a,"card-edit");
+            fields.clear();eyes.clear();scan(decor);
+            assertEquals(List.of("Travel","Avery","","4","2031",""),fields.stream().map(v->v.getText().toString()).toList());
+            assertArrayEquals(new char[holder.length],holder);
+            assertTrue(eyes.stream().anyMatch(v->"Save".equals(v.getContentDescription())));
+            assertFalse(eyes.stream().anyMatch(v->"Lock".equals(v.getContentDescription())));
+            var name="Avery".toCharArray();
+            var address="10 Example St".toCharArray();
+            itemEdit.invoke(a,LocalKind.Identity,new LocalRow("fixture",LocalKind.Identity,"Personal",false,false),
+                new LocalEditFields.Identity(name,"a@example.org".toCharArray(),"5550100".toCharArray(),address),back);
+            capture(a,"identity-edit");
+            fields.clear();eyes.clear();scan(decor);
+            assertArrayEquals(new char[name.length],name);
+            assertArrayEquals(new char[address.length],address);
+            assertEquals(List.of("Personal","Avery","a@example.org","5550100","10 Example St"),
+                fields.stream().map(v->v.getText().toString()).toList());
+            assertTrue(eyes.stream().anyMatch(v->"Save".equals(v.getContentDescription())));
+            assertFalse(eyes.stream().anyMatch(v->"Lock".equals(v.getContentDescription())));
+            var noteEdit=MainActivity.class.getDeclaredMethod("noteEditor",NoteKind.class,NoteRow.class,char[].class);
+            noteEdit.setAccessible(true);
+            noteEdit.invoke(a,NoteKind.Note,new NoteRow("fixture","Trip",false,false,false),"Flight details\nGate 11".toCharArray());
+            capture(a,"note-edit");
+            fields.clear();eyes.clear();scan(decor);
+            assertEquals(List.of("Trip","Flight details\nGate 11"),fields.stream().map(v->v.getText().toString()).toList());
+            assertTrue(eyes.stream().anyMatch(v->"Save".equals(v.getContentDescription())));
+            assertFalse(eyes.stream().anyMatch(v->"Lock".equals(v.getContentDescription())));
             var entry=new Authenticator("1","Example","Example","alex@example.org",false,false);
-            codes.invoke(a,List.of(entry),false);
-            capture(a,"codes");
             var code=MainActivity.class.getDeclaredMethod("codeDetail",Authenticator.class,kotlin.jvm.functions.Function0.class);
             code.setAccessible(true);
             code.invoke(a,entry,back);
             eyes.clear();
             scan(decor);
-            assertTrue(eyes.stream().anyMatch(b->"Show code".equals(b.getContentDescription())));
+            assertFalse(eyes.stream().anyMatch(b->"Show code".equals(b.getContentDescription())));
             assertTrue(eyes.stream().anyMatch(b->"Copy code".equals(b.getContentDescription())));
             code.invoke(a,new Authenticator("2","Example","Example","alex@example.org",true,false),back);
             eyes.clear();
@@ -237,7 +468,7 @@ public class FieldsTest {
             enroll.setAccessible(true);
             enroll.invoke(a);
             capture(a,"enroll");
-            fields.clear();
+            fields.clear();eyes.clear();
             scan(decor);
             assertEquals(4, fields.size());
             assertEquals(3L, fields.stream().filter(View::isShown).count());
@@ -249,7 +480,7 @@ public class FieldsTest {
             var choices=new ArrayList<NativeSegmentedChoice>();
             collect(decor,NativeMaterialButtonView.class,buttons);
             collect(decor,NativeSegmentedChoice.class,choices);
-            var advanced=buttons.stream().filter(b->"Collapsed".equals(String.valueOf(b.getStateDescription())))
+            var advanced=eyes.stream().filter(b->"Collapsed".equals(String.valueOf(b.getStateDescription())))
                 .findFirst().orElseThrow();
             assertEquals(2,choices.size());
             assertTrue(choices.stream().noneMatch(View::isShown));

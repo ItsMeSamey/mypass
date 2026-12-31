@@ -39,15 +39,15 @@ def verify(exe, folder, account, frames, marker):
     check(json.loads(reply[-1]) == [marker])
 
 def main(helper, exe):
-    check(Path(helper).is_absolute() and Path(helper).name == "centeral-passwords")
+    check(Path(helper).is_absolute() and Path(helper).name == "mysync")
     check(Path(exe).is_absolute() and Path(exe).name == "mypass-sync")
     with tempfile.TemporaryDirectory(prefix="mypass-probe-") as temp:
         root = Path(temp)
-        account = subprocess.run([helper, "--identity"], capture_output=True,
+        account = subprocess.run([helper, "passwords", "--identity"], capture_output=True,
                                  timeout=15, check=True).stdout.decode().strip()
         check(re.fullmatch("[0-9a-f]{64}", account))
         def probe(mode, required=True):
-            return subprocess.run([helper, "--probe-" + mode, account], input=b"", cwd=root,
+            return subprocess.run([helper, "passwords", "--probe-" + mode, account], input=b"", cwd=root,
                                   timeout=35, capture_output=True, check=required)
         marker = secrets.token_hex(24)
         sender, receiver = root/"sender", root/"receiver"
@@ -56,7 +56,7 @@ def main(helper, exe):
         probe("clear")
         try:
             probe("arm")
-            with subprocess.Popen([helper, "--probe-send", account], stdin=subprocess.PIPE,
+            with subprocess.Popen([helper, "passwords", "--probe-send", account], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=root) as child:
                 try:
                     payload = publish(exe, sender, account, child.stdout.read(68), marker)

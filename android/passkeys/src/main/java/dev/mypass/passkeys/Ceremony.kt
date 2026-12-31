@@ -27,17 +27,45 @@ internal fun String.decode(size: IntRange): ByteArray {
     return Base64.getUrlDecoder().decode(this).also { require(it.size in size && it.encode() == this) }
 }
 private fun JsonNode.text(key: String) = requireNotNull(path(key).textValue())
-internal data class NativeClient(val pkg: String, val signer: String) {
+/** Only a verified browser supplies client data. The RP was already checked
+ * against the public suffix list when parsing the credential request. */
+internal data class WebRequest(val rp: String, val origin: String, val hash: String) {
+    init {
+        hash.decode(32..32)
+        require(origin.length <= 300)
+        val url = origin.toHttpUrl()
+        val port = if (url.port == 443) "" else ":${url.port}"
+        require(origin == "https://${url.host}$port" && url.host.length <= 253)
+        require(url.host == rp || url.host.endsWith(".$rp"))
+        require(url.host.split('.').all { it.matches(Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")) })
+        require("https://$rp/".toHttpUrl().topPrivateDomain() != null)
+    }
+    override fun toString() = "WebRequest(redacted)"
+}
+internal data class NativeClient(val pkg: String, val signer: String, val web: WebRequest? = null) {
     init {
         require(pkg.length <= 255 && pkg.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")))
         signer.decode(32..32)
     }
-    val origin get() = "android:apk-key-hash:$signer"
+    val origin get() = web?.origin ?: "android:apk-key-hash:$signer"
+    fun clientHash(data: ByteArray) = web?.hash?.decode(32..32) ?: data.digest()
 }
 
-internal data class Options(val rp: String, val challenge: String, val handle: String?, val ids: Set<String>) {
+internal data class Options(val rp: String, val challenge: String, val handle: String?, val ids: Set<String>,
+                            val account: String? = null, val credProps: Boolean = false) {
+    override fun toString() = "Options(redacted)"
+    fun clientData(client: NativeClient): ByteArray {
+        // Credential Manager delegates clientDataJSON to the browser. Return
+        // the required placeholder, and never hash it for a signature.
+        client.web?.let { require(it.rp == rp); return "{}".toByteArray() }
+        return json.writeValueAsBytes(linkedMapOf(
+            "type" to if (create) "webauthn.create" else "webauthn.get",
+            "challenge" to challenge, "origin" to client.origin, "crossOrigin" to false,
+            "androidPackageName" to client.pkg
+        ))
+    }
     val create get() = handle != null
-    fun scope(client: NativeClient) = "pk1." + "$rp|${client.pkg}|${client.signer}".toByteArray().digest().encode()
+    fun scope(client: NativeClient) = (if (client.web == null) "pk1." else "web1.") + "$rp|${client.pkg}|${client.signer}".toByteArray().digest().encode()
     companion object {
         fun parse(raw: String, create: Boolean): Options {
             require(raw.length in 1..32768)
@@ -52,11 +80,12 @@ internal data class Options(val rp: String, val challenge: String, val handle: S
             val challenge = input.text("challenge")
             challenge.decode(16..256)
             val extensions = input.path("extensions")
-            require(extensions.isMissingNode || (extensions.isObject && extensions.isEmpty))
+            require(extensions.isMissingNode || (extensions.isObject && (extensions.isEmpty ||
+                (create && extensions.size() == 1 && extensions.path("credProps").isBoolean))))
             val selection = input.path("authenticatorSelection")
             if (create) {
                 require(!input.has("attestation") || input.text("attestation") == "none")
-                require(!input.has("attestationFormats"))
+                require(!input.has("attestationFormats") || input.path("attestationFormats").isArray)
                 require(selection.isMissingNode || selection.isObject)
                 require(!selection.has("authenticatorAttachment") ||
                     selection.text("authenticatorAttachment") == "platform")
@@ -72,7 +101,10 @@ internal data class Options(val rp: String, val challenge: String, val handle: S
                 require(it.text("type") == "public-key")
                 it.text("id").also { value -> value.decode(1..1024) }
             }.toSet()
-            return Options(rp,challenge,handle,ids)
+            val account = if (create) input.path("user").path("name").textValue()?.also {
+                require(it.length <= 256 && it.none(Char::isISOControl))
+            } else null
+            return Options(rp,challenge,handle,ids,account,extensions.path("credProps").asBoolean(false))
         }
     }
 }
@@ -83,33 +115,33 @@ internal data class Record(val id: String, val handle: String) {
     override fun toString() = "Record(redacted)"
 }
 
-/** Platform, device-bound ES256. No backup flags, attestation identity or signature counter. */
+/** Platform ES256. No attestation identity or signature counter. */
 internal class Ceremony(private val options: Options, client: NativeClient, private val item: Record) {
     private val converter = ObjectConverter()
-    private val clientData = json.writeValueAsBytes(linkedMapOf(
-        "type" to if (options.create) "webauthn.create" else "webauthn.get",
-        "challenge" to options.challenge, "origin" to client.origin, "crossOrigin" to false,
-        "androidPackageName" to client.pkg
-    ))
+    private val clientData = options.clientData(client)
+    private val clientHash = client.clientHash(clientData)
     private val rpHash = options.rp.toByteArray().digest()
     private val verified = AuthenticatorData.BIT_UP.toInt() or AuthenticatorData.BIT_UV.toInt()
     private val assertion = AuthenticatorDataConverter(converter).convert(
         AuthenticatorData<AuthenticationExtensionAuthenticatorOutput>(rpHash, verified.toByte(), 0L))
     fun signingInput(): ByteArray {
         check(item.accepts(options))
-        return assertion + clientData.digest()
+        return assertion + clientHash
     }
     private fun result(response: Map<String,Any>) = json.writeValueAsString(mapOf(
         "type" to "public-key", "id" to item.id, "rawId" to item.id,
-        "authenticatorAttachment" to "platform", "clientExtensionResults" to emptyMap<String,Any>(),
+        "authenticatorAttachment" to "platform", "clientExtensionResults" to
+            if (options.credProps) mapOf("credProps" to mapOf("rk" to true)) else emptyMap<String,Any>(),
         "response" to response + ("clientDataJSON" to clientData.encode())
     ))
-    fun registration(key: ECPublicKey): String {
+    fun registration(key: ECPublicKey, backupEligible: Boolean = false): String {
         require(options.handle == item.handle && item.id !in options.ids)
         val attested = AttestedCredentialData(AAGUID.ZERO,item.id.decode(32..32),
             EC2COSEKey.create(key,COSEAlgorithmIdentifier.ES256))
+        val flags = verified or AuthenticatorData.BIT_AT.toInt() or
+            (if (backupEligible) AuthenticatorData.BIT_BE.toInt() else 0)
         val auth = AuthenticatorData<RegistrationExtensionAuthenticatorOutput>(
-            rpHash,(verified or AuthenticatorData.BIT_AT.toInt()).toByte(),0L,attested)
+            rpHash,flags.toByte(),0L,attested)
         val obj = AttestationObject(auth,NoneAttestationStatement())
         return result(mapOf(
             "attestationObject" to AttestationObjectConverter(converter).convertToBytes(obj).encode(),

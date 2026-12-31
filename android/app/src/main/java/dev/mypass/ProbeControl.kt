@@ -3,7 +3,6 @@ package dev.mypass
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.SystemClock
 import android.util.AtomicFile
 import java.io.File
@@ -14,22 +13,21 @@ import kotlin.concurrent.thread
 class ProbeControl : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        if (action !in sessionActions && action !in setOf("dev.mypass.ARM", "dev.mypass.STATUS", "dev.mypass.CLEAR")) return
+        if (action !in sessionActions && action !in setOf("dev.mypass.KV_STATUS","dev.mypass.ARM", "dev.mypass.STATUS", "dev.mypass.CLEAR")) return
         val app = context.applicationContext
         val ordered = isOrderedBroadcast
         val reply = goAsync()
         thread {
             try {
                 val result = runCatching {
-                    if (action in sessionActions) checkSession(app,action)
+                    if (action == "dev.mypass.KV_STATUS") VaultInbox.receive(app)
+                    else if (action in sessionActions) checkSession(app,action)
                     else if (action == "dev.mypass.STATUS") status(app)
                     else locked(app) {
                         val arm = action == "dev.mypass.ARM"
                         save(app, "OFF")
-                        LoginSession(app).account() // verifies provider package and signature
-                        val op = if (arm) "probeArm" else "probeClear"
-                        val uri = Uri.parse("content://${app.centeral}.passwords")
-                        check(app.contentResolver.call(uri, op, null, null)?.getBoolean("ok") == true)
+                        check(!app.reviewedProvider())
+                        app.legacyVault.setProbe(arm)
                         save(app, if (arm) "ARMED" else "OFF")
                         status(app)
                     }

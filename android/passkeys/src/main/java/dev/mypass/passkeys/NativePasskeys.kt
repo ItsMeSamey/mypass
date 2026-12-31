@@ -14,9 +14,24 @@ import androidx.credentials.provider.*
 import java.util.UUID
 import java.lang.ref.WeakReference
 
-private fun CallingAppInfo.native(): NativeClient {
-    require(!isOriginPopulated())
-    return NativeClient(packageName,signingInfo.apkContentsSigners.single().toByteArray().digest().encode())
+// Stable Chrome release only, from Google's published provider allowlist.
+// https://www.gstatic.com/gpm-passkeys-privileged-apps/apps.json
+// Updates require review. No downloads, userdebug signatures or wildcard packages.
+private const val CHROME = "com.android.chrome"
+private const val RELEASE = "F0:FD:6C:5B:41:0F:25:CB:25:C3:B5:33:46:C8:97:2F:AE:30:F8:EE:74:11:DF:91:04:80:AD:6B:2D:60:DB:83"
+private const val PRIVILEGED = """{"apps":[{"type":"android","info":{"package_name":"$CHROME",
+    "signatures":[{"build":"release","cert_fingerprint_sha256":"$RELEASE"}]}}]}"""
+
+internal fun CallingAppInfo.checkedClient(options: Options, hash: ByteArray?): NativeClient {
+    val signer = signingInfo.apkContentsSigners.single().toByteArray().digest()
+    if (!isOriginPopulated()) {
+        require(hash == null)
+        return NativeClient(packageName,signer.encode())
+    }
+    // Never fall back to app association when a delegated request is refused.
+    val origin = requireNotNull(getOrigin(PRIVILEGED))
+    require(packageName == CHROME && signer.toHexString().equals(RELEASE.replace(":",""),ignoreCase=true))
+    return NativeClient(packageName,signer.encode(),WebRequest(options.rp,origin,requireNotNull(hash).encode()))
 }
 
 internal fun Context.verifyClient(client: NativeClient) {
@@ -29,8 +44,12 @@ internal fun Context.verifyClient(client: NativeClient) {
 internal class Selection(
     val options: Options,
     private val source: NativeClient?,
-    private val signal: CancellationSignal
+    private val signal: CancellationSignal,
+    candidateHash: ByteArray? = null
 ) {
+    // Android can omit caller information during query. A generic entry grants
+    // nothing. Bind any hash seen now and always verify the final system request.
+    private val offeredHash = candidateHash?.also { require(it.size == 32) }?.encode()
     val token = UUID.randomUUID().toString()
     val deadline = SystemClock.elapsedRealtime() + 90_000
     fun valid() = !signal.isCanceled && SystemClock.elapsedRealtime() < deadline
@@ -44,16 +63,17 @@ internal class Selection(
         val client = if (options.create) {
             val request = requireNotNull(PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent))
             val input = request.callingRequest as CreatePublicKeyCredentialRequest
-            require(input.clientDataHash == null && input.origin == null)
             require(Options.parse(input.requestJson,true) == options)
-            request.callingAppInfo.native()
+            request.callingAppInfo.checkedClient(options,input.clientDataHash).also {
+                require(input.origin == null || input.origin == it.web?.origin)
+            }
         } else {
             val request = requireNotNull(PendingIntentHandler.retrieveProviderGetCredentialRequest(intent))
-            val input = request.credentialOptions.single() as GetPublicKeyCredentialOption
-            require(input.clientDataHash == null)
+            val input = request.credentialOptions.filterIsInstance<GetPublicKeyCredentialOption>().single()
             require(Options.parse(input.requestJson,false) == options)
-            request.callingAppInfo.native()
+            request.callingAppInfo.checkedClient(options,input.clientDataHash)
         }
+        require(offeredHash == null || offeredHash == client.web?.hash)
         require(source == null || source == client)
         return client
     }
@@ -113,12 +133,13 @@ class NativePasskeys : CredentialProviderService() {
         if (cancellationSignal.isCanceled) return
         var offered: Selection? = null
         val result = runCatching {
-            require(request is BeginCreatePublicKeyCredentialRequest && request.clientDataHash == null)
+            require(request is BeginCreatePublicKeyCredentialRequest)
             val options = Options.parse(request.requestJson,true)
-            val ticket = Selection(options,request.callingAppInfo?.native(),cancellationSignal)
+            val client = request.callingAppInfo?.checkedClient(options,request.clientDataHash)
+            val ticket = Selection(options,client,cancellationSignal,request.clientDataHash)
             val sender = Pending.offer(this,ticket)
             offered = ticket
-            val entry = CreateEntry.Builder("MyPass on this device",sender).build()
+            val entry = CreateEntry.Builder("My Pass",sender).build()
             BeginCreateCredentialResponse(listOf(entry))
         }.getOrNull()
         if (result == null || cancellationSignal.isCanceled) offered?.let { Pending.cancel(it) }
@@ -135,13 +156,13 @@ class NativePasskeys : CredentialProviderService() {
         if (cancellationSignal.isCanceled) return
         var offered: Selection? = null
         val result = runCatching {
-            val input = request.beginGetCredentialOptions.single() as BeginGetPublicKeyCredentialOption
-            require(input.clientDataHash == null)
+            val input = request.beginGetCredentialOptions.filterIsInstance<BeginGetPublicKeyCredentialOption>().single()
             val options = Options.parse(input.requestJson,false)
-            val client = request.callingAppInfo?.native()
+            val client = request.callingAppInfo?.checkedClient(options,input.clientDataHash)
             val prefs = getSharedPreferences("passkeys",MODE_PRIVATE)
-            require(if (client != null) prefs.contains(options.scope(client)) else prefs.all.isNotEmpty())
-            val ticket = Selection(options,client,cancellationSignal)
+            val scope = client?.let(options::scope)
+            require(hasVault() || prefs.all.keys.any { scope == null || it == scope || it.startsWith("$scope.") })
+            val ticket = Selection(options,client,cancellationSignal,input.clientDataHash)
             val sender = Pending.offer(this,ticket)
             offered = ticket
             val entry = PublicKeyCredentialEntry.Builder(this,"MyPass",sender,input).build()

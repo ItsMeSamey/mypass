@@ -1,6 +1,5 @@
 package dev.mypass
 
-internal const val SYNC_RETRY_MESSAGE = "Open Centeral to sync."
 private val syncAccountPattern = Regex("[0-9a-f]{64}")
 internal fun configuredSyncAccount(configured: String?, disabled: Boolean): String? =
     configured?.takeIf { !disabled && syncAccountPattern.matches(it) }

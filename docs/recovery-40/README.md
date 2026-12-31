@@ -4,7 +4,11 @@ Desktop, Rust core and browser source came from archived edits in
 `ca5e5387969ea8066e1d66758ad1fc90865fdfc8` (tree `eb7059e5e41982c939932c007fab32d76bf21ddf`).
 All 11 browser files match the installed companion preserved at `61101de2abb4a127c44adb96cb118309e2731e8a`,
 subtree `497d2e563c09a0c687126600cfbc53e7597d1e00`. The merge retains main's
-storage, license and exact preview sizing changes. Android in this checkpoint is still version 5.
+storage, license and exact preview sizing changes. Android 27 was reconstructed separately from the version 5 base, archived source
+edits and module snapshots. Redacted declarations, expressions and synthetic test data
+were restored from their callers and surrounding code. Parts of the UI test fixture were
+recreated. The staged Android tree passed Kotlin, Java and XML syntax checks only.
+No original Android 27 Git tree or matching APK was available for comparison.
 
 The original local commit was recorded as `b3eeb85` after packaging, with parent
 `ab9e298`. Neither full object nor either build-time worktree has been recovered.
@@ -28,8 +32,15 @@ Rust archive. These source trees cannot establish binary reproducibility.
   `3c24a61e9f12ec3a038dd9a6a14e7046d3d94b3b`. This is a reconstruction, with
   no build or runtime verification. Apply from the MySync repository root using
   `git apply /path/to/mysync-vault.patch` on the linked base only.
-* Android used the mysync-client Gradle module. Its exact revision and resolved UI checkout
-  remain unverified.
+* The archived [Android client README](../../android/mysync-client/README.md)
+  pins MySync to `0d8def114bc8235fa0276a191132aeef2859c531`.
+  Its original Kotlin source tree `ab601e810efdc6e2298e8aa1eb6c3e4d4d428be3` matches.
+  MyPass adds the reviewed and legacy vault adapters and their tests.
+  Android used a link to the sibling UI checkout. Its exact resolved tree is unknown.
+* The Control provider source was taken from `android/android-mcp-provider/src/main`
+  (tree `f9625836029bb1b44e8a4f234e7491f84fe5449b` at Control
+  `82ea42f37539bd5a4123df46f49461be7b721eec`). The archived manifest change
+  keeps the consent activity in Recents. The original Control checkout ID is unverified.
 
 ## Artifact SHA-256
 

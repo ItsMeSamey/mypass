@@ -1,0 +1,45 @@
+package dev.mypass
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class VaultSearchTest {
+    @Test fun searchesMetadataAndGroupsByPublicSuffix() {
+        val login = VaultSearch("Work", "Alice", "https://mail.Example.co.uk:8443/path?token=hidden")
+        val imported = VaultSearch("Personal", "Bob", "drive.example.co.uk")
+        assertEquals("mail.example.co.uk", login.group(SearchBy.SITE))
+        assertEquals("example.co.uk", login.group(SearchBy.DOMAIN))
+        assertEquals(login.group(SearchBy.DOMAIN), imported.group(SearchBy.DOMAIN))
+        assertEquals("Alice", login.group(SearchBy.USER))
+        for (query in listOf("WORK", "alice", "MAIL.")) assertTrue(login.matches(SearchBy.ALL, query))
+        assertFalse(login.matches(SearchBy.ALL, "hidden"))
+        assertFalse(login.matches(SearchBy.USER, "mail"))
+        assertFalse(login.matches(SearchBy.DOMAIN, "mail"))
+        assertTrue(login.matches(SearchBy.SITE, "mail"))
+    }
+
+    @Test fun queryExpandsMatchesAndClearingRestoresCollapsedGroups() {
+        val folds = VaultFolds()
+        val site = "SITE:example.test"
+        folds.toggle(site)
+        assertTrue(site in folds)
+        assertFalse("DOMAIN:example.test" in folds)
+        folds.queryChanged(true)
+        assertFalse(site in folds)
+        folds.toggle(site)
+        assertTrue(site in folds)
+        folds.queryChanged(true)
+        assertFalse(site in folds)
+        folds.queryChanged(false)
+        assertTrue(site in folds)
+        folds.toggle(site)
+        assertFalse(site in folds)
+    }
+
+    @Test fun absentMetadataDoesNotCreateEmptyGroups() {
+        val note = VaultSearch("Recipe")
+        assertTrue(note.matches(SearchBy.ALL, "recipe"))
+        for (by in listOf(SearchBy.SITE, SearchBy.DOMAIN, SearchBy.USER)) assertFalse(note.matches(by, ""))
+        assertEquals("127.0.0.1", VaultSearch("Local", origin = "127.0.0.1").group(SearchBy.DOMAIN))
+    }
+}

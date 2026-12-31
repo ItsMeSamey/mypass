@@ -1,4 +1,8 @@
 package dev.mypass
+
+import org.json.JSONObject
+import dev.mypass.passkeys.VaultPasskeyChanges
+import smallthingz.ui.dsl.UndoNoticeView
 import smallthingz.ui.components.sharpControls
 
 import android.app.Activity
@@ -9,7 +13,10 @@ import android.view.*
 import android.view.inputmethod.EditorInfo
 import android.widget.*
 import androidx.core.widget.doAfterTextChanged
-import smallthingz.ui.components.NativeButtonTouchTarget
+import smallthingz.ui.components.NativeMenuAction
+import smallthingz.ui.components.NativeMenuIcons
+import smallthingz.ui.components.NativePopupMenu
+import smallthingz.ui.scroll.NativeVerticalScrollState
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.components.NativeThemeMode
 import smallthingz.ui.reverb.ReverbDesign
@@ -17,6 +24,7 @@ import smallthingz.ui.components.setNativeContentView
 import smallthingz.ui.components.nativePanel
 import smallthingz.ui.components.NativeStandardIconButtonView
 import smallthingz.ui.components.NativeCircularProgress
+import smallthingz.ui.components.NativeSettingsRow
 import smallthingz.ui.components.NativeScreenSpacing
 import smallthingz.ui.icons.MaterialRoundedIcon
 import smallthingz.ui.icons.MaterialRoundedIconDrawable
@@ -34,10 +42,9 @@ import smallthingz.ui.components.NativeGroupLayout
 import smallthingz.ui.components.NativeChoice
 import smallthingz.ui.components.NativeChoiceSemantics
 import smallthingz.ui.components.NativeSegmentedChoice
-import smallthingz.ui.components.NativeToolbarActionTone
-import smallthingz.ui.components.NativeTopBarLayout.Slot
+import smallthingz.ui.components.NativeFloatingActionRecipe
+import smallthingz.ui.components.NativeMergedActionLayout
 import smallthingz.ui.reverb.ReverbTopBarLayout
-import smallthingz.ui.reverb.ReverbToolbarActionView
 import smallthingz.ui.text.style.TextOverflow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -64,10 +71,12 @@ class MainActivity : Activity() {
     private var retirementWarning = ""
     private var syncing = false
     private var currentRows = emptyList<LoginRow>()
+    private var categoryLoading = false
     private var updateList: ((List<LoginRow>) -> Unit)? = null
     // Exact view owner independent of the longer unlocked-session epoch.
-    private var localScreenOwner: Any? = null
+    @Volatile private var localScreenOwner: Any? = null
     private val localDisclosure = LocalDisclosureGate()
+    private val displayDisclosure = LocalDisclosureGate()
     private val biometrics by lazy { BiometricUnlock(this) }
     private var offerBiometric = true
     private var foreground = false
@@ -87,14 +96,19 @@ class MainActivity : Activity() {
     private val density get() = design.density
     private lateinit var root: FrameLayout
     private lateinit var page: LinearLayout
-    private lateinit var status: ParagraphView
+    private lateinit var status: UndoNoticeView
+    private val dismissNotice = Runnable { notice = "" }
     private val motion by lazy { CoroutineScope(AndroidUiDispatcher.Main) }
     private lateinit var progress: NativeCircularProgress
     private var notice: String = ""
         set(value) {
             field = value
-            status.setText(value)
-            status.visibility = if (value.isEmpty()) View.GONE else View.VISIBLE
+            timer.removeCallbacks(dismissNotice)
+            status.clear()
+            if (value.isNotEmpty()) {
+                status.show(Any(), value, null, { notice = "" }, null)
+                timer.postDelayed(dismissNotice, 5000)
+            }
         }
     private val controls = mutableListOf<AutoCloseable>()
     private var sessionAccount: String? = null
@@ -104,10 +118,12 @@ class MainActivity : Activity() {
     private val hideLater = Runnable { hide() }
     private val clipboardTimeout = Runnable { scheduleClipboardExpiry() }
     private var back: (() -> Unit)? = null
+    private var afterMenu: (() -> Unit)? = null
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) acceptImage(intent)
         offerBiometric = savedInstanceState?.getBoolean("offer", true) ?: true
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setRecentsScreenshotEnabled(false)
@@ -128,13 +144,14 @@ class MainActivity : Activity() {
             WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
             WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
         onBackInvokedDispatcher.registerOnBackInvokedCallback(0) {
-            if (!busy) back?.invoke() ?: finish()
+            if (!busy) { val goBack = back; if (goBack != null) goBack() else if (isTaskRoot) moveTaskToBack(true) else finish() }
         }
     }
 
     override fun onResume() {
         super.onResume()
         foreground = true
+        VaultPasskeyChanges.observe(passkeyObserver)
         scheduleClipboardExpiry()
         val visit = syncVisit.begin()
         PasswordsChanged.wakes.retire(wakeOwner)
@@ -175,12 +192,44 @@ class MainActivity : Activity() {
         if (syncWakeReady()) listWake?.let { PasswordsChanged.wakes.register(wakeOwner,it) }
     }
 
+    private var passkeyRevision = VaultPasskeyChanges.revision
+    private val passkeyObserver = { if (syncWakeReady()) refreshPasskeys() }
+
+    private fun refreshPasskeys() {
+        val revision = VaultPasskeyChanges.revision
+        if (passkeyRevision == revision) return
+        val token = epoch
+        sessionAccount?.let(::recordSyncPending)
+        worker.execute {
+            if (token != epoch) return@execute
+            val rows = runCatching { session.refreshVault() }.getOrNull()
+            timer.post {
+                if (token != epoch) return@post
+                if (rows == null) { lockOwnSession(); return@post }
+                passkeyRevision = revision
+                currentRows = rows
+                updateList?.invoke(rows)
+                syncChange()
+            }
+        }
+    }
+
     private fun admitSyncWake(visit: Any?) {
         if (!foreground || !unlocked || !syncVisit.admit(visit)) return
+        refreshPasskeys()
         activateSyncWake()
+        resumeFile()
+        scheduleImages()
+    }
+
+    private var retryMs = 5000L
+    private val retrySync = Runnable {
+        if (syncPrefs.getBoolean("pending", false)) wakeOwnSync()
     }
 
     private fun suspendSyncWake() {
+        timer.removeCallbacks(retrySync)
+        retryMs = 5000L
         syncVisit.retireAdmission()
         PasswordsChanged.wakes.retire(wakeOwner)
     }
@@ -209,8 +258,13 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        VaultPasskeyChanges.remove(passkeyObserver)
+        DuplicateReview.clear()
         localDisclosure.retire()
+        displayDisclosure.retire()
         foreground = false
+        afterMenu = null
+        controls.filterIsInstance<NativePopupMenu<*>>().forEach { controls.remove(it); it.close() }
         timer.removeCallbacks(clipboardTimeout)
         syncVisit.pause()
         PasswordsChanged.wakes.retire(wakeOwner)
@@ -239,12 +293,21 @@ class MainActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
             localDisclosure.retire()
+            displayDisclosure.retire()
             timer.removeCallbacks(clipboardTimeout)
             hide()
-        } else scheduleClipboardExpiry()
+        } else {
+            scheduleClipboardExpiry()
+            resumeFile()
+            scheduleImages()
+            val selected = afterMenu
+            afterMenu = null
+            selected?.invoke()
+        }
     }
 
     override fun onDestroy() {
+        VaultPasskeyChanges.remove(passkeyObserver)
         unregisterReceiver(screenOff)
         timer.removeCallbacks(clipboardTimeout)
         retire(preserve = preserveSavedSession())
@@ -275,6 +338,9 @@ class MainActivity : Activity() {
     }
 
     private fun retire(preserve: Boolean = false, global: Boolean = false) {
+        Favicon.retire()
+        discardTransfer()
+        DuplicateReview.clear()
         // A retired in-flight exchange has an unknown outcome. The next
         // authenticated session may catch up, but a disconnected account may not.
         if (syncing) sessionAccount?.let(::recordSyncPending)
@@ -288,6 +354,9 @@ class MainActivity : Activity() {
         stayUnlocked = false
         syncing = false
         currentRows = emptyList()
+        archivedIds = emptySet()
+        olderTrashIds = emptySet()
+        pendingTrash.clear()
         biometrics.cancel()
         ++epoch
         busy = false
@@ -319,7 +388,7 @@ class MainActivity : Activity() {
         remask = null
     }
 
-    private fun icon(group: LinearLayout, name: String, mark: MaterialRoundedIcon?, drawable: Int = R.drawable.mypass_lock, run: () -> Unit) {
+    private fun icon(group: LinearLayout, name: String, mark: MaterialRoundedIcon?, drawable: Int = 0, run: () -> Unit): View {
         val glyph = if (mark != null) NativeGlyphView(this, mark, colors.onSurface, ::MaterialRoundedIconDrawable)
         else NativeGlyphView(this, drawable, colors.onSurface) { id, _, color ->
             requireNotNull(getDrawable(id)).mutate().apply { setTint(color) }
@@ -334,6 +403,7 @@ class MainActivity : Activity() {
             if (!busy) { hide(); run() }
         }
         group.addView(button, dp(48), dp(48))
+        return button.visual
     }
 
     private fun eye(group: LinearLayout, subject: String = "password", show: ((() -> Unit) -> Unit) -> Unit) {
@@ -364,16 +434,51 @@ class MainActivity : Activity() {
         group.addView(button, dp(48), dp(48))
     }
 
+    private fun removal(input: EditText, title: String, concealed: Boolean, changed: (Boolean) -> Unit) {
+        val glyph = NativeGlyphView(this, MaterialRoundedIcon.Delete, colors.onSurface, ::MaterialRoundedIconDrawable)
+        val control = NativeStandardIconButtonView(this, density.density, colors.onSurface, glyph,
+            { window, node -> glyph.bindDescriptionAccessibility(window, { node(glyph) }, { !node(glyph).hidden }) },
+            { root })
+        val hint = input.hint
+        fun bind(removed: Boolean) {
+            val action = if (removed) "Keep $title" else "Remove $title"
+            glyph.bindGlyph(if (removed) MaterialRoundedIcon.Undo else MaterialRoundedIcon.Delete, colors.onSurface)
+            control.visual.contentDescription = action
+            control.visual.tooltipText = action
+            control.bindAction(density.density, action, true, colors.onSurface) {
+                if (busy || !input.isAttachedToWindow) return@bindAction
+                hide()
+                val remove = !removed
+                if (remove && concealed) input.text.clear()
+                input.isEnabled = !remove
+                input.hint = if (remove) "Remove on save" else hint
+                changed(remove)
+                bind(remove)
+                notice = if (remove) "Marked for removal. Save to confirm." else "Removal canceled."
+            }
+        }
+        control.filterTouchesWhenObscured = true
+        bind(false)
+        (input.parent as LinearLayout).addView(control, dp(48), dp(48))
+    }
+
     private fun clear() {
+        DuplicateReview.clear()
+        timer.removeCallbacks(dismissNotice)
         localDisclosure.retire()
+        displayDisclosure.retire()
         localScreenOwner = null
+        pendingFile = null
+        afterMenu = null
         listWake = null
         PasswordsChanged.wakes.retire(wakeOwner)
+        categoryLoading = false
         updateList = null
+        repaintList = null
         hide()
         secrets.forEach { it.text.clear() }
         secrets.clear()
-        controls.forEach { it.close() }
+        controls.toList().forEach { it.close() }
         controls.clear()
         if (::page.isInitialized) page.removeAllViews()
         root.removeAllViews()
@@ -381,38 +486,48 @@ class MainActivity : Activity() {
     }
 
     private fun <T> runTask(error: String, secret: CharArray? = null, job: () -> T,
-                           failed: (() -> Unit)? = null, done: (T) -> Unit) {
+                           failed: (() -> Unit)? = null, displayOwner: Any? = null, done: (T) -> Unit) {
         val token = epoch
-        busy = true
-        hide()
-        notice = ""
-        progress.visibility = View.VISIBLE
+        // Passive reads can finish after navigation. They never own the input gate
+        // or spinner, including while a later save is still in flight.
+        fun current() = epoch == token && (displayOwner == null || displayOwner === localScreenOwner)
+        if (displayOwner == null) {
+            busy = true
+            hide()
+            notice = ""
+            progress.visibility = View.VISIBLE
+        }
         worker.execute {
             val result = try {
-                if (epoch != token) return@execute
+                if (!current()) return@execute
                 runCatching(job)
             } finally { secret?.fill('\u0000') }
             timer.post {
-                if (epoch != token) {
+                if (!current()) {
                     when (val discarded = result.getOrNull()) {
                         is CharArray -> discarded.fill('\u0000')
                         is VerificationCode -> discarded.clear()
                         is LocalTaskResult<*> -> discarded.clear()
                     }
+                    if (epoch == token && unlocked && !session.active()) lockOwnSession()
                     return@post
                 }
-                busy = false
-                progress.visibility = View.GONE
+                if (displayOwner == null) {
+                    busy = false
+                    progress.visibility = View.GONE
+                }
                 result.fold(done) { failure ->
                     if (unlocked && failure is StaleLoginRows && session.active()) {
                         // A normal stale selection after a same-actor sync
                         // is not a vault failure or a new sync mutation.
                         currentRows = failure.rows
-                        showRows(currentRows, failure.trash)
+                        localCategories(if (failure.trash) "Trash" else "Logins")
                         notice = "Entry changed. Open it again."
                     } else if (unlocked && failure is StaleCodeRows && session.active()) {
-                        showCodes(failure.rows, failure.trash)
+                        localCategories(if (failure.trash) "Trash" else "Authenticator")
                         notice = "Code changed. Open it again."
+                    } else if (unlocked && failure is CodeWindowChanged && session.active()) {
+                        notice = "Code changed. Try again."
                     } else if (unlocked) {
                         retire()
                         gate(false, error)
@@ -437,13 +552,19 @@ class MainActivity : Activity() {
         }
         val limit = if (center) 388 else 620
         val width = if (resources.configuration.screenWidthDp > limit) dp(limit) else -1
-        root.addView(content, FrameLayout.LayoutParams(width, -1, Gravity.CENTER))
+        val frame = if (list || center) content else LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+        root.addView(frame, FrameLayout.LayoutParams(width, -1, Gravity.CENTER))
         progress = NativeCircularProgress(this, colors.primary,
             requireNotNull(motion.coroutineContext[MonotonicFrameClock]), motion,
             { android.animation.ValueAnimator.getDurationScale() }).apply { visibility = View.GONE }
         root.addView(progress, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             .apply { bottomMargin = dp(12) })
-        status = label("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        status = UndoNoticeView(this, colors)
+        root.addView(status, FrameLayout.LayoutParams(width, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            .apply { setMargins(dp(14), 0, dp(14), dp(16)) })
         notice = ""
     }
 
@@ -462,23 +583,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun action(value: String, primary: Boolean = false, group: LinearLayout = page, run: () -> Unit): NativeMaterialButtonView {
-        val recipe = if (primary) appearance.buttons.filled else appearance.buttons.text
-        val button = NativeMaterialButtonView(this, recipe, density, fonts) {
+    private fun primaryAction(value: String, run: () -> Unit) {
+        val button = NativeMaterialButtonView(this, appearance.buttons.filled, density, fonts) {
             if (!busy) { hide(); run() }
         }.apply {
             filterTouchesWhenObscured = true
-            val palette = colors.buttonPalette
-            bind(value, true, if (primary) palette.copy(accent = colors.onSurface, onAccent = colors.surface) else palette)
+            bind(value, true, colors.buttonPalette.copy(accent = colors.onSurface, onAccent = colors.surface))
         }
         controls.add(button)
-        val params = if (group === page) LinearLayout.LayoutParams(-1, -2)
-            else LinearLayout.LayoutParams(0, -2, 1f)
-        if (primary && group === page) {
-            button.minimumHeight = dp(48)
-            group.addView(button, params.apply { height = dp(48) })
-        } else group.addView(NativeButtonTouchTarget(button), params)
-        return button
+        page.addView(button, -1, dp(48))
     }
 
     private fun group() = appearance.groupSurfaces.settingsGroup.run {
@@ -510,8 +623,7 @@ class MainActivity : Activity() {
     }
 
     private fun field(name: String, value: String = "", sensitive: Boolean = false, panel: NativeGroupLayout? = null,
-                      leadingLabel: String? = null): EditText {
-        val row = fieldRow(panel)
+                      leadingLabel: String? = null, row: LinearLayout = fieldRow(panel)): EditText {
         leadingLabel?.let { label(it, LABEL_LARGE, row) }
         val editor = appearance.compactField.createField(this, colors).apply {
             isSaveEnabled = false
@@ -523,6 +635,10 @@ class MainActivity : Activity() {
                 (if (sensitive) InputType.TYPE_TEXT_VARIATION_PASSWORD else 0)
             typeface = fieldTypeface
             appearance.compactField.bind(this, colors)
+            // setSingleLine installs a 5,000-character filter on recent Android.
+            // Validate on submit. Silently truncating a saved field would turn
+            // an unrelated edit into a destructive change.
+            filters = emptyArray()
             imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             setText(value)
         }
@@ -537,7 +653,7 @@ class MainActivity : Activity() {
             }
             masked(true)
             editor.setOnFocusChangeListener { _, focused -> if (!focused) hide() }
-            eye(row) { shown ->
+            eye(row, if (name.contains("password", true)) "password" else name.lowercase()) { shown ->
                 if (editor.requestFocus()) {
                     masked(false)
                     shown { masked(true) }
@@ -545,6 +661,29 @@ class MainActivity : Activity() {
             }
         }
         return editor
+    }
+
+    // The same grouped rows as detail, with a persistent label while typing.
+    private fun editorField(panel: NativeGroupLayout, caption: String, initial: String = "",
+                            sensitive: Boolean = false, hint: String = caption): EditText {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPaddingRelative(0, dp(8), 0, 0)
+        }
+        val captionView = ParagraphView(this, appearance.typography[LABEL_LARGE], density, fonts, colors.muted).apply {
+            setText(caption)
+            setPaddingRelative(dp(12), 0, dp(8), 0)
+        }
+        column.addView(captionView, -1, -2)
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        column.addView(row, -1, -2)
+        panel.append(column, panel.childCount > 0)
+        return field(caption, initial, sensitive, row = row).apply {
+            id = View.generateViewId()
+            captionView.labelFor = id
+            this.hint = if (caption == hint) "" else hint
+            if (!sensitive) secrets.add(this)
+        }
     }
 
     private fun EditText.takeChars() = CharArray(length()).also {
@@ -557,7 +696,7 @@ class MainActivity : Activity() {
         // failed storage observation. Retry must recheck the original path.
         screen(center = true)
         notice = "Cannot open vault storage."
-        action("Retry", true) { checkVault() }
+        primaryAction("Retry") { checkVault() }
     }
 
     private fun checkVault() {
@@ -606,7 +745,7 @@ class MainActivity : Activity() {
                 resetTimeout()
                 sessionAccount = account
                 admitSyncWake(syncVisit.current())
-                afterChange(rows)
+                afterChange(rows, reopen = true)
             }
         }
     }
@@ -627,9 +766,9 @@ class MainActivity : Activity() {
         screen(center = true)
         label("Vault missing", TITLE_MEDIUM)
         notice = if (syncPrefs.contains("account"))
-            "Keep the Centeral link and restore the existing vault. New vault setup is separate."
+            "Keep the MySync link and restore the existing vault. New vault setup is separate."
         else "Restore the existing vault before continuing. New vault setup is separate."
-        action("Retry", true) { checkVault() }
+        primaryAction("Retry") { checkVault() }
     }
 
     private fun gate(create: Boolean, message: String = "") {
@@ -642,10 +781,9 @@ class MainActivity : Activity() {
             setImageResource(R.mipmap.mypass)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, dp(64), dp(64))
-        page.addView(design.paragraph(this, "MyPass", HEADLINE_MEDIUM).apply {
+        page.addView(design.paragraph(this, "My Pass", HEADLINE_MEDIUM).apply {
             isAccessibilityHeading = true
         }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, dp(8), 0, dp(20)) })
-        label("Personal vault", TITLE_MEDIUM)
         val panel = form()
         val password = field("Master password", sensitive = true, panel = panel)
         password.requestFocus()
@@ -694,9 +832,9 @@ class MainActivity : Activity() {
                 resetTimeout()
                 sessionAccount = selected
                 admitSyncWake(syncVisit.current())
-                afterChange(rows)
+                afterChange(rows, reopen = true)
                 if (retirementWarning.isNotEmpty()) notice = retirementWarning
-                else if (untilLock && accepted == null) notice = "Open Centeral to keep MyPass unlocked."
+                else if (untilLock && accepted == null) notice = "Could not save this session."
             }
         }
         fun submit() {
@@ -708,7 +846,20 @@ class MainActivity : Activity() {
             }
             unlock(password.takeChars(), true)
         }
-        action(if (create) "Create vault" else "Unlock", true) { submit() }
+        primaryAction(if (create) "Create vault" else "Unlock") { submit() }
+        if (!create && !unlocked && session.canDeposit()) {
+            val panel = group()
+            panel.append(NativeSettingsRow(this, colors.settingsControls).apply {
+                filterTouchesWhenObscured = true
+                bind("Add login while locked", icon = mark(MaterialRoundedIcon.Add), value = "›") {
+                    if (!busy && !unlocked && password.isAttachedToWindow) {
+                        offerBiometric = false
+                        loginEditor(null, true) { gate(false) }
+                    }
+                }
+            })
+            page.addView(panel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        }
         if (!create && biometrics.enabled) {
             fun prompt() {
                 if (busy || !foreground) return
@@ -758,11 +909,22 @@ class MainActivity : Activity() {
         }
     }
 
+    private val listPrefs by lazy { getSharedPreferences("vault-display", MODE_PRIVATE) }
+    private val iconPrefs by lazy { getSharedPreferences("site-icons", MODE_PRIVATE) }
+
+    private fun navigationRow(panel: NativeGroupLayout, title: String, glyph: Int, open: () -> Unit) {
+        val row = NativeSettingsRow(this, colors.settingsControls).apply {
+            filterTouchesWhenObscured = true
+            val image = requireNotNull(getDrawable(glyph)).mutate().apply { setTint(colors.muted) }
+            bind(title, icon = image, value = "›") { if (!busy && unlocked) open() }
+        }
+        panel.append(row, panel.childCount > 0)
+    }
+
     private fun settings(previous: () -> Unit) {
         if (!unlocked) return
         screen(previous = previous)
-        val heading = heading("Settings", previous)
-        icon(heading, "Lock", null) { lockNow() }
+        heading("Settings", previous)
         section("Security")
         val options = form()
         fun setting(title: String, checked: Boolean, available: Boolean, glyph: android.graphics.drawable.Drawable,
@@ -783,13 +945,15 @@ class MainActivity : Activity() {
             controls.add(row)
             panel.append(row.view, panel.childCount > 0)
         }
-        action("Set up autofill") {
+        section("Android services")
+        val providers = form()
+        navigationRow(providers, "Set up autofill", R.drawable.mypass_login) {
             runCatching {
                 startActivity(Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE,
                     android.net.Uri.parse("package:$packageName")))
             }.onFailure { notice = "Select MyPass in Android autofill settings." }
         }
-        action("Set up passkeys") {
+        navigationRow(providers, "Set up passkeys", R.drawable.mypass_key) {
             if (unlocked) runCatching {
                 startActivity(Intent(android.provider.Settings.ACTION_CREDENTIAL_PROVIDER,
                     android.net.Uri.parse("package:$packageName")))
@@ -800,11 +964,24 @@ class MainActivity : Activity() {
             biometrics.automatic = on
             notice = if (on) "Applies after the next password unlock." else ""
         }
+        section("Appearance")
+        setting("Fetch site icons", iconPrefs.getBoolean("enabled", true), true,
+            mark(MaterialRoundedIcon.Download), form()) { on ->
+            iconPrefs.edit().putBoolean("enabled", on).apply()
+            if (!on) Favicon.retire()
+        }
+        label("Contacts each login site directly to load its icon.")
+        setting("Hide Trash items older than 30 days", listPrefs.getBoolean("hideOlderTrash", false), true,
+            mark(MaterialRoundedIcon.Delete), form()) { on ->
+            listPrefs.edit().putBoolean("hideOlderTrash", on).apply()
+            olderTrashIds = if (on) null else emptySet()
+        }
+        label("Only on this device. Turn this off to see all items again. Nothing is deleted.")
         val token = epoch
         val current = page
         worker.execute {
             if (token != epoch) return@execute
-            val verified = runCatching { session.account() }.getOrNull()
+            val verified = runCatching { session.owner() }.getOrNull()
             val available = runCatching { screenSession.available() }.getOrDefault(false)
             timer.post {
                 if (token != epoch || current !== page || !unlocked) return@post
@@ -820,9 +997,12 @@ class MainActivity : Activity() {
                 }
                 val linked = syncPrefs.getString("account", null)
                 val disabled = syncPrefs.getBoolean("off", false)
-                val sync = syncToggleState(linked, verified, disabled)
+                val local = syncPrefs.getString("local", null)
+                val rebind = verified?.local != null && linked == verified.account && local != verified.local
+                val sync = syncToggleState(if (rebind) null else linked, verified?.account, disabled)
                 section("Sync")
-                setting("Sync with Centeral", sync.checked, sync.available, mark(MaterialRoundedIcon.Devices), form(),
+                if (rebind) label("Turn on sync to confirm this MySync device.")
+                setting("Sync with MySync", sync.checked, sync.available, mark(MaterialRoundedIcon.Devices), form(),
                     deferEnable = true) { on ->
                     if (on) {
                         // The displayed account is not an authorization to
@@ -830,23 +1010,26 @@ class MainActivity : Activity() {
                         busy = true
                         progress.visibility = View.VISIBLE
                         worker.execute {
-                            val observed = if (token == epoch) runCatching { session.account() }.getOrNull() else null
+                            val observed = if (token == epoch) runCatching { session.owner() }.getOrNull() else null
                             timer.post applyOptIn@{
                                 if (token != epoch) return@applyOptIn
                                 busy = false
                                 if (current !== page || !unlocked) return@applyOptIn
                                 progress.visibility = View.GONE
-                                val selected = confirmedSyncOptIn(verified, observed)
+                                val selected = confirmedSyncOptIn(verified?.account, observed?.account)
+                                    ?.takeIf { verified == observed }
                                 val unchanged = syncPrefs.getString("account", null) == linked &&
+                                    syncPrefs.getString("local", null) == local &&
                                     syncPrefs.getBoolean("off", false) == disabled
                                 if (selected != null && unchanged) {
                                     syncPrefs.edit().remove("off").putString("account", selected).apply {
+                                        putString("local", observed?.local)
                                         if (linked != selected) remove("pending")
                                     }.apply()
                                 }
                                 settings(previous)
                                 notice = if (selected != null && unchanged) "Applies on next unlock."
-                                    else "Centeral account changed. Try again."
+                                    else "MySync account changed. Try again."
                             }
                         }
                     } else {
@@ -859,9 +1042,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun afterChange(rows: List<LoginRow>, account: String? = sessionAccount) {
+    private fun syncChange() {
+        sessionAccount?.let { exchange(it, newDemand = true) }
+    }
+
+    private fun afterChange(rows: List<LoginRow>, account: String? = sessionAccount, reopen: Boolean = false) {
         currentRows = rows
-        showRows(rows, retry = false)
+        localCategories(if (reopen) savedSection(listPrefs.getString("section", "")) else "")
+        if (reopen) scheduleImages()
         if (account != null) exchange(account, newDemand = true)
     }
 
@@ -879,13 +1067,14 @@ class MainActivity : Activity() {
             recordSyncPending(account)
             return
         }
-        when (syncAdmission(link, account, busy, syncing)) {
+        when (syncAdmission(link, account, busy || categoryLoading || pendingTrash.inFlight, syncing)) {
             SyncAdmission.IGNORE -> return
             SyncAdmission.DEFER -> { recordSyncPending(account); return }
             SyncAdmission.START -> Unit
         }
         val token = epoch
         val visit = checkNotNull(syncVisit.ready())
+        timer.removeCallbacks(retrySync)
         syncing = true
         val demand = syncPrefs.ensureDemand()
         worker.execute {
@@ -894,18 +1083,20 @@ class MainActivity : Activity() {
             // settings disconnect may race with queued (not yet admitted) work.
             val admitted = syncVisit.permits(visit) && !syncPrefs.getBoolean("off", false) &&
                 syncPrefs.getString("account", null) == account
-            val merged = if (admitted) runCatching { session.exchange(account) }.getOrNull() else null
+            val merged = if (admitted) runCatching { session.exchangeUpdate(account) }.getOrNull() else null
             timer.post {
                 if (token != epoch) return@post
                 syncing = false
                 if (merged != null) {
                     // An already-admitted transaction may have committed
                     // locally even if sync was disconnected in the meantime.
-                    currentRows = merged
-                    updateList?.invoke(merged)
+                    val changed = merged.rows != currentRows
+                    if (changed) currentRows = merged.rows
+                    if (merged.refresh) updateList?.invoke(currentRows)
+                    else if (changed) repaintList?.invoke() ?: updateList?.invoke(currentRows)
                     if (syncLink().permits(account)) {
                         syncPrefs.completeDemand(demand)
-                        if (notice == SYNC_RETRY_MESSAGE) notice = ""
+                        retryMs = 5000L
                         if (syncPrefs.getBoolean("pending", false)) wakeOwnSync()
                     }
                 } else when (syncFailure(syncLink(), account, admitted, session.active())) {
@@ -916,7 +1107,10 @@ class MainActivity : Activity() {
                     }
                     SyncFailure.RETRY -> {
                         recordSyncPending(account)
-                        notice = SYNC_RETRY_MESSAGE
+                        if (syncWakeReady()) {
+                            timer.postDelayed(retrySync, retryMs)
+                            retryMs = (retryMs * 2).coerceAtMost(60000L)
+                        }
                     }
                     SyncFailure.IGNORE -> {
                         // This Activity may have revalidated a new foreground
@@ -931,43 +1125,184 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun vaultBar(openSettings: () -> Unit) {
-        val bar = ReverbTopBarLayout(this, density.density, colors)
-        fun tool(slot: Slot, name: String, glyph: android.graphics.drawable.Drawable, run: () -> Unit) {
-            val button = ReverbToolbarActionView(this, density.density, colors, { root }, name, rolePresent = true)
-            button.setGlyph(glyph.mutate().apply { setTint(colors.muted) }, colors.muted)
-            button.accessibilityAction.tooltipText = name
-            button.accessibilityAction.filterTouchesWhenObscured = true
-            button.bindToolbarAction(density.density, colors, true, NativeToolbarActionTone.MUTED) {
-                if (!busy) { hide(); run() }
+    private fun popup(anchor: View, items: List<NativeMenuAction<Int>>) {
+        if (!anchor.isAttachedToWindow || !anchor.isShown || busy) return
+        val icons = object : NativeMenuIcons<Int> {
+            override val check = R.drawable.mypass_login
+            override fun create(context: Context, icon: Int, color: Int) =
+                ImageView(context).also { bind(it, icon, color) }
+            override fun bind(view: View, icon: Int, color: Int) {
+                val glyph = if (icon == 0) mark(MaterialRoundedIcon.Check) else requireNotNull(getDrawable(icon))
+                (view as ImageView).setImageDrawable(glyph.mutate().apply { setTint(color) })
             }
-            bar.addToolbarSlot(button, slot)
         }
-        tool(Slot.START, "Settings", mark(MaterialRoundedIcon.Settings), openSettings)
-        bar.addToolbarSlot(ImageView(this).apply {
+        lateinit var menu: NativePopupMenu<Int>
+        menu = NativePopupMenu(anchor, density, appearance.typography, fonts, colors,
+            NativeVerticalScrollState(), requireNotNull(motion.coroutineContext[MonotonicFrameClock]),
+            motion, icons, appearance.modals.anchoredPanel,
+            onDismissRequest = { menu.expanded(false) },
+            onTerminal = { controls.remove(menu); menu.close() })
+        menu.bindActions(items.map { item -> item.copy(onClick = {
+            if (menu.acceptAction()) {
+                // Android releases menu focus asynchronously. Wait for the
+                // Activity before starting a picker or a sensitive operation.
+                val select = {
+                    if (anchor.isAttachedToWindow && anchor.isShown && foreground && !busy) item.onClick()
+                }
+                if (hasWindowFocus()) select() else if (foreground) afterMenu = select
+            }
+        }) })
+        controls.add(menu)
+        menu.show()
+    }
+
+    private fun addMenu(bar: LinearLayout, label: String, open: (View) -> Unit) {
+        lateinit var anchor: View
+        anchor = icon(bar, label, MaterialRoundedIcon.Add) { open(anchor) }
+    }
+
+    private fun searchField(bar: LinearLayout?, hint: String, initial: String): EditText {
+        lateinit var toggle: () -> Unit
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val editor = field(hint, initial, row = row)
+        editor.imeOptions = editor.imeOptions or EditorInfo.IME_ACTION_SEARCH
+        val (title, find) = if (bar == null) vaultBar(row) { toggle() } else {
+            val heading = bar.getChildAt(1)
+            bar.addView(row, 2, LinearLayout.LayoutParams(0, -2, 1f))
+            icon(bar, hint, MaterialRoundedIcon.Search) { toggle() }
+            heading to bar.getChildAt(bar.childCount - 1)
+        }
+        fun visible(show: Boolean) {
+            title.visibility = if (show) View.GONE else View.VISIBLE
+            find.visibility = title.visibility
+            row.visibility = if (show) View.VISIBLE else View.GONE
+            if (bar != null) for (i in 3 until bar.childCount) {
+                val action = bar.getChildAt(i)
+                if (action !== find) action.visibility = title.visibility
+            }
+        }
+        visible(initial.isNotEmpty())
+        val previous = back
+        toggle = {
+            if (row.visibility == View.VISIBLE) {
+                editor.clearFocus()
+                window.insetsController?.hide(WindowInsets.Type.ime())
+                visible(false)
+                editor.hint = hint
+                editor.text.clear()
+            } else {
+                visible(true)
+                editor.requestFocus()
+                window.insetsController?.show(WindowInsets.Type.ime())
+            }
+        }
+        back = { if (row.visibility == View.VISIBLE) toggle() else previous?.invoke() }
+        icon(row, "Close search", MaterialRoundedIcon.Close, run = toggle)
+        return editor
+    }
+
+    private fun vaultBar(row: LinearLayout, search: () -> Unit): Pair<View, View> {
+        fun tool(name: String, glyph: android.graphics.drawable.Drawable, run: () -> Unit) =
+            NativeMaterialButtonView(this, appearance.buttons.raisedIcon, density, fonts) {
+                if (!busy) { hide(); run() }
+            }.apply {
+                bind("", true, colors.buttonPalette)
+                setLeadingIcon(glyph.mutate())
+                contentDescription = name
+                tooltipText = name
+                filterTouchesWhenObscured = true
+                controls.add(this)
+            }
+        val lock = tool("Lock", requireNotNull(getDrawable(R.drawable.mypass_lock))) { lockNow() }
+        val change = tool("Change vault", mark(MaterialRoundedIcon.Folder)) {
+            screen(previous = { localCategories() })
+            heading("Vaults") { localCategories() }
+            val vaults = form()
+            navigationRow(vaults, "Personal", R.drawable.mypass_folder) { localCategories() }
+            navigationRow(vaults, "Settings", R.drawable.mypass_key) { settings { localCategories() } }
+        }
+        val start = NativeMergedActionLayout(this, listOf(lock, change), colors)
+        val end = NativeMergedActionLayout(this, listOfNotNull(
+            tool("Search vault", mark(MaterialRoundedIcon.Search), search),
+            tool("Password generator", mark(MaterialRoundedIcon.Shuffle)) { generator() }
+        ), colors)
+        val title = ImageView(this).apply {
             setImageResource(R.mipmap.mypass)
-            contentDescription = "MyPass"
-        }, Slot.CENTER)
-        tool(Slot.END, "Lock", requireNotNull(getDrawable(R.drawable.mypass_lock))) { lockNow() }
-        page.addView(bar, LinearLayout.LayoutParams(-1, -2).apply {
+            contentDescription = "My Pass"
+            isAccessibilityHeading = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val tools = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPaddingRelative(dp(8), 0, dp(8), 0)
+            addView(start, dp(96), dp(48))
+            addView(title, LinearLayout.LayoutParams(0, dp(40), 1f))
+            addView(row, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(end, dp(96), dp(48))
+        }
+        val header = FrameLayout(this).apply {
+            addView(ReverbTopBarLayout(this@MainActivity, density.density, colors), -1, -2)
+            addView(tools, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
+        }
+        page.addView(header, LinearLayout.LayoutParams(-1, -2).apply {
             setMargins(-dp(14), -dp(8), -dp(14), dp(8))
         })
+        return title to end
+    }
+
+    private fun createAction(list: ListView, name: String, add: (View) -> Unit): View {
+        val recipe = appearance.buttons.filled.copy(surface = appearance.buttons.largeRaisedIcon.surface)
+        lateinit var button: NativeMaterialButtonView
+        button = NativeMaterialButtonView(this, recipe, density, fonts) {
+            if (!busy) { hide(); add(button) }
+        }.apply {
+            bind("", true, colors.buttonPalette)
+            setLeadingIcon(mark(MaterialRoundedIcon.Add))
+            contentDescription = name
+            tooltipText = name
+            filterTouchesWhenObscured = true
+        }
+        controls.add(button)
+        val floating = NativeFloatingActionRecipe.Default
+        root.addView(button, 1, floating.layoutParams(this))
+        (status.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(84)
+        list.clipToPadding = false
+        controls.add(floating.bindScrollClearance(button, list))
+        return button
     }
 
     private fun heading(name: String, previous: () -> Unit) = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
-        page.addView(this, -1, -2)
+        val frame = (page.parent as? ScrollView)?.parent as? LinearLayout
+        if (frame == null) page.addView(this, -1, -2) else {
+            setPaddingRelative(dp(14), dp(8), dp(14), 0)
+            frame.addView(this, 0, LinearLayout.LayoutParams(-1, -2))
+        }
         icon(this, "Back", MaterialRoundedIcon.ArrowBack, run = previous)
-        label(name, TITLE_LARGE, this)
+        label(name, TITLE_LARGE, this).setTextLayout(maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 
-    private inner class VaultRow(copy: Boolean = false) : LinearLayout(this@MainActivity) {
+    private inner class VaultRow : LinearLayout(this@MainActivity) {
         private val item = LinearLayout(context)
         private val marker = FrameLayout(context)
+        private val favicon = ImageView(context).apply {
+            visibility = GONE
+            background = android.graphics.drawable.ColorDrawable(colors.surface)
+        }
         private val title = design.paragraph(context, "", TITLE_MEDIUM)
         private val subtitle = ParagraphView(context, appearance.typography[BODY_MEDIUM], density, fonts, colors.muted)
         private var initial = ""
-        var login: LoginRow? = null
+        private var inline: LiveCode? = null
+
+        fun code(entry: Entry?) {
+            if (entry == null) {
+                inline?.let { removeView(it) }
+                inline = null
+            } else {
+                val strip = inline ?: LiveCode(true).also { addView(it, -2, -2); inline = it }
+                strip.bind(entry.id, entry.imported)
+            }
+        }
 
         init {
             gravity = Gravity.CENTER_VERTICAL
@@ -986,14 +1321,14 @@ class MainActivity : Activity() {
             }
             item.addView(stack, LayoutParams(0, -2, 1f))
             addView(item, LayoutParams(0, -2, 1f))
-            if (copy) icon(this, "Copy password", MaterialRoundedIcon.ContentCopy) { login?.let(::copyLoginPassword) }
         }
 
-        fun bind(name: String, summary: String, open: () -> Unit) {
+        fun bind(name: String, summary: String, origin: String = "", checked: Boolean = false,
+                 select: (() -> Unit)? = null, open: () -> Unit) {
             title.setText(name)
             subtitle.setText(summary)
             subtitle.visibility = if (summary.isBlank()) GONE else VISIBLE
-            val letter = name.trim().take(1).uppercase()
+            val letter = if (checked) "✓" else name.trim().take(1).uppercase().ifEmpty { "?" }
             if (initial != letter) {
                 initial = letter
                 marker.removeAllViews()
@@ -1002,160 +1337,105 @@ class MainActivity : Activity() {
                     it.bind(colors)
                     marker.addView(it.view, -1, -1)
                 }
+                marker.addView(favicon, -1, -1)
             }
+            if (!checked && origin.isNotBlank() && iconPrefs.getBoolean("enabled", true)) Favicon.bind(favicon, origin)
+            else Favicon.clear(favicon)
+            item.isSelected = checked
+            item.setOnLongClickListener(if (select == null) null else View.OnLongClickListener {
+                if (!busy) select()
+                true
+            })
+            item.isLongClickable = select != null
             item.contentDescription = listOf(name, summary).filter{it.isNotBlank()}.joinToString(", ")
             item.setOnClickListener { if (!busy) open() }
-            if (childCount > 1) getChildAt(1).visibility = if (login == null) GONE else VISIBLE
         }
     }
 
-    private fun showRows(rows: List<LoginRow>, trash: Boolean = false, query: String = "", retry: Boolean = true) {
-        screen(list = true, previous = { if (trash) showRows(currentRows) else lockNow() })
-        val linked = sessionAccount
-        lateinit var search: EditText
-        if (trash) {
-            val bar = heading("Trash") { showRows(currentRows) }
-            icon(bar, "Lock", null) { lockNow() }
-        } else vaultBar {
-            val text = search.text.toString()
-            settings { showRows(currentRows, false, text) }
-        }
-        search = field(if (trash) "Search trash" else "Search logins", query)
-        val searchRow = search.parent as LinearLayout
-        val center = LinearLayout(this).apply {
+    private fun detailPanel(title: String): NativeGroupLayout {
+        section(title)
+        return form()
+    }
+
+    private fun detailField(panel: NativeGroupLayout, name: String, text: String? = null,
+                            read: (((CharArray) -> Unit) -> Unit)? = null) {
+        val line = fieldRow(panel)
+        val stack = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(48))
+            setPaddingRelative(dp(16), dp(10), dp(4), dp(10))
+            addView(ParagraphView(context, appearance.typography[LABEL_LARGE], density, fonts, colors.muted).apply {
+                setText(name)
+                setPadding(0, 0, 0, dp(3))
+            }, -1, -2)
         }
-        page.addView(center, LinearLayout.LayoutParams(-1, 0, 1f))
-        if (!trash) {
-            val add = { edit(null) { showRows(currentRows) } }
-            val button = LinearLayout(this)
-            center.addView(button, dp(176), -2)
-            action("New login", true, button, add).setLeadingIcon(mark(MaterialRoundedIcon.Add))
-            icon(searchRow, "New login", MaterialRoundedIcon.Add, run = add)
-        }
-        var available = rows.filter { it.deleted == trash }
-        fun originFirst(items: List<LoginRow>) = originFirstLoginKeys(items.asSequence()
-            .filterNot { it.conflict }.map { Triple(it.title, it.user, it.origin) })
-        var originFirstKeys = originFirst(available)
-        var visible = available
-        val adapter = object : BaseAdapter() {
-            override fun getCount() = visible.size
-            override fun getItem(position: Int) = visible[position]
-            override fun getItemId(position: Int) = position.toLong()
-            override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
-                val row = getItem(position)
-                return (recycled as? VaultRow ?: VaultRow(true)).apply {
-                    login = row.takeUnless { it.deleted || it.conflict }
-                    val summary = if (row.conflict) "Conflict" else loginIdentitySummary(
-                        row.user, row.origin, (row.title to row.user) in originFirstKeys)
-                    bind(row.title, summary) {
-                        val current = search.text.toString()
-                        detail(row) { showRows(currentRows, trash, current) }
-                    }
+        line.addView(stack, LinearLayout.LayoutParams(0, -2, 1f))
+        if (text != null) {
+            stack.addView(design.paragraph(this, text, BODY_LARGE), -1, -2)
+            icon(line, "Copy $name", MaterialRoundedIcon.ContentCopy) {
+                if (hasWindowFocus()) {
+                    val chars = text.toCharArray()
+                    try { copySecret(chars) } finally { chars.fill('\u0000') }
                 }
             }
+            return
         }
-        val list = ListView(this).apply {
-            filterTouchesWhenObscured = true
-            nativePanel(colors)
-            setEdgeEffectColor(colors.primary)
-            divider = null
-            selector = android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
-            this.adapter = adapter
+        val request = requireNotNull(read)
+        val value = appearance.compactField.createField(this, colors).apply {
+            hint = "••••••••"
+            isSaveEnabled = false
+            keyListener = null
+            isFocusable = false
+            isLongClickable = false
+            isCursorVisible = false
+            isSingleLine = false
+            background = null
+            setPadding(0, 0, 0, 0)
+            minimumHeight = 0
+            minHeight = 0
         }
-        val space = FrameLayout(this)
-        space.addView(list, -1, -2)
-        page.addView(space, LinearLayout.LayoutParams(-1, 0, 1f))
-        if (!trash) {
-            val tools = LinearLayout(this)
-            page.addView(tools, -1, -2)
-            action("Authenticator", group = tools) { openCodes() }
-            icon(tools,"Cards and identities",MaterialRoundedIcon.Folder) { localCategories() }
-            action("Trash", group = tools) { showRows(currentRows, true) }.setLeadingIcon(mark(MaterialRoundedIcon.Delete))
-            if (linked != null) icon(tools, "Sync now", MaterialRoundedIcon.Loop) { exchange(linked, newDemand = true) }
+        stack.addView(value, -1, -2)
+        val subject = if (name == "Password") "password" else name
+        eye(line, subject) { shown ->
+            request { chars ->
+                value.setText(chars, 0, chars.size)
+                shown { value.text.clear() }
+            }
         }
-        fun filter(q: String) {
-            visible = available.filter { it.title.contains(q, true) || it.user.contains(q, true) || it.origin.contains(q, true) }
-            adapter.notifyDataSetChanged()
-        }
-        search.doAfterTextChanged { filter(it.toString()) }
-        updateList = { latest ->
-            available = latest.filter { it.deleted == trash }
-            originFirstKeys = originFirst(available)
-            val empty = available.isEmpty() && search.text.isEmpty()
-            center.visibility = if (empty && !trash) View.VISIBLE else View.GONE
-            searchRow.visibility = if (empty) View.GONE else View.VISIBLE
-            space.visibility = if (empty && !trash) View.GONE else View.VISIBLE
-            filter(search.text.toString())
-        }
-        updateList?.invoke(rows)
-        if (linked == null) return
-        val token = epoch
-        listWake = { if (epoch == token && syncWakeReady() && syncLink().permits(linked)) exchange(linked) }
-        activateSyncWake()
-        if (retry && syncPrefs.getBoolean("pending", false)) wakeOwnSync()
+        icon(line, "Copy $subject", MaterialRoundedIcon.ContentCopy) { request { copySecret(it) } }
     }
 
     private fun detail(row: LoginRow, previous: () -> Unit) {
         screen(previous = previous)
-        val heading = heading(row.title, previous)
-        if (!row.deleted && !row.conflict) {
-            icon(heading, "Edit login", MaterialRoundedIcon.Edit) { edit(row) { detail(row, previous) } }
-            icon(heading, "Move to Trash", MaterialRoundedIcon.Delete) {
-                runTask("Unlock to check Trash.", job = { session.trash(row) }) { afterChange(it) }
+        val owner = localOwner()
+        val bar = heading(row.title, previous)
+        val active = !row.deleted && !row.conflict
+        if (active) {
+            archiveAction(bar, row.id, previous)
+            icon(bar, "Edit login", MaterialRoundedIcon.Edit) { edit(row) { detail(row, previous) } }
+            icon(bar, "Move to Trash", MaterialRoundedIcon.Delete) {
+                trashSelected(listOf(row.id), previous)
             }
         }
-        fun property(name: String, text: String) {
-            section(name)
-            val line = fieldRow(form())
-            label(text, BODY_LARGE, line).setPaddingRelative(dp(12), dp(8), 0, dp(8))
-            icon(line, "Copy $name", MaterialRoundedIcon.ContentCopy) {
-                val data = text.toCharArray()
-                try { copySecret(data) } finally { data.fill('\u0000') }
+        if (row.user.isNotEmpty() || active) {
+            val panel = detailPanel("Login details")
+            if (row.user.isNotEmpty()) detailField(panel, "Username", row.user)
+            if (active) detailField(panel, "Password") { use ->
+                runTask("Unlock to retry.", job = { session.reveal(row) }) { chars ->
+                    try { if (hasWindowFocus()) use(chars) } finally { chars.fill('\u0000') }
+                }
             }
         }
-        if (row.user.isNotEmpty()) property("Username", row.user)
+        if (active && row.hasTotp) liveVerification(row.id)
+        if (row.origin.isNotEmpty()) detailField(detailPanel("Websites"), "Website", row.origin)
+        if (active && row.hasNotes) displayLocal(owner, sensitive = true, job = { session.loginNotes(row) }) { chars ->
+            try { detailField(detailPanel("Additional information"), "Notes", String(chars)) }
+            finally { chars.fill('\u0000') }
+        }
         when {
             row.conflict -> label("Conflicting versions. Editing is disabled.")
-            row.deleted -> action("Restore", true) {
-                runTask("Unlock to check Restore.", job = { session.restore(row) }) { afterChange(it) }
+            row.deleted -> icon(bar, "Restore", MaterialRoundedIcon.Undo) {
+                runTask("Unlock to check Restore.", job = { session.restore(row) }) { currentRows = it; previous(); syncChange() }
             }
-            else -> {
-                section("Password")
-                val line = fieldRow(form())
-                val value = appearance.compactField.createField(this, colors).apply {
-                    hint = "••••••••"
-                    isSaveEnabled = false
-                    isSingleLine = true
-                    keyListener = null
-                    isFocusable = false
-                    isLongClickable = false
-                    isCursorVisible = false
-                }
-                line.addView(value, LinearLayout.LayoutParams(0, -2, 1f))
-                eye(line) { shown ->
-                    runTask("Unlock to retry.", job = { session.reveal(row) }) { chars ->
-                        try {
-                            if (hasWindowFocus()) {
-                                value.setText(chars, 0, chars.size)
-                                shown { value.text.clear() }
-                            }
-                        } finally { chars.fill('\u0000') }
-                    }
-                }
-                icon(line, "Copy password", MaterialRoundedIcon.ContentCopy) { copyLoginPassword(row) }
-            }
-        }
-        if (row.origin.isNotEmpty()) property("Website", row.origin)
-    }
-
-    private fun copyLoginPassword(row: LoginRow) {
-        runTask("Unlock to retry.", job = { session.reveal(row) }) { chars ->
-            try {
-                if (hasWindowFocus()) copySecret(chars)
-            } finally { chars.fill('\u0000') }
         }
     }
 
@@ -1167,6 +1447,7 @@ class MainActivity : Activity() {
         fun clear() {
             if(this is Value<*>) when(val discarded=value) {
                 is CharArray -> discarded.fill('\u0000')
+                is VerificationCode -> discarded.clear()
                 is LocalEditFields -> discarded.clear()
                 else -> Unit
             }
@@ -1177,22 +1458,26 @@ class MainActivity : Activity() {
     private fun localFocused(owner:Any):Boolean = localScreenOwner===owner && unlocked && session.active() &&
         foreground && hasWindowFocus() && !isFinishing && !isDestroyed
 
+    private fun <T> displayLocal(owner: Any, sensitive: Boolean = false, job: () -> T, done: (T) -> Unit) =
+        runLocalTask(owner, sensitive = sensitive, display = true, job = job, done = done)
+
     /** A prior view may never publish details or refresh a replacement view;
      * the ordinary session epoch also still fences every actual worker. */
     private fun <T> runLocalTask(owner:Any,error:String="Unlock to retry.",secret:CharArray?=null,
-                                 sensitive:Boolean=false,restartPages:Boolean=true,job:()->T,done:(T)->Unit):Unit {
+                                 sensitive:Boolean=false,restartPages:Boolean=true,display:Boolean=false,job:()->T,done:(T)->Unit):Unit {
         if(localScreenOwner!==owner || !unlocked || !session.active() || (sensitive&&!localFocused(owner))) {
             secret?.fill('\u0000');return
         }
-        val ticket=if(sensitive)localDisclosure.begin() else null
+        val gate=if(display)displayDisclosure else localDisclosure
+        val ticket=if(sensitive)gate.begin() else null
         try {
-            runTask<LocalTaskResult<T>>(error,secret,job={
-                if(ticket!=null&&!localDisclosure.permits(ticket)) LocalTaskResult.Retired
+            runTask<LocalTaskResult<T>>(error,secret,displayOwner=if(display)owner else null,job={
+                if(ticket!=null&&!gate.permits(ticket)) LocalTaskResult.Retired
                 else try {LocalTaskResult.Value(job())}
                 catch(e:StaleLocalRows){LocalTaskResult.Stale(e)}
                 catch(e:LocalPageChanged){LocalTaskResult.PageChanged(e)}
             }) { result ->
-                val admitted=ticket==null || (localDisclosure.claim(ticket)&&localFocused(owner))
+                val admitted=ticket==null || (gate.claim(ticket)&&localFocused(owner))
                 if(!admitted || localScreenOwner!==owner || !unlocked || !session.active()) {
                     result.clear();return@runTask
                 }
@@ -1200,7 +1485,7 @@ class MainActivity : Activity() {
                     is LocalTaskResult.Value -> done(result.value)
                     is LocalTaskResult.Stale -> {
                         val stale=result.failure
-                        showLocalItems(stale.kind,stale.rows,stale.trash)
+                        localCategories(if (stale.trash) "Trash" else stale.kind.plural)
                         notice="Entry changed. Open it again."
                     }
                     is LocalTaskResult.PageChanged -> {
@@ -1209,7 +1494,7 @@ class MainActivity : Activity() {
                         // only the metadata list once, using the current owner.
                         if(restartPages) runLocalTask(owner,restartPages=false,
                             job={session.localItems(changed.kind,changed.trash)}) {
-                            showLocalItems(changed.kind,it,changed.trash)
+                            localCategories(if (changed.trash) "Trash" else changed.kind.plural)
                             notice="List changed. Refreshed."
                         } else {
                             localCategories()
@@ -1221,71 +1506,1464 @@ class MainActivity : Activity() {
             }
         } catch(e:RuntimeException) {
             secret?.fill('\u0000')
-            if(ticket!=null)localDisclosure.claim(ticket)
+            if(ticket!=null)gate.claim(ticket)
             throw e
         }
     }
 
-    private fun localCategories() {
-        screen(previous={showRows(currentRows)})
-        val owner=localOwner()
-        heading("Vault items"){showRows(currentRows)}
-        section("On this device")
-        for(kind in LocalKind.entries) action(kind.plural) { openLocalItems(owner,kind) }
-    }
-
-    private fun openLocalItems(owner:Any,kind:LocalKind,trash:Boolean=false) {
-        runLocalTask(owner,job={session.localItems(kind,trash)}){showLocalItems(kind,it,trash)}
-    }
-
-    private fun showLocalItems(kind:LocalKind,items:List<LocalRow>,trash:Boolean=false,query:String="") {
-        val previous={if(trash) showLocalItems(kind,items,false) else localCategories()}
-        screen(list=true,previous=previous)
-        val owner=localOwner()
-        val rows=items.filter{it.deleted==trash}
-        val bar=heading(if(trash) "${kind.singular} trash" else kind.plural,previous)
-        val add = {if(localFocused(owner)) editLocalItem(kind,null,null){showLocalItems(kind,items)}}
-        if(!trash) {
-            icon(bar,"${kind.singular} trash",MaterialRoundedIcon.Delete){
-                if(localScreenOwner===owner && unlocked) showLocalItems(kind,items,true)
+    private val archive by lazy { getSharedPreferences("personal-archive", MODE_PRIVATE) }
+    private var archivedIds: Set<String> = emptySet()
+    private var olderTrashIds: Set<String>? = emptySet()
+    private fun archived(id: String) = id.take(32).let { it in archivedIds || archive.contains(it) }
+    private fun archiveAction(bar: LinearLayout, id: String, previous: () -> Unit) {
+        val stored = archived(id)
+        icon(bar, if (stored) "Unarchive" else "Archive", if (stored) MaterialRoundedIcon.Undo else null, R.drawable.mypass_archive) {
+            val key = id.take(32)
+            runTask("Unlock to retry.", job = { runCatching { session.archived(id, !stored) } }) { result ->
+                if (!session.active()) lockNow()
+                else if (result.isFailure || (key in result.getOrThrow()) == stored) notice = "Entry changed. Open it again."
+                else {
+                    archivedIds = result.getOrThrow()
+                    archive.edit().remove(key).apply()
+                    previous()
+                    syncChange()
+                    notice = if (stored) "Returned to vault" else "Archived"
+                }
             }
-            if(rows.isNotEmpty()) icon(bar,"New ${kind.singular.lowercase()}",MaterialRoundedIcon.Add,run=add)
         }
-        section("On this device")
-        if(rows.isEmpty()) {
-            if(!trash) action("New ${kind.singular.lowercase()}",true,run=add)
+    }
+
+    private fun shareDuplicates(groups: List<List<String>>, entries: List<Entry>) {
+        if (!foreground || !unlocked) return
+        val visible = entries.filterNot { it.deleted }.associateBy { it.id }
+        val shared = groups.mapNotNull { ids ->
+            val matches = ids.distinct().mapNotNull { visible[it]?.metadata }
+            val first = matches.firstOrNull() ?: return@mapNotNull null
+            if (matches.size < 2 || first.site.isEmpty()) return@mapNotNull null
+            DuplicateReview.Group(first.site, first.user, matches.size)
+        }
+        DuplicateReview.publish(shared)
+        notice = if (shared.isEmpty()) "No groups to share" else "Shared for 2 minutes or until you leave this screen"
+    }
+
+    private sealed interface SearchRow
+    private class Group(val key: String, val title: String, val count: Int, val folded: Boolean) : SearchRow
+    private class Entry(val id: String, name: String, val type: String, val deleted: Boolean,
+                        user: String = "", val origin: String = "", val hasFiles: Boolean = false, val hasTotp: Boolean = false,
+                        val conflict: Boolean = false, val imported: Boolean = false, val open: () -> Unit) : SearchRow {
+        val metadata = VaultSearch(name, user, origin)
+        fun sameAs(other: Entry) = id == other.id && deleted == other.deleted && conflict == other.conflict &&
+            hasFiles == other.hasFiles && hasTotp == other.hasTotp && type == other.type && imported == other.imported &&
+            metadata.name == other.metadata.name && metadata.user == other.metadata.user && origin == other.origin
+    }
+
+    private val pendingTrash = PendingTrash()
+    private var repaintList: (() -> Unit)? = null
+
+    private fun trashSelected(ids: List<String>, previous: (() -> Unit)? = null) {
+        if (!unlocked || !foreground || !hasWindowFocus()) return
+        if (!pendingTrash.begin(ids)) {
+            notice = if (ids.size > 4096) "Select up to 4,096 items." else "Refresh your selection."
             return
         }
-        val search=field(if(trash)"Search trash" else "Search ${kind.plural.lowercase()}",query)
-        var visible=rows
-        val adapter=object:BaseAdapter(){
-            override fun getCount()=visible.size
-            override fun getItem(position:Int)=visible[position]
-            override fun getItemId(position:Int)=position.toLong()
-            override fun getView(position:Int,recycled:View?,parent:ViewGroup):View {
-                val row=getItem(position)
-                return (recycled as? VaultRow?:VaultRow()).apply {
-                    bind(row.title,if(row.conflict)"Conflict" else ""){
-                        if(localScreenOwner===owner && unlocked)
-                            localDetail(row){showLocalItems(kind,items,trash,search.text.toString())}
+        val token = epoch
+        repaintList?.invoke()
+        val selected = ids.toHashSet()
+        val nativeLogin = currentRows.any { it.id in selected }
+        sessionAccount?.let(::recordSyncPending)
+        worker.execute {
+            if (token != epoch) return@execute
+            val changed = runCatching { session.trashBatch(ids) }.getOrDefault(false)
+            val rows = if (changed && nativeLogin) runCatching { session.logins() }.getOrNull() else null
+            timer.post {
+                if (token != epoch) return@post
+                pendingTrash.complete(ids, changed)
+                if (!session.active()) { lockNow(); return@post }
+                if (rows != null) currentRows = rows
+                if (changed) syncChange() else {
+                    repaintList?.invoke()
+                    if (syncPrefs.getBoolean("pending", false)) wakeOwnSync()
+                }
+                notice = if (changed) "Moved ${ids.size} to Trash" else "Could not move items to Trash. List restored."
+            }
+        }
+        // Enqueue the mutation first. A detail screen's return load must see
+        // its result, and the original folder is already filtered optimistically.
+        previous?.invoke()
+    }
+
+    private fun localCategories(folder: String = "", initial: String = "") =
+        localCategories(folder, initial, SearchBy.ALL)
+
+    private fun localCategories(folder: String, initial: String, initialScope: SearchBy,
+                                position: VaultPosition? = null, returnTo: (() -> Unit)? = null,
+                                initialGroup: SearchBy = SearchBy.ALL, folds: VaultFolds = VaultFolds(),
+                                suggested: AuthenticatorTransfer.Account? = null) {
+        if (unlocked && (folder.isEmpty() || folder in sections)) listPrefs.edit().putString("section", folder).apply()
+        val attaching = folder == "Attach to note"
+        val linking = folder == "Choose login"
+        val review = folder == "Duplicates"
+        val sources = CategoryScope(folder)
+        val home = returnTo ?: { localCategories() }
+        var restore = position
+        lateinit var previous: () -> Unit
+        lateinit var remember: () -> Unit
+        screen(list = true, previous = if (folder.isEmpty()) ({ moveTaskToBack(true); Unit }) else home)
+        val owner = localOwner()
+        val toolbar = if (folder.isEmpty()) null else heading(folder, home)
+        var scope = initialScope
+        var grouping = initialGroup
+        lateinit var render: () -> Unit
+        val search = searchField(toolbar, if (folder.isEmpty()) "Search vault" else "Search " + folder.lowercase(), initial)
+        val normalBar = page.getChildAt(0)
+        toolbar?.let { bar ->
+            if (folder in listOf("All items", "Logins", "Archive", "Trash", "Authenticator")) {
+                lateinit var anchor: View
+                anchor = icon(bar, "Group by", MaterialRoundedIcon.FormatListBulleted) {
+                    popup(anchor, SearchBy.entries.map { by ->
+                        val glyph = when (by) {
+                            SearchBy.ALL -> R.drawable.mypass_folder
+                            SearchBy.USER -> R.drawable.mypass_identity
+                            else -> R.drawable.mypass_login
+                        }
+                        NativeMenuAction(if (by == SearchBy.ALL) "No grouping" else by.label,
+                            if (grouping == by) 0 else glyph) {
+                            grouping = by
+                            render()
+                        }
+                    })
+                }
+            }
+            if (folder == "Logins") {
+                icon(bar, "Review duplicates", MaterialRoundedIcon.ContentCopy) {
+                    remember()
+                    localCategories("Duplicates", "", SearchBy.ALL, returnTo = previous)
+                }
+            }
+            LocalKind.entries.find { it.plural == folder }?.let { kind ->
+                icon(bar, "Add item", MaterialRoundedIcon.Add) { editLocalItem(kind, null, null) { localCategories(folder) } }
+            }
+            if (folder == "Secure notes") icon(bar, "Add note", MaterialRoundedIcon.Add) { noteEditor(NoteKind.Note, null, null) }
+            if (folder == "Authenticator") addMenu(bar, "Add authenticator") { remember(); authenticatorMenu(it, previous) }
+            if (folder == "Files") icon(bar, "Attach file", MaterialRoundedIcon.Add) {
+                remember()
+                localCategories("Attach to note", "", SearchBy.ALL, returnTo = previous)
+            }
+            if (attaching) icon(bar, "Add note", MaterialRoundedIcon.Add) { noteEditor(NoteKind.Note, null, null) }
+            if (folder == "Barcodes") addMenu(bar, "Add barcode") { remember(); barcodeMenu(it, owner, previous) }
+        }
+        if (toolbar != null && (initial.isNotEmpty() || initialScope != SearchBy.ALL))
+            for (i in 3 until toolbar.childCount) toolbar.getChildAt(i).visibility = View.GONE
+        val menu = sections + listOf("Password generator", "Settings")
+        val symbols = listOf(0, R.drawable.mypass_login, R.drawable.mypass_note, R.drawable.mypass_card,
+            R.drawable.mypass_identity, R.drawable.mypass_clock, 0, R.drawable.mypass_barcode, R.drawable.mypass_archive)
+        val tools = mapOf("All items" to MaterialRoundedIcon.FormatListBulleted, "Files" to MaterialRoundedIcon.Folder,
+            "Trash" to MaterialRoundedIcon.Delete,
+            "Password generator" to MaterialRoundedIcon.Shuffle, "Settings" to MaterialRoundedIcon.Settings)
+        var entries = emptyList<Entry>()
+        var shown = emptyList<SearchRow>()
+        var counts = emptyMap<String, Int>()
+        var categories = folder.isEmpty() && initial.isEmpty() && scope == SearchBy.ALL && grouping == SearchBy.ALL
+        var duplicateIds = emptyList<List<String>>()
+        var duplicates = emptyList<List<Entry>>()
+        if (review) {
+            label("Same site, username and password. Paths may differ. Long-press to select copies.")
+            icon(requireNotNull(toolbar), "Clean up duplicate logins", MaterialRoundedIcon.CheckCircle) {
+                screen(previous = previous)
+                val taskOwner = localOwner()
+                heading("Clean up duplicate logins", previous)
+                label("Check the whole vault, including Trash. Filters do not limit cleanup. Move redundant copies to Trash, restore copies with extra details and keep conflicts for review.")
+                primaryAction("Clean up") {
+                    runLocalTask(taskOwner, "Could not clean up logins.", job = {
+                        session.cleanupDuplicates() to session.logins()
+                    }) { (result, rows) ->
+                        currentRows = rows
+                        previous()
+                        if (result == null) notice = "Review the updated list."
+                        else {
+                            if (result.moved + result.restored > 0) syncChange()
+                            notice = "${result.moved} trashed, ${result.restored} restored, ${result.ambiguous} groups need review."
+                        }
+                    }
+                }
+            }
+            icon(requireNotNull(toolbar), "Share with Control", MaterialRoundedIcon.Share) {
+                if (duplicates.isEmpty()) notice = "No groups to share."
+                else if (localFocused(owner)) shareDuplicates(duplicates.map { group -> group.map { it.id } }, duplicates.flatten())
+            }
+            label("Share sends domains, usernames and copy counts to Control for up to 2 minutes.")
+        }
+        fun navigate(name: String) {
+            when (name) {
+                "Password generator" -> generator()
+                "Settings" -> settings(home)
+                else -> localCategories(name)
+            }
+        }
+        val selection = TrashSelection()
+        var selectable = emptyList<Entry>()
+        var confirming = false
+        val selectionBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            page.addView(this, 0, LinearLayout.LayoutParams(-1, -2))
+        }
+        fun selectionState() {
+            val selecting = selection.count > 0
+            if (selecting && normalBar.visibility == View.VISIBLE) {
+                search.clearFocus()
+                window.insetsController?.hide(WindowInsets.Type.ime())
+            }
+            normalBar.visibility = if (selecting) View.GONE else View.VISIBLE
+            selectionBar.visibility = if (selecting) View.VISIBLE else View.GONE
+            if (selection.count == 0) { confirming = false; return }
+            selectionBar.removeAllViews()
+            icon(selectionBar, "Cancel selection", MaterialRoundedIcon.Close) { selection.clear(); render() }
+            if (confirming) {
+                label(if (folder == "Trash") "Restore ${selection.count} items?" else "Move ${selection.count} to Trash?", BODY_MEDIUM, selectionBar)
+                icon(selectionBar, if (folder == "Trash") "Confirm restore" else "Confirm move to Trash", MaterialRoundedIcon.Check) {
+                    if (localFocused(owner)) {
+                        val ids = selectable.filter { it.id in selection }.map { it.id }
+                        if (ids.size <= 4096) selection.clear()
+                        if (folder != "Trash") trashSelected(ids)
+                        else if (ids.size > 4096) notice = "Select up to 4,096 items."
+                        else {
+                            remember()
+                            runLocalTask(owner, "Restore failed.", job = {
+                                if (session.trashBatch(ids, true)) session.logins() else null
+                            }) { rows ->
+                                if (rows != null) { currentRows = rows; syncChange() }
+                                previous()
+                                notice = if (rows == null) "Refresh your selection." else "Restored ${ids.size} items."
+                            }
+                        }
+                    }
+                }
+            } else {
+                label("${selection.count} selected", BODY_MEDIUM, selectionBar)
+                if (!review) icon(selectionBar, "Select all visible items", MaterialRoundedIcon.SelectAll) {
+                    selection.selectAll(selectable.map { it.id })
+                    render()
+                }
+                icon(selectionBar, if (folder == "Trash") "Restore selected" else "Move selected to Trash",
+                    if (folder == "Trash") MaterialRoundedIcon.Undo else MaterialRoundedIcon.Delete) {
+                    confirming = true
+                    selectionState()
+                }
+            }
+        }
+        val leaveSearch = back
+        back = {
+            if (selection.count > 0) { selection.clear(); render() }
+            else leaveSearch?.invoke()
+        }
+        fun canSelect(entry: Entry) = !attaching && !linking && entry.deleted == (folder == "Trash") && !entry.conflict && entry.id !in pendingTrash
+        fun toggle(entry: Entry) {
+            if (localScreenOwner !== owner || !canSelect(entry)) return
+            confirming = false
+            selection.toggle(entry.id)
+            render()
+        }
+        val adapter = object : BaseAdapter() {
+            override fun getCount() = if (categories) menu.size else shown.size
+            override fun getItem(position: Int): Any = if (categories) menu[position] else shown[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getViewTypeCount() = 3
+            override fun getItemViewType(position: Int) = if (categories) 0 else if (shown[position] is Group) 2 else 1
+            override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
+                if (!categories) {
+                    val entry = shown[position]
+                    if (entry is Group) return (recycled as? ParagraphView ?: design.paragraph(this@MainActivity, "", LABEL_LARGE)).apply {
+                        setPaddingRelative(dp(12), dp(12), dp(12), dp(8))
+                        minimumHeight = dp(48)
+                        isAccessibilityHeading = true
+                        filterTouchesWhenObscured = true
+                        stateDescription = if (entry.folded) "Collapsed" else "Expanded"
+                        contentDescription = "${entry.title}, ${entry.count} items"
+                        val chevron = if (!entry.folded) "⌄" else if (layoutDirection == View.LAYOUT_DIRECTION_RTL) "‹" else "›"
+                        setText("$chevron   ${entry.title}  ·  ${entry.count}")
+                        setOnClickListener {
+                            if (localScreenOwner === owner) {
+                                folds.toggle(entry.key)
+                                render()
+                            }
+                        }
+                    }
+                    entry as Entry
+                    val meta = entry.metadata
+                    val summary = loginIdentitySummary(meta.user, meta.site, grouping == SearchBy.USER).ifBlank { entry.type }
+                    val select: (() -> Unit)? = if (canSelect(entry)) ({ toggle(entry) }) else null
+                    return (recycled as? VaultRow ?: VaultRow()).apply {
+                        if (folder == "Authenticator") code(entry.takeIf { !it.conflict && selection.count == 0 })
+                        bind(meta.name, summary, if (entry.type == "Barcodes") Loyalty.brand(meta.name).orEmpty() else entry.origin, entry.id in selection, select) {
+                            if (entry.id !in pendingTrash && localScreenOwner === owner) {
+                                if (attaching) pickFile(NoteFilesView(owner, entry.id, FrameLayout(this@MainActivity), true), null)
+                                else if (selection.count == 0) { remember(); entry.open() } else select?.invoke()
+                            }
+                        }
+                    }
+                }
+                val name = menu[position]
+                return LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(52)
+                    setPaddingRelative(dp(14), 0, dp(14), 0)
+                    filterTouchesWhenObscured = true
+                    val glyph = tools[name]?.let { mark(it) }
+                        ?: requireNotNull(getDrawable(symbols[position])).mutate().apply { setTint(colors.muted) }
+                    addView(ImageView(context).apply { setImageDrawable(glyph) }, dp(22), dp(22))
+                    label(name, BODY_LARGE, this).setPaddingRelative(dp(16), 0, 0, 0)
+                    val count = counts[name]?.toString().orEmpty()
+                    addView(ParagraphView(context, appearance.typography[BODY_MEDIUM], density, fonts, colors.muted).apply {
+                        setText(count + "    ›")
+                    }, -2, -2)
+                    contentDescription = "$name $count"
+                    setOnClickListener { if (!busy) navigate(name) }
+                }
+            }
+        }
+        val list = ListView(this).apply {
+            nativePanel(colors)
+            filterTouchesWhenObscured = true
+            setEdgeEffectColor(colors.primary)
+            divider = null
+            this.adapter = adapter
+        }
+        page.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+        val create = if (folder.isEmpty() || folder == "Logins" || folder == "All items") {
+            createAction(list, if (folder == "Logins") "New login" else "New item") { anchor ->
+                if (localFocused(owner) && selection.count == 0) {
+                    remember()
+                    if (folder == "Logins") edit(null, previous)
+                    else popup(anchor, listOf(
+                        NativeMenuAction("Login", R.drawable.mypass_login) { edit(null, previous) },
+                        NativeMenuAction("Secure note", R.drawable.mypass_note) { noteEditor(NoteKind.Note, null, null) },
+                        NativeMenuAction("Card", R.drawable.mypass_card) { editLocalItem(LocalKind.Card, null, null, previous) },
+                        NativeMenuAction("Identity", R.drawable.mypass_identity) { editLocalItem(LocalKind.Identity, null, null, previous) },
+                        NativeMenuAction("Authenticator", R.drawable.mypass_clock) { authenticatorMenu(anchor, previous) },
+                        NativeMenuAction("File", R.drawable.mypass_folder) { localCategories("Attach to note", "", SearchBy.ALL, returnTo = previous) },
+                        NativeMenuAction("Barcode", R.drawable.mypass_barcode) { barcodeMenu(anchor, owner, previous) }
+                    ))
+                }
+            }
+        } else null
+        val empty = label(if (review) "No duplicate logins" else "No items", BODY_MEDIUM).apply { visibility = View.GONE }
+        fun keyAt(index: Int) = when (val row = shown.getOrNull(index)) {
+            is Entry -> row.id.take(32)
+            is Group -> "header:" + row.key
+            null -> null
+        }
+        remember = {
+            if (!categories && list.childCount > 0) {
+                val first = list.firstVisiblePosition
+                restore = VaultPosition(first, list.getChildAt(0).top,
+                    (first..list.lastVisiblePosition).mapNotNull(::keyAt))
+            }
+        }
+        render = {
+            val query = search.text.toString().trim()
+            categories = folder.isEmpty() && query.isEmpty() && scope == SearchBy.ALL && grouping == SearchBy.ALL
+            val matches = if (review) {
+                val active = entries.filter { it.type == "Logins" && !it.deleted && !archived(it.id) && !it.conflict }
+                duplicates = reviewGroups(duplicateIds, active.associateBy { it.id }) { it.metadata.matches(SearchBy.ALL, query) }
+                duplicates.flatten()
+            } else if (categories) emptyList() else entries.filter { item ->
+                item.metadata.matches(scope, query) && when (folder) {
+                    "All items" -> !item.deleted && !archived(item.id)
+                    "Choose login" -> !item.deleted && !item.conflict && !archived(item.id) && item.type == "Logins"
+                    "Attach to note" -> !item.deleted && !item.conflict && !archived(item.id) && item.type == "Secure notes"
+                    "Archive" -> !item.deleted && archived(item.id)
+                    "Trash" -> item.deleted
+                    "Authenticator" -> (item.hasTotp || item.type == folder) && !item.deleted && !archived(item.id)
+                    "Files" -> item.hasFiles && !item.deleted && !archived(item.id)
+                    else -> !item.deleted && !archived(item.id) && (folder.isEmpty() || item.type == folder)
+                }
+            }
+            fun MutableList<SearchRow>.section(key: String, title: String, items: List<Entry>) {
+                val folded = key in folds
+                add(Group(key, title, items.size, folded))
+                if (!folded) addAll(items)
+            }
+            shown = if (review) buildList<SearchRow> {
+                duplicates.forEachIndexed { index, group ->
+                    val site = group.first().metadata.site.ifBlank { "Login" }
+                    section("duplicate:${group.first().id}", "Group ${index + 1} · $site", group)
+                }
+            } else if (grouping == SearchBy.ALL) matches else buildList<SearchRow> {
+                val groups = matches.groupBy { it.metadata.group(grouping) }
+                for (key in groups.keys.sortedWith(String.CASE_INSENSITIVE_ORDER))
+                    section("${grouping.name}:$key", key.ifBlank { "Ungrouped" }, groups.getValue(key))
+            }
+            selectable = shown.filterIsInstance<Entry>().filter { canSelect(it) }
+            if (selection.count > 0) {
+                val before = selection.count
+                selection.retain(selectable.map { it.id })
+                if (selection.count != before) confirming = false
+            }
+            selectionState()
+            create?.visibility = if (selection.count == 0) View.VISIBLE else View.GONE
+            empty.visibility = if (categories || shown.isNotEmpty()) View.GONE else View.VISIBLE
+            list.visibility = if (empty.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            adapter.notifyDataSetChanged()
+        }
+        previous = { localCategories(folder, search.text.toString(), scope, restore, returnTo, grouping, folds, suggested) }
+        val linked = { discardTransfer(); openCodes() }
+        var extras = emptyList<Entry>()
+        val hideOlder = sources.all && listPrefs.getBoolean("hideOlderTrash", false)
+        if (sources.all) olderTrashIds = if (hideOlder) null else emptySet()
+        var lastRows: List<LoginRow>? = null
+        var loginEntries = emptyList<Entry>()
+        fun refresh(rows: List<LoginRow>) {
+            if (restore == null) remember()
+            if (sources.logins && lastRows != rows) {
+                lastRows = rows
+                loginEntries = rows.map { row -> Entry(row.id, row.title, "Logins", row.deleted, row.user, row.origin,
+                    hasTotp = row.hasTotp, conflict = row.conflict) {
+                    if (linking) loginEditor(row, false, linked, suggested, previous) else detail(row, previous)
+                } }
+            }
+            var moving = 0
+            entries = buildList {
+                fun visible(it: Entry): Boolean {
+                    if (it.deleted) return !hideOlder || visibleTrashItem(it.id, true, olderTrashIds)
+                    if (it.id !in pendingTrash) return true
+                    moving++
+                    return false
+                }
+                extras.filterTo(this, ::visible)
+                loginEntries.filterTo(this, ::visible)
+            }
+            if (folder.isEmpty()) {
+                val sizes = entries.groupingBy { if (it.deleted) "Trash" else if (archived(it.id)) "Archive" else it.type }.eachCount()
+                counts = sections.associateWith { name ->
+                    val regular = sizes[name] ?: 0
+                    when (name) {
+                        "All items" -> entries.count { !it.deleted && !archived(it.id) }
+                        "Trash" -> regular + moving
+                        "Files" -> entries.count { it.hasFiles && !it.deleted && !archived(it.id) }
+                        "Authenticator" -> regular + entries.count { it.hasTotp && !it.deleted && !archived(it.id) }
+                        else -> regular
+                    }
+                }
+            }
+            render()
+            restore?.let { place ->
+                val index = place.resolve(shown.size, ::keyAt)
+                if (index >= 0) list.setSelectionFromTop(index, place.top)
+                restore = null
+            }
+        }
+        search.doAfterTextChanged {
+            folds.queryChanged(!it.isNullOrBlank())
+            restore = null
+            render()
+        }
+        sessionAccount?.let { account ->
+            listWake = { if (syncWakeReady() && syncLink().permits(account)) exchange(account) }
+            activateSyncWake()
+        }
+        var loadedOnce = false
+        fun loadCategories() {
+            // This worker serializes exchanges and loads. If an exchange just
+            // finished, the pending load is already ordered after its merge.
+            if (categoryLoading) return
+            categoryLoading = true
+            worker.execute {
+                if (localScreenOwner !== owner) return@execute
+                val result = runCatching {
+                    val archived = session.archived()
+                    val older = if (hideOlder) session.olderTrash() else emptySet()
+                    val loaded = buildList<Entry> {
+                        for (kind in LocalKind.entries) if (sources.includes(kind)) for (row in session.localItems(kind))
+                            add(Entry(row.id, row.title, kind.plural, row.deleted,
+                                conflict = row.conflict) { localDetail(row, previous) })
+                        if (sources.codes) for (item in session.codes())
+                            add(Entry(item.id, item.title, "Authenticator", item.deleted, item.account,
+                                conflict = item.conflict) { codeDetail(item, previous) })
+                        if (sources.imported) for (row in session.importedRows()) {
+                            val type = when (row.getString("category")) {
+                                "login" -> "Logins"
+                                "note" -> "Secure notes"
+                                "card" -> "Cards"
+                                "identity" -> "Identities"
+                                else -> "Secure notes"
+                            }
+                            if (!sources.wants(type, row.optBoolean("hasFiles"), row.optBoolean("hasTotp"))) continue
+                            add(Entry(row.getString("id"), row.getString("title"), type, row.getBoolean("deleted"),
+                                row.optString("user"), row.optString("origin"), row.optBoolean("hasFiles"), row.optBoolean("hasTotp"),
+                                conflict = row.getBoolean("conflict"), imported = true) {
+                                if (linking) runLocalTask(owner, job = {
+                                    session.imported("preview", JSONObject().put("id", row.getString("id")).put("trash", false))
+                                }) { preview ->
+                                    if (preview.has("editors")) importedChoices(row, preview, linked, previous, suggested)
+                                    else notice = importedError(preview)
+                                } else importedDetail(row, previous)
+                            })
+                        }
+                        if (sources.notes) for (row in session.notes()) if (sources.wants(row.kind.label, row.hasFiles, false))
+                            add(Entry(row.id, row.title, row.kind.label, row.deleted, hasFiles = row.hasFiles,
+                                conflict = row.conflict) { noteDetail(row, previous) })
+                    }
+                    Triple(archived, older, loaded to if (review) session.duplicates() else emptyList())
+                }
+                timer.post {
+                    if (localScreenOwner === owner && unlocked) {
+                        categoryLoading = false
+                        if (!session.active()) { lockNow(); return@post }
+                        if (result.isFailure) notice = "Could not load all categories"
+                        else {
+                            val (ids, older, loaded) = result.getOrThrow()
+                            val changed = !loadedOnce || archivedIds != ids || (sources.all && olderTrashIds != older) ||
+                                duplicateIds != loaded.second || (sources.logins && lastRows != currentRows) ||
+                                extras.size != loaded.first.size || extras.indices.any { !extras[it].sameAs(loaded.first[it]) }
+                            loadedOnce = true
+                            if (sources.all) olderTrashIds = older
+                            archivedIds = ids
+                            if (changed) extras = loaded.first
+                            if (sources.all) pendingTrash.refreshed(buildSet {
+                                currentRows.filterNot { it.deleted }.forEach { add(it.id) }
+                                extras.filterNot { it.deleted }.forEach { add(it.id) }
+                            })
+                            duplicateIds = loaded.second
+                            if (changed) refresh(currentRows)
+                        }
+                        if (syncPrefs.getBoolean("pending", false)) wakeOwnSync()
                     }
                 }
             }
         }
-        val list=ListView(this).apply{
-            filterTouchesWhenObscured=true
-            nativePanel(colors);setEdgeEffectColor(colors.primary)
-            divider=null;selector=android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
-            this.adapter=adapter
+        // Restore only against the complete list, including asynchronously loaded imported items.
+        repaintList = { refresh(currentRows) }
+        updateList = { loadCategories() }
+        if (position == null && !review) refresh(currentRows)
+        loadCategories()
+    }
+
+    private fun generatorControls(password: EditText, standalone: Boolean, bar: LinearLayout? = null) {
+        val options = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val title = LinearLayout(this)
+        val length = label("24 characters", BODY_LARGE, title)
+        options.addView(title, -1, -2)
+        val slider = SeekBar(this).apply {
+            min = 12; max = 64; progress = 24
+            contentDescription = "Password length"
+            filterTouchesWhenObscured = true
+            isSaveEnabled = false
         }
-        page.addView(list,LinearLayout.LayoutParams(-1,0,1f))
-        fun filter(text:String){
-            val needle=text.trim()
-            visible=if(needle.isEmpty())rows else rows.filter{it.title.contains(needle,ignoreCase=true)}
-            adapter.notifyDataSetChanged()
+        controls.add(slider)
+        options.addView(slider, -1, dp(48))
+        var alphabet = PasswordGenerator.Alphabet.SYMBOLS
+        fun generate() {
+            if (busy) return
+            if (!password.isEnabled) return
+            if (!standalone && password.length() != 0) { notice = "Clear the password first"; return }
+            val chars = PasswordGenerator.generate(slider.progress, alphabet)
+            try { password.setText(chars, 0, chars.size) } finally { chars.fill('\u0000') }
         }
-        search.doAfterTextChanged{filter(it?.toString().orEmpty())}
-        filter(query)
+        slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(bar: SeekBar) {}
+            override fun onStopTrackingTouch(bar: SeekBar) {}
+            override fun onProgressChanged(bar: SeekBar, value: Int, user: Boolean) {
+                length.setText("$value characters")
+                if (standalone && user) generate()
+            }
+        })
+        val choices = PasswordGenerator.Alphabet.entries.map {
+            NativeChoice(it.name, it.label, semantics = NativeChoiceSemantics.RADIO)
+        }
+        val choice = NativeSegmentedChoice(this, colors.settingsControls,
+            appearance.settingsSelectors.segmented.choiceStyle, activateOnFocusNavigation = false)
+        choice.bind(choices, alphabet.name)
+        choice.onSelectionRequest = { id ->
+            if (busy) false else {
+                alphabet = PasswordGenerator.Alphabet.valueOf(id)
+                choice.bind(choices, id)
+                if (standalone) generate()
+                true
+            }
+        }
+        controls.add(choice)
+        options.addView(choice, -1, -2)
+        if (!standalone) {
+            options.visibility = View.GONE
+            val row = password.parent as LinearLayout
+            icon(row, "Generate password", MaterialRoundedIcon.Shuffle, run = ::generate)
+            icon(row, "Generator options", MaterialRoundedIcon.FormatListBulleted) {
+                options.visibility = if (options.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+        }
+        page.addView(options, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        if (!standalone) return
+        generate()
+        icon(password.parent as LinearLayout, "Copy password", MaterialRoundedIcon.ContentCopy) {
+            val chars = CharArray(password.length())
+            android.text.TextUtils.getChars(password.text, 0, chars.size, chars, 0)
+            try { copySecret(chars) } finally { chars.fill('\u0000') }
+        }
+        icon(requireNotNull(bar), "Generate again", MaterialRoundedIcon.Shuffle, run = ::generate)
+    }
+
+    private fun generator() {
+        screen(previous = { localCategories() })
+        val bar = heading("Password generator") { localCategories() }
+        generatorControls(field("Password", sensitive = true), standalone = true, bar = bar)
+    }
+
+    private fun importedDetail(row: JSONObject, previous: () -> Unit) {
+        screen(previous = previous)
+        val owner = localOwner()
+        val id = row.getString("id")
+        val deleted = row.getBoolean("deleted")
+        val bar = heading(row.getString("title"), previous)
+        if (row.getBoolean("conflict")) { label("Conflicting versions"); return }
+        fun change() {
+            if (!deleted) return trashSelected(listOf(id), previous)
+            runLocalTask(owner, job = { session.imported("restore", JSONObject().put("id", id)) }) {
+                if (it.optBoolean("changed")) { previous(); syncChange() } else notice = "Reopen this entry."
+            }
+        }
+        if (deleted) {
+            icon(bar, "Restore", MaterialRoundedIcon.Undo, run = ::change)
+            return
+        }
+        archiveAction(bar, id, previous)
+        icon(bar, "Move to Trash", MaterialRoundedIcon.Delete, run = ::change)
+        displayLocal(owner, job = { session.imported("preview", JSONObject().put("id", id).put("trash", false)) }) { preview ->
+            if ((preview.optJSONArray("editors")?.length() ?: 0) > 0) {
+                icon(bar, "Edit item", MaterialRoundedIcon.Edit) {
+                    if (localFocused(owner)) importedChoices(row, preview, previous)
+                }
+            }
+            importedFields(owner, id, preview)
+        }
+    }
+
+    private fun importedFields(owner: Any, id: String, preview: JSONObject) {
+        val fields = preview.optJSONArray("fields") ?: run { notice = "Reopen this entry."; return }
+        val proof = if (preview.getBoolean("reprompt")) field("Master password", sensitive = true) else null
+        val byKind = (0 until fields.length()).map { fields.getJSONObject(it) }.groupBy { it.getInt("kind") }
+        fun show(title: String, vararg kinds: Int) {
+            val specs = kinds.flatMap { byKind[it].orEmpty() }
+            if (specs.isEmpty()) return
+            val panel = detailPanel(title)
+            for (spec in specs) {
+                val name = spec.getString("label")
+                val kind = spec.getInt("kind")
+                val visible = proof == null && kind != 3 && kind != 6 && !spec.optBoolean("concealed", true)
+                val text = if (visible) spec.opt("value") as? String else null
+                detailField(panel, name, text) { use ->
+                    if (!localFocused(owner)) return@detailField
+                    val password = proof?.takeChars()
+                    runLocalTask(owner, sensitive = true, secret = password, job = {
+                        val request = JSONObject().put("id", id).put("kind", kind).put("index", spec.getInt("index"))
+                        if (password != null) request.put("proof", String(password))
+                        session.imported("field", request).optString("value", "").toCharArray()
+                    }) { chars ->
+                        try {
+                            if (chars.isEmpty()) notice = "Field unavailable. Check verification."
+                            else use(chars)
+                        } finally { chars.fill('\u0000') }
+                    }
+                }
+            }
+        }
+        show("Login details", 2, 3)
+        show("Item details", 7)
+        val keys = preview.getJSONArray("passkeys")
+        if (keys.length() > 0) {
+            val panel = detailPanel("Passkeys")
+            repeat(keys.length()) {
+                val key = keys.getJSONObject(it)
+                detailField(panel, "Relying party", key.getString("rp_id"))
+                if (proof == null) {
+                    (key.opt("username") as? String)?.let { user -> detailField(panel, "Passkey username", user) }
+                    (key.opt("display_name") as? String)?.let { name -> detailField(panel, "Display name", name) }
+                }
+            }
+        }
+        if (preview.optBoolean("totp") && proof == null) liveVerification(id, true)
+        else if (preview.optBoolean("totp")) verificationField { use ->
+            if (!localFocused(owner)) return@verificationField
+            val password = proof?.takeChars()
+            runLocalTask(owner, sensitive = true, secret = password, job = {
+                session.importedCode(id, password)
+            }) { code ->
+                if (code == null) notice = "Code unavailable. Check verification."
+                else use(code)
+            }
+        }
+        if (preview.optBoolean("totp_present") && !preview.optBoolean("totp")) {
+            section("Verification code")
+            label("This setup key is saved but unsupported. Edit the authenticator setup key to replace it.")
+        }
+        show("Websites", 4)
+        show("Additional information", 1)
+        show("Custom fields", 5)
+        show("Password history", 6)
+        val folder = (preview.opt("folder") as? String)?.takeIf { it.isNotBlank() }
+        if (folder != null || preview.optBoolean("favorite")) {
+            val panel = detailPanel("Organization")
+            if (folder != null) detailField(panel, "Folder", folder)
+            if (preview.optBoolean("favorite")) detailField(panel, "Favorite", "Yes")
+        }
+        if (preview.optString("category") == "note") {
+            if (proof == null) noteFiles(owner, id)
+            else label("Attachments are unavailable for notes that require verification.")
+        }
+    }
+
+    private fun authenticatorField(panel: NativeGroupLayout, owner: Any, present: Boolean,
+                                   suggested: AuthenticatorTransfer.Account?): LocalSecretField {
+        val hint = if (present) "Unchanged" else "Enter key or scan QR"
+        val input = editorField(panel, "Setup key", suggested?.setupUri().orEmpty(), sensitive = true, hint = hint)
+        val line = input.parent as LinearLayout
+        var remove = false
+        lateinit var scan: View
+        scan = icon(line, "Set up authenticator", null, R.drawable.mypass_scan) {
+            if (!remove) authenticatorPicker(scan, owner, input)
+        }
+        if (present) removal(input, "authenticator", true) { remove = it }
+        return LocalSecretField(input) {
+            when {
+                remove -> LocalSecretMode.Clear
+                input.length() > 0 -> LocalSecretMode.Set
+                else -> LocalSecretMode.Keep
+            }
+        }
+    }
+
+    // Keep the current form attached during camera capture. Returning from
+    // the scanner must never reconstruct a draft from persisted credentials.
+    private fun authenticatorPicker(anchor: View, owner: Any, setup: EditText) {
+        fun accept(format: String, text: String) {
+            if (!localFocused(owner) || !setup.isEnabled) return
+            val key = if (format == "QR_CODE") AuthenticatorTransfer.setupFromQr(text) else null
+            if (key != null) setup.setText(key)
+            else notice = "Choose a single TOTP setup QR. Use Authenticator for account transfers."
+        }
+        fun scan() {
+            if (!localFocused(owner)) return
+            val previous = back
+            val overlay = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                nativePanel(colors)
+                isClickable = true
+            }
+            lateinit var camera: VaultScanner
+            fun close() {
+                camera.close()
+                controls.remove(camera)
+                if (localScreenOwner !== owner) return
+                root.removeView(overlay)
+                back = previous
+                root.getChildAt(0).visibility = View.VISIBLE
+            }
+            camera = VaultScanner(this, true, onError = { message ->
+                close()
+                if (localScreenOwner === owner) notice = message
+            }) { format, text -> close(); accept(format, text) }
+            controls.add(camera)
+            val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+            icon(top, "Close scanner", MaterialRoundedIcon.Close, run = ::close)
+            label("Scan authenticator QR", TITLE_MEDIUM, top)
+            overlay.addView(top, -1, -2)
+            overlay.addView(camera, LinearLayout.LayoutParams(-1, 0, 1f))
+            root.getChildAt(0).visibility = View.INVISIBLE
+            root.addView(overlay, -1, -1)
+            back = ::close
+        }
+        popup(anchor, listOf(
+            NativeMenuAction("Scan QR code", R.drawable.mypass_scan) { scan() },
+            NativeMenuAction("Read from image", R.drawable.mypass_image) {
+                if (localFocused(owner)) readCodeImage(true, ::accept)
+            },
+            NativeMenuAction("Enter manually", R.drawable.mypass_note) {
+                if (localFocused(owner) && setup.requestFocus()) window.insetsController?.show(WindowInsets.Type.ime())
+            }
+        ))
+    }
+
+    private fun importedChoices(row: JSONObject, preview: JSONObject, previous: () -> Unit,
+                                cancel: () -> Unit = { importedDetail(row, previous) },
+                                suggested: AuthenticatorTransfer.Account? = null) {
+        val id = row.getString("id")
+        val reprompt = preview.optBoolean("reprompt")
+        val owner = localScreenOwner ?: return
+        fun prepare(active: Any, password: CharArray?) {
+            runLocalTask(active, sensitive = true, secret = password, job = {
+                val request = JSONObject().put("id", id)
+                if (password != null) request.put("proof", String(password))
+                session.importedWrite("edit_form", request)
+            }) { prepared ->
+                if (!prepared.has("editors")) notice = importedError(prepared)
+                else {
+                    prepared.put("passkeys", preview.optJSONArray("passkeys"))
+                    prepared.put("folder", preview.opt("folder"))
+                    importedEditor(id, prepared, reprompt, previous, cancel, suggested)
+                }
+            }
+        }
+        if (!reprompt) return prepare(owner, null)
+        screen(previous = cancel)
+        val verifyOwner = localOwner()
+        val bar = heading("Verify to edit", cancel)
+        val proof = field("Master password", sensitive = true)
+        fun verify() {
+            if (proof.length() == 0) notice = "Enter a master password"
+            else if (localFocused(verifyOwner) && !busy) prepare(verifyOwner, proof.takeChars())
+        }
+        icon(bar, "Verify", MaterialRoundedIcon.Check, run = ::verify)
+        proof.imeOptions = proof.imeOptions or EditorInfo.IME_ACTION_DONE
+        proof.setOnEditorActionListener { _, id, _ ->
+            (id == EditorInfo.IME_ACTION_DONE).also { if (it) verify() }
+        }
+    }
+
+    private fun importedEditor(id: String, prepared: JSONObject, reprompt: Boolean,
+                               previous: () -> Unit, cancel: () -> Unit, suggested: AuthenticatorTransfer.Account?) {
+        val specs = prepared.getJSONArray("editors")
+        val grant = prepared.getString("grant")
+        val fields = List(specs.length()) { i ->
+            val spec = specs.getJSONObject(i)
+            ImportedEdit(spec.getJSONObject("selector"), JSONObject().put("grant", grant).put("view", spec.getJSONObject("view")))
+        }
+        screen(previous = cancel)
+        val owner = localOwner()
+        val bar = heading(if (fields.any { it.type == "totp" }) "Edit login" else "Edit item", cancel)
+        val changes = mutableListOf<Pair<ImportedEdit, () -> JSONObject?>>()
+        var canUseGrant = reprompt
+        val opened = SystemClock.elapsedRealtime()
+        val verify = if (reprompt) form().apply { visibility = View.GONE } else null
+        val proof = verify?.let { field("Master password", sensitive = true, panel = it) }
+        fun reverify() {
+            verify?.visibility = View.VISIBLE
+            proof?.requestFocus()
+            notice = "Verify your master password again to save."
+        }
+        fun save(edits: org.json.JSONArray) {
+            if (!localFocused(owner)) return
+            val current = grant.takeIf { canUseGrant && SystemClock.elapsedRealtime() - opened < 115_000L }
+            val password = if (current == null && proof != null) {
+                if (proof.length() == 0) return reverify()
+                proof.takeChars()
+            } else null
+            canUseGrant = false
+            runLocalTask(owner, secret = password, job = {
+                session.saveImported(id, current, password, edits)
+            }) { reply ->
+                if (reply.optBoolean("changed")) {
+                    previous()
+                    syncChange()
+                    notice = "Saved"
+                } else if (reprompt && current != null && reply.optString("error") == "stale_portable") {
+                    reverify()
+                } else {
+                    if (reprompt) verify?.visibility = View.VISIBLE
+                    notice = importedError(reply)
+                }
+            }
+        }
+        lateinit var submit: View
+        submit = icon(bar, "Save", MaterialRoundedIcon.Check) {
+            if (!localFocused(owner)) return@icon
+            val edits = org.json.JSONArray()
+            val warnings = mutableListOf<String>()
+            for ((spec, read) in changes) {
+                val update = try { read() } catch (_: IllegalArgumentException) {
+                    notice = "Check ${spec.view.getString("label").lowercase()}."
+                    return@icon
+                } ?: continue
+                edits.put(update)
+                if (spec.concealed && spec.present && !update.optBoolean("preserve_value"))
+                    warnings.add(if (update.optBoolean("remove") || update.isNull("value")) "Remove" else "Replace")
+            }
+            if (edits.length() == 0) { cancel(); return@icon }
+            if (reprompt && (!canUseGrant || SystemClock.elapsedRealtime() - opened >= 115_000L) && proof?.length() == 0) {
+                reverify()
+                return@icon
+            }
+            if (warnings.isEmpty()) save(edits) else {
+                val warning = if (warnings.size == 1) "${warnings.single()} protected value"
+                    else "Change ${warnings.size} protected values"
+                popup(submit, listOf(
+                    NativeMenuAction(warning, 0) { save(edits) },
+                    NativeMenuAction("Cancel", R.drawable.mypass_close) {}
+                ))
+            }
+        }
+
+        fun option(line: LinearLayout, label: String, options: List<String>, initial: Int, select: (Int) -> Unit) {
+            lateinit var button: View
+            var index = initial
+            button = icon(line, label, MaterialRoundedIcon.Settings) {
+                popup(button, options.mapIndexed { i, text ->
+                    NativeMenuAction(text, if (index == i) 0 else R.drawable.mypass_note) {
+                        select(i)
+                        index = i
+                        button.stateDescription = text
+                        button.tooltipText = "$label · $text"
+                    }
+                })
+            }
+            button.stateDescription = options[index]
+            button.tooltipText = "$label · ${options[index]}"
+        }
+        fun render(spec: ImportedEdit, panel: NativeGroupLayout) {
+            val custom = spec.type == "custom"
+            val website = spec.type == "website"
+            val title = spec.view.getString("label")
+            if (spec.type == "totp") {
+                val setup = authenticatorField(panel, owner, spec.present, suggested)
+                changes.add(spec to { spec.change(setup.editor.text.toString(), setup.mode() == LocalSecretMode.Clear) })
+                return
+            }
+            if (spec.type == "favorite") {
+                var checked = spec.favorite
+                val state = ToggleState("Favorite", checked, true)
+                lateinit var toggle: ToggleRow
+                toggle = ToggleRow(this, state, design.controls, { root }) { on ->
+                    if (!busy && localFocused(owner)) {
+                        checked = on
+                        toggle.bind(state.copy(checked = on), design.controls)
+                    }
+                }
+                toggle.view.filterTouchesWhenObscured = true
+                controls.add(toggle)
+                panel.append(toggle.view, panel.childCount > 0)
+                changes.add(spec to { spec.change("", nextFavorite = checked) })
+                return
+            }
+            var remove = false
+            var kind = spec.fieldType
+            var match = spec.match
+            val name = if (custom) editorField(panel, "Field name", spec.name) else null
+            val caption = when {
+                custom -> "Value"
+                website && !spec.present -> "New website"
+                else -> title
+            }
+            val hint = when {
+                spec.concealed && spec.present -> "Unchanged"
+                website -> "https://example.com"
+                else -> ""
+            }
+            val value = editorField(panel, caption, spec.initial, spec.concealed, hint)
+            val line = value.parent as LinearLayout
+            if (spec.notes) { value.setSingleLine(false); value.minLines = 3; value.maxLines = 12 }
+            if (spec.kind == 3) generatorControls(value, false)
+            if (spec.present && (spec.concealed || custom || website)) {
+                removal(value, title, spec.concealed) {
+                    remove = it
+                    name?.isEnabled = !remove
+                }
+            }
+            if (website) {
+                val modes = listOf("Domain", "Host", "Starts with", "Exact", "Regular expression", "Never")
+                val inherited = (spec.view.opt("default_match") as? Int)?.let { modes.getOrNull(it) }
+                val options = if (inherited == null) modes else listOf("Default ($inherited)") + modes
+                val offset = options.size - modes.size
+                option(line, "Website match", options, match + offset) { match = it - offset }
+            }
+            if (custom) option(line, "Field type", listOf("Text", "Hidden", "Boolean"), kind) {
+                kind = it
+                if (!spec.concealed) value.inputType = InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or (if (kind == 1) InputType.TYPE_TEXT_VARIATION_PASSWORD else 0)
+            }
+            changes.add(spec to {
+                spec.change(value.text.toString(), remove, name?.text?.toString().orEmpty(), kind, match)
+            })
+        }
+        fun group(title: String, include: (ImportedEdit) -> Boolean) {
+            val rows = fields.filter(include)
+            if (rows.isEmpty()) return
+            val panel = detailPanel(title)
+            rows.forEach { render(it, panel) }
+        }
+        group("Item information") { it.type == "title" || it.kind == 2 || it.kind == 3 }
+        group("Item details") { it.kind == 7 }
+        group("Authenticator") { it.type == "totp" }
+        prepared.optJSONArray("passkeys")?.takeIf { it.length() > 0 }?.let { keys ->
+            val panel = detailPanel("Passkeys")
+            repeat(keys.length()) { index ->
+                val key = keys.getJSONObject(index)
+                val user = if (reprompt) null else key.opt("username") as? String
+                detailField(panel, user?.takeIf { it.isNotBlank() } ?: "Relying party", key.getString("rp_id"))
+            }
+        }
+        group("Websites") { it.type == "website" }
+        group("Additional information") { it.notes }
+        group("Custom fields") { it.type == "custom" }
+        val organization = detailPanel("Organization")
+        (prepared.opt("folder") as? String)?.takeIf { it.isNotBlank() }?.let { detailField(organization, "Folder", it) }
+        fields.firstOrNull { it.type == "favorite" }?.let { render(it, organization) }
+    }
+
+    private class NoteFilesView(val owner: Any, val parent: String, val container: FrameLayout, val fromPicker: Boolean = false)
+    private class PendingFile(val owner: Any, val request: Int, val selected: (List<android.net.Uri>) -> Unit) {
+        var images: List<android.net.Uri>? = null
+    }
+    private var pendingFile: PendingFile? = null
+    private var fileRequest = 1000
+
+    private fun noteFiles(owner: Any, parent: String) {
+        val view = NoteFilesView(owner, parent, FrameLayout(this))
+        val header = fieldRow()
+        label("Attachments · 1 MiB per file", LABEL_LARGE, header)
+        icon(header, "Attach file", MaterialRoundedIcon.Add) { pickFile(view, null) }
+        page.addView(view.container, -1, -2)
+        displayLocal(owner, job = { runCatching { session.attachments(parent) } }) { result ->
+            result.fold({ displayFiles(view, it) }, ::fileError)
+        }
+    }
+
+    private fun displayFiles(view: NoteFilesView, files: List<NoteFile>) {
+        view.container.removeAllViews()
+        if (files.isEmpty()) return
+        val panel = group()
+        view.container.addView(panel, -1, -2)
+        for (file in files) {
+            val line = fieldRow(panel)
+            val size = android.text.format.Formatter.formatShortFileSize(this, file.size.toLong())
+            label(file.name + " · " + size, BODY_MEDIUM, line).setPaddingRelative(dp(12), dp(8), 0, dp(8))
+            icon(line, "Save ${file.name} to files", MaterialRoundedIcon.Download) { pickFile(view, file) }
+        }
+    }
+
+    private fun pickFile(view: NoteFilesView, save: NoteFile?) =
+        pickDocument(view.owner, filePicker(save)) { transferFile(view, save, it) }
+
+    @Suppress("DEPRECATION")
+    private fun pickDocument(owner: Any, intent: Intent, selected: (android.net.Uri) -> Unit) =
+        pickDocuments(owner, intent) { if (it.size == 1) selected(it.single()) }
+
+    @Suppress("DEPRECATION")
+    private fun pickDocuments(owner: Any, intent: Intent, selected: (List<android.net.Uri>) -> Unit) {
+        if (pendingFile != null || !localFocused(owner)) return
+        fileRequest = if (fileRequest == 65534) 1000 else fileRequest + 1
+        pendingFile = PendingFile(owner, fileRequest, selected)
+        try { startActivityForResult(intent, fileRequest) }
+        catch (_: RuntimeException) { pendingFile = null; notice = "Could not open the file picker." }
+    }
+
+    @Deprecated("Platform Activity document picker")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val pending = pendingFile
+        if (pending == null || pending.request != requestCode) {
+            super.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        val clip = data?.clipData
+        val images = if (clip != null && clip.itemCount in 1..12)
+            (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } else listOfNotNull(data?.data)
+        if (resultCode != RESULT_OK || images.isEmpty() || images.any {
+            it.scheme != ContentResolver.SCHEME_CONTENT || it.authority.isNullOrBlank()
+        }) {
+            pendingFile = null
+            if (resultCode == RESULT_OK) notice = "Select up to 12 images."
+            return
+        }
+        pending.images = images
+        resumeFile()
+    }
+
+    private fun fileError(error: Throwable) {
+        if (!session.active()) lockNow()
+        else notice = (error as? FileFailure)?.notice ?: "Could not transfer the file."
+    }
+
+    // Results may arrive before onResume or before the saved session is verified.
+    private fun resumeFile() {
+        val pending = pendingFile ?: return
+        val images = pending.images ?: return
+        if (!syncWakeReady() || !localFocused(pending.owner)) return
+        pendingFile = null
+        if (busy || SystemClock.elapsedRealtime() >= expires) { lockOwnSession(); return }
+        pending.selected(images)
+    }
+
+    private fun transferFile(view: NoteFilesView, save: NoteFile?, uri: android.net.Uri) {
+        val ticket = localDisclosure.begin()
+        fun checkOwner() = check(localDisclosure.permits(ticket) && localScreenOwner === view.owner && session.active())
+        runTask("Unlock to retry.", job = {
+            runCatching {
+                checkOwner()
+                if (save == null) contentResolver.attachFrom(uri) { name, bytes ->
+                    checkOwner()
+                    session.attach(view.parent, name, bytes)
+                } else {
+                    val bytes = session.readAttachment(view.parent, save)
+                    try {
+                        checkOwner()
+                        requireNotNull(contentResolver.openOutputStream(uri, "wt")).use { output ->
+                            checkOwner()
+                            output.write(bytes)
+                        }
+                    } finally { bytes.fill(0) }
+                    null
+                }
+            }
+        }) { result ->
+            if (save == null && result.isSuccess) syncChange()
+            if (!localDisclosure.claim(ticket) || !localFocused(view.owner)) {
+                if (!session.active()) lockNow()
+                return@runTask
+            }
+            result.fold({ files ->
+                if (view.fromPicker) localCategories("Files") else if (files != null) displayFiles(view, files)
+                notice = if (save == null) "File attached" else "File saved"
+            }, ::fileError)
+        }
+    }
+
+    private val incomingImages = linkedSetOf<android.net.Uri>()
+    private val reviewImages: Runnable = Runnable {
+        if (incomingImages.isEmpty() || !syncWakeReady() || !hasWindowFocus()) return@Runnable
+        if (busy) { timer.postDelayed(reviewImagesRetry, 300); return@Runnable }
+        val images = incomingImages.toList()
+        incomingImages.clear()
+        barcodeBatch(images)
+    }
+    private val reviewImagesRetry = Runnable { scheduleImages() }
+    private fun scheduleImages() {
+        if (incomingImages.isEmpty()) return
+        timer.removeCallbacks(reviewImages)
+        timer.postDelayed(reviewImages, 700)
+    }
+    private fun acceptImage(source: Intent?) {
+        if (source?.action != Intent.ACTION_VIEW || source.type?.startsWith("image/") != true ||
+            source.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0 || incomingImages.size >= 12) return
+        val uri = source.data ?: return
+        if (uri.scheme == "content" && uri.authority == "media" &&
+            uri.path?.matches(Regex("/external(?:_primary)?/images/media/[0-9]+")) == true)
+            incomingImages.add(uri)
+    }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        acceptImage(intent)
+        scheduleImages()
+    }
+
+    private fun savedBarcodes(): Map<String, NoteRow> {
+        val archived = session.archived()
+        return buildMap {
+            for (row in session.notes()) {
+                if (row.kind != NoteKind.Barcode || row.deleted || row.conflict ||
+                    row.id.take(32) in archived || archive.contains(row.id.take(32))) continue
+                val raw = session.readNote(row)
+                try {
+                    val body = String(raw)
+                    if (Loyalty.hasFormat(body)) put(Loyalty.number(body), row)
+                } finally { raw.fill('\u0000') }
+            }
+        }
+    }
+
+    private fun barcodePreview(panel: NativeGroupLayout, body: String, height: Int) {
+        val image = ImageView(this).apply {
+            contentDescription = Loyalty.type(body)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        panel.addRow(image, NativeGroupLayout.LayoutParams(-1, dp(height)))
+        val owner = localScreenOwner
+        worker.execute {
+            val bitmap = Barcode.render(body, 720, if (body.startsWith("QR_CODE")) 720 else 180)
+            timer.post {
+                if (owner !== localScreenOwner || !unlocked) bitmap?.recycle()
+                else if (bitmap == null) image.visibility = View.GONE
+                else image.setImageBitmap(bitmap)
+            }
+        }
+    }
+
+    private fun barcodeBatch(images: List<android.net.Uri>) {
+        val previous = { localCategories("Barcodes") }
+        screen(previous = previous)
+        val owner = localOwner()
+        heading("Add cards", previous)
+        runLocalTask(owner, sensitive = true, job = {
+            val decoded = images.mapNotNull { uri ->
+                val body = Barcode.decode(this, uri) ?: return@mapNotNull null
+                if (Loyalty.protected(Loyalty.number(body))) return@mapNotNull null
+                val check = Barcode.render(body, 800, 400) ?: return@mapNotNull null
+                check.recycle()
+                body
+            }.distinctBy(Loyalty::number)
+            decoded to savedBarcodes()
+        }) { (decoded, saved) -> reviewBarcodes(decoded, saved, images.size) }
+    }
+
+    private fun reviewBarcodes(decoded: List<String>, saved: Map<String, NoteRow>, total: Int) {
+        val previous = { localCategories("Barcodes") }
+        screen(previous = previous)
+        val owner = localOwner()
+        val bar = heading("Review cards", previous)
+        if (decoded.isEmpty()) {
+            label("No supported barcodes found. Choose a clear image of a QR, EAN-13 or Code 128 barcode.")
+            addMenu(bar, "Add barcode") { barcodeMenu(it, owner, previous) }
+            return
+        }
+        if (total > decoded.size) label("${total - decoded.size} repeated or unreadable images skipped.")
+        val fields = mutableListOf<Pair<EditText, String>>()
+        val pending = decoded.count { Loyalty.number(it) !in saved }
+        lateinit var save: View
+        fun update() {
+            val count = fields.count { it.first.text.isNotBlank() }
+            val caption = when (count) { 0 -> "Enter a merchant name"; 1 -> "Save card"; else -> "Save $count cards" }
+            save.contentDescription = caption
+            save.tooltipText = caption
+        }
+        for (body in decoded) {
+            val existing = saved[Loyalty.number(body)]
+            val panel = form()
+            val line = fieldRow(panel)
+            val marker = ImageView(this).apply {
+                setImageDrawable(requireNotNull(getDrawable(R.drawable.mypass_card)).mutate().apply { setTint(colors.muted) })
+                setPaddingRelative(dp(10), 0, dp(6), 0)
+            }
+            line.addView(marker, dp(44), dp(40))
+            val type = Loyalty.type(body)
+            label(if (existing != null) "$type   ·   Already saved" else type, LABEL_LARGE, line)
+            if (existing != null) {
+                label(existing.title, TITLE_MEDIUM, fieldRow(panel)).setPaddingRelative(dp(14), 0, 0, dp(8))
+                if (iconPrefs.getBoolean("enabled", true)) Loyalty.brand(existing.title)?.let {
+                    Favicon.bind(marker, it)
+                }
+            } else {
+                val input = editorField(panel, "Merchant name")
+                fields.add(input to body)
+                input.doAfterTextChanged { update() }
+            }
+            barcodePreview(panel, body, if (body.startsWith("QR_CODE")) 148 else 86)
+        }
+        if (pending == 0) return
+        save = icon(bar, "Save cards", MaterialRoundedIcon.Check) {
+            val selected = fields.filter { it.first.text.isNotBlank() }.map { it.first.text.toString().trim() to it.second }
+            if (selected.isEmpty() || selected.any { Loyalty.title(it.first) == null }) {
+                notice = "Check the merchant names."; return@icon
+            }
+            val token = epoch
+            sessionAccount?.let(::recordSyncPending)
+            runLocalTask(owner, "Check Barcodes before retrying.", job = {
+                val known = savedBarcodes().keys.toMutableSet()
+                for ((name, body) in selected) {
+                    if (epoch != token) break
+                    if (!known.add(Loyalty.number(body))) continue
+                    val chars = body.toCharArray()
+                    try { session.notes("saveNote", null, NoteKind.Barcode.prefix + name, chars) }
+                    finally { chars.fill('\u0000') }
+                }
+                val visible = savedBarcodes()
+                selected.count { Loyalty.number(it.second) in visible }
+            }) { verified ->
+                previous()
+                syncChange()
+                notice = if (verified == selected.size) "Saved $verified of ${selected.size} cards."
+                    else "Only $verified of ${selected.size} cards could be verified."
+            }
+        }
+        update()
+        if (pending > 1) label("Only named cards will be saved.")
+    }
+
+    private fun chooseBarcodes(owner: Any) {
+        pickDocuments(owner, filePicker(null).setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), ::barcodeBatch)
+    }
+
+    private fun scanCode(authenticator: Boolean, previous: () -> Unit, result: (String, String) -> Unit) {
+        screen(list = true, previous = previous)
+        val owner = localOwner()
+        heading(if (authenticator) "Scan authenticator QR" else "Scan barcode", previous)
+        val scanner = VaultScanner(this, authenticator, onError = { message ->
+            if (localScreenOwner === owner && unlocked) { previous(); notice = message }
+        }) { format, text ->
+            if (localFocused(owner)) result(format, text)
+        }
+        controls.add(scanner)
+        page.addView(scanner, LinearLayout.LayoutParams(-1, 0, 1f))
+        label("Pinch to zoom")
+    }
+
+    private fun readCodeImage(authenticator: Boolean, result: (String, String) -> Unit) {
+        val owner = localScreenOwner ?: return
+        pickDocument(owner, filePicker(null).setType("image/*")) { uri ->
+            runLocalTask(owner, sensitive = true, job = { Barcode.decode(this, uri, authenticator) }) { body ->
+                if (body == null) notice = if (authenticator) "No QR code found." else "No supported barcode found."
+                else result(body.substringBefore('\n'), body.substringAfter('\n'))
+            }
+        }
+    }
+
+    private fun barcodeMenu(anchor: View, owner: Any, previous: () -> Unit) {
+        popup(anchor, listOf(
+            NativeMenuAction("Scan barcode", R.drawable.mypass_scan) {
+                scanCode(false, previous) { kind, value ->
+                    if (Loyalty.protected(value)) { previous(); notice = "Use Authenticator for this code." }
+                    else {
+                        val scan = localScreenOwner ?: return@scanCode
+                        runLocalTask(scan, sensitive = true, job = { savedBarcodes() }) { saved ->
+                            reviewBarcodes(listOf(kind + "\n" + value), saved, 1)
+                        }
+                    }
+                }
+            },
+            NativeMenuAction("Read from images", R.drawable.mypass_image) { chooseBarcodes(owner) },
+            NativeMenuAction("Enter manually", R.drawable.mypass_note) { newBarcode() }
+        ))
+    }
+
+    private fun newBarcode(row: NoteRow? = null, initial: String = "", draftName: String = row?.title.orEmpty()) {
+        val previous = { localCategories("Barcodes") }
+        screen(previous = previous)
+        val owner = localOwner()
+        val bar = heading(if (row == null) "Add barcode" else "Edit card", previous)
+        val panel = detailPanel("Card details")
+        val title = editorField(panel, "Merchant name", draftName)
+        val payload = editorField(panel, "Card number or QR text", Loyalty.number(initial))
+        var fixed = initial.substringBefore('\n').takeIf { it in Barcode.formats }
+        fun format() = fixed ?: Barcode.infer(payload.text.toString())
+        lateinit var more: View
+        more = icon(bar, "More options", MaterialRoundedIcon.MoreVert) {
+            window.insetsController?.hide(WindowInsets.Type.ime())
+            popup(more, (listOf("Auto") + Barcode.formats).map { type ->
+                NativeMenuAction(if (type == "Auto") "Automatic" else Loyalty.type(type),
+                    if (type == (fixed ?: "Auto")) 0 else R.drawable.mypass_barcode) {
+                    fixed = type.takeUnless { it == "Auto" }
+                }
+            })
+        }
+        icon(bar, "Save", MaterialRoundedIcon.Check) {
+            val value = payload.text.toString()
+            val merchant = Loyalty.title(title.text.toString())
+            if (value.isBlank() || value.length > 2000 || Loyalty.protected(value)) {
+                notice = "Check the barcode value."; return@icon
+            }
+            if (merchant == null && row != null) { notice = "Enter a merchant name."; return@icon }
+            val body = format() + "\n" + value
+            val chars = body.toCharArray()
+            runLocalTask(owner, secret = chars, job = {
+                val known = savedBarcodes()
+                val prior = known[value]
+                when {
+                    prior != null && prior.id != row?.id -> "Already saved as ${prior.title}"
+                    merchant == null -> "Enter a merchant name."
+                    else -> {
+                        val bitmap = Barcode.render(body, 800, 400) ?: return@runLocalTask "Check the barcode format."
+                        bitmap.recycle()
+                        // The write returns all notes, including archived cards omitted from duplicate checks.
+                        val saved = session.notes("saveNote", row, NoteKind.Barcode.prefix + merchant, chars)
+                        if (saved.any { item ->
+                            !item.deleted && !item.conflict && item.kind == NoteKind.Barcode && item.title == merchant &&
+                                (row == null || item.id.take(32) == row.id.take(32)) &&
+                                session.readNote(item).let { actual ->
+                                    try { actual.contentEquals(chars) } finally { actual.fill('\u0000') }
+                                }
+                        }) null else "Could not verify the saved card."
+                    }
+                }
+            }) { error ->
+                if (error == null) { previous(); syncChange() } else notice = error
+            }
+        }
+    }
+
+    private fun barcodeDetail(row: NoteRow, bar: LinearLayout, owner: Any) {
+        displayLocal(owner, sensitive = true, job = { session.readNote(row) }) { chars ->
+            val body = try { String(chars) } finally { chars.fill('\u0000') }
+            // Older desktop notes can have a barcode-like title but an ordinary multiline body.
+            if (!Loyalty.hasFormat(body)) {
+                detailField(detailPanel("Secure note"), "Note", body)
+                icon(bar, "Edit note", MaterialRoundedIcon.Edit) {
+                    val text = body.toCharArray()
+                    try { noteEditor(NoteKind.Note, row, text) } finally { text.fill('\u0000') }
+                }
+                noteFiles(owner, row.id)
+                return@displayLocal
+            }
+            icon(bar, "Edit barcode", MaterialRoundedIcon.Edit) { newBarcode(row, body) }
+            val card = form()
+            card.append(VaultRow().apply {
+                bind(row.title, Loyalty.type(body), Loyalty.brand(row.title).orEmpty()) {}
+            })
+            barcodePreview(card, body, if (body.startsWith("QR_CODE")) 300 else 168)
+            detailField(card, "Value", Loyalty.number(body))
+        }
+    }
+
+    private fun noteDetail(row: NoteRow, previous: () -> Unit) {
+        screen(previous = previous)
+        val owner = localOwner()
+        val bar = heading(row.title, previous)
+        if (row.conflict) { label("Conflicting versions"); return }
+        fun change() {
+            if (!row.deleted) return trashSelected(listOf(row.id), previous)
+            runLocalTask(owner, job = { session.notes("restoreNote", row) }) { previous(); syncChange() }
+        }
+        if (row.deleted) {
+            icon(bar, "Restore", MaterialRoundedIcon.Undo, run = ::change)
+            return
+        }
+        fun editNote() {
+            runLocalTask(owner, sensitive = true, job = { session.readNote(row) }) {
+                try { noteEditor(row.kind, row, it) } finally { it.fill('\u0000') }
+            }
+        }
+        archiveAction(bar, row.id, previous)
+        icon(bar, "Move to Trash", MaterialRoundedIcon.Delete, run = ::change)
+        if (row.kind == NoteKind.Barcode) return barcodeDetail(row, bar, owner)
+        icon(bar, "Edit note", MaterialRoundedIcon.Edit, run = ::editNote)
+        val panel = detailPanel("Secure note")
+        if (row.kind == NoteKind.Key) {
+            detailField(panel, "Key or license text") { use ->
+                runLocalTask(owner, sensitive = true, job = { session.readNote(row) }) { chars ->
+                    try { use(chars) } finally { chars.fill('\u0000') }
+                }
+            }
+            noteFiles(owner, row.id)
+        } else displayLocal(owner, sensitive = true, job = { session.readNote(row) }) { chars ->
+            val label = if (row.kind == NoteKind.Asset) "Asset details" else "Note"
+            try { detailField(panel, label, String(chars)) } finally { chars.fill('\u0000') }
+            noteFiles(owner, row.id)
+        }
+    }
+
+    private fun noteEditor(kind: NoteKind, row: NoteRow?, cleartext: CharArray?) {
+        val previous = { localCategories(kind.label) }
+        screen(previous = previous)
+        val owner = localOwner()
+        val bar = heading(if (row == null) "New note" else "Edit note", previous)
+        val panel = detailPanel("Item information")
+        val original = if (kind == NoteKind.Note) row?.raw else row?.title
+        val title = editorField(panel, "Title", original.orEmpty())
+        val body = editorField(panel, when (kind) {
+            NoteKind.Asset -> "Asset details"
+            NoteKind.Key -> "Key or license text"
+            NoteKind.Note -> "Note"
+            NoteKind.Barcode -> "Barcode value"
+        }, sensitive = kind != NoteKind.Note).apply {
+            setSingleLine(false)
+            minLines = 4
+            maxLines = 12
+            if (cleartext != null) setText(cleartext, 0, cleartext.size)
+        }
+        icon(bar, "Save", MaterialRoundedIcon.Check) {
+            val name = kind.prefix + title.text.toString().trim()
+            if (title.text.isBlank() || !name.fitsDeposit(512) ||
+                (kind == NoteKind.Note && name != row?.raw && NoteKind.entries.any { it != kind && name.startsWith(it.prefix) })) {
+                notice = "Check the note title."
+                return@icon
+            }
+            if (!body.text.fitsDeposit(65_536)) {
+                notice = "The note exceeds 65,536 UTF-8 bytes."
+                return@icon
+            }
+            val secret = CharArray(body.length())
+            android.text.TextUtils.getChars(body.text, 0, secret.size, secret, 0)
+            runLocalTask(owner, secret = secret, job = { session.notes("saveNote", row, name, secret) }) {
+                if (row?.kind == NoteKind.Barcode && name == row.raw) localCategories("Barcodes") else previous()
+                syncChange()
+            }
+        }
     }
 
     private fun localDetail(row:LocalRow,previous:()->Unit) {
@@ -1294,12 +2972,13 @@ class MainActivity : Activity() {
         val bar=heading(row.title,previous)
         when {
             row.conflict -> label("Conflicting versions. Editing is disabled.")
-            row.deleted -> action("Restore",true){
+            row.deleted -> icon(bar, "Restore", MaterialRoundedIcon.Undo){
                 if(localFocused(owner)) runLocalTask(owner,job={session.moveLocal(row)}){
-                    showLocalItems(row.kind,it,true)
+                    previous(); syncChange()
                 }
             }
             else -> {
+                archiveAction(bar, row.id, previous)
                 icon(bar,"Edit ${row.kind.singular.lowercase()}",MaterialRoundedIcon.Edit) {
                     if(localFocused(owner)) runLocalTask(owner,sensitive=true,job={session.localEditFields(row)}){fields ->
                         try {
@@ -1308,83 +2987,63 @@ class MainActivity : Activity() {
                     }
                 }
                 icon(bar,"Move to Trash",MaterialRoundedIcon.Delete){
-                    if(localFocused(owner)) runLocalTask(owner,job={session.moveLocal(row)}){
-                        showLocalItems(row.kind,it)
-                    }
+                    if(localFocused(owner)) trashSelected(listOf(row.id), previous)
                 }
-                for(field in row.kind.fields) {
-                    section(field.label)
-                    val line=fieldRow(form())
-                    val value=appearance.compactField.createField(this,colors).apply {
-                        hint="••••••••"
-                        isSaveEnabled=false;isSingleLine=true
-                        keyListener=null;isFocusable=false;isLongClickable=false;isCursorVisible=false
+                displayLocal(owner, sensitive = true, job = { session.localEditFields(row) }) { fields ->
+                    val panel = detailPanel("Item information")
+                    fun ordinary(field: LocalField, value: CharArray) {
+                        if (value.isNotEmpty()) detailField(panel, field.label, String(value))
                     }
-                    line.addView(value,LinearLayout.LayoutParams(0,-2,1f))
-                    eye(line,field.label.lowercase()){shown ->
-                        if(localFocused(owner)) runLocalTask(owner,sensitive=true,job={session.revealLocal(row,field)}){chars ->
-                            try {
-                                if(localFocused(owner)) {
-                                    if(chars.isEmpty()) notice="Not set"
-                                    else {
-                                        value.setText(chars,0,chars.size)
-                                        shown{value.text.clear()}
-                                        timer.postDelayed(hideLater,30_000L)
-                                    }
-                                }
-                            } finally {chars.fill('\u0000')}
+                    fun protected(field: LocalField, label: String = field.label) {
+                        detailField(panel, label) { use ->
+                            runLocalTask(owner, sensitive = true, job = { session.revealLocal(row, field) }) { chars ->
+                                try { use(chars) } finally { chars.fill('\u0000') }
+                            }
                         }
                     }
-                    icon(line,"Copy ${field.label.lowercase()}",MaterialRoundedIcon.ContentCopy){
-                        if(localFocused(owner)) runLocalTask(owner,sensitive=true,job={session.revealLocal(row,field)}){chars ->
-                            try {
-                                if(localFocused(owner)) {
-                                    if(chars.isEmpty()) notice="Not set" else copySecret(chars)
-                                }
-                            } finally {chars.fill('\u0000')}
+                    try {
+                        when (fields) {
+                            is LocalEditFields.Card -> {
+                                ordinary(LocalField.Holder, fields.holder)
+                                protected(LocalField.Number, "Card number ending in " + fields.lastFour)
+                                detailField(panel, "Expiry", fields.month.toString().padStart(2, '0') + "/" + fields.year)
+                                if (fields.hasCvv) protected(LocalField.Cvv)
+                            }
+                            is LocalEditFields.Identity -> {
+                                ordinary(LocalField.Name, fields.name)
+                                ordinary(LocalField.Email, fields.email)
+                                ordinary(LocalField.Phone, fields.phone)
+                                ordinary(LocalField.Address, fields.address)
+                            }
                         }
-                    }
+                    } finally { fields.clear() }
                 }
             }
         }
     }
 
-    private class LocalSecretField(val editor:EditText,val mode:()->LocalSecretMode)
+    private class LocalSecretField(val editor: EditText, val mode: () -> LocalSecretMode)
 
-    /** Reuse the shared segmented choice and compact field; explicit Keep,
-     * Replace and Clear changes only the selected secret field. */
-    private fun localSecretField(title:String,hint:String,fresh:Boolean,allowClear:Boolean):LocalSecretField {
-        section(title)
-        var mode=if(fresh)LocalSecretMode.Set else LocalSecretMode.Keep
-        val values=if(allowClear) listOf(LocalSecretMode.Keep,LocalSecretMode.Set,LocalSecretMode.Clear)
-            else listOf(LocalSecretMode.Keep,LocalSecretMode.Set)
-        val choices=values.map{item -> NativeChoice(item.wire,
-            if(item==LocalSecretMode.Set)"Replace" else item.name,semantics=NativeChoiceSemantics.RADIO)}
-        val choice=if(fresh)null else NativeSegmentedChoice(this,colors.settingsControls,
-            appearance.settingsSelectors.segmented.choiceStyle,activateOnFocusNavigation=false).also {
-            it.bind(choices,mode.wire);form().append(it,false);controls.add(it)
-        }
-        val inputPanel=form()
-        val editor=field(hint,sensitive=true,panel=inputPanel)
-        val face=editor.typeface
-        editor.inputType=InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-        editor.typeface=face
-        editor.transformationMethod=android.text.method.PasswordTransformationMethod.getInstance()
-        if(!fresh) {
-            inputPanel.visibility=View.GONE
-            val selector=checkNotNull(choice)
-            selector.onSelectionRequest={id ->
-                val selected=values.firstOrNull{it.wire==id}
-                if(busy||selected==null) false
-                else {
-                    if(mode!=selected) {hide();editor.text.clear();mode=selected}
-                    inputPanel.visibility=if(mode==LocalSecretMode.Set) View.VISIBLE else View.GONE
-                    selector.bind(choices,mode.wire)
-                    true
-                }
+    // Blank keeps the saved number or code. Only the explicit remove action clears it.
+    private fun cardSecret(panel: NativeGroupLayout, label: String, fresh: Boolean,
+                           optional: Boolean = false, present: Boolean = !fresh): LocalSecretField {
+        val editor = editorField(panel, label, sensitive = true,
+            hint = if (present) "Unchanged" else if (optional) "Optional" else "")
+        val face = editor.typeface
+        editor.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        editor.typeface = face
+        editor.transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+        var clear = false
+        if (optional && present) removal(editor, "security code", true) { clear = it }
+        return LocalSecretField(editor) {
+            when {
+                clear -> LocalSecretMode.Clear
+                editor.length() > 0 -> LocalSecretMode.Set
+                !fresh -> LocalSecretMode.Keep
+                optional -> LocalSecretMode.Clear
+                else -> LocalSecretMode.Set
             }
         }
-        return LocalSecretField(editor){if(fresh && allowClear && editor.text.isEmpty())LocalSecretMode.Clear else mode}
     }
 
     private fun editLocalItem(kind:LocalKind,row:LocalRow?,details:LocalEditFields?,previous:()->Unit) {
@@ -1394,111 +3053,220 @@ class MainActivity : Activity() {
         }
         screen(previous=previous)
         val owner=localOwner()
-        heading(if(row==null)"New ${kind.singular.lowercase()}" else "Edit ${kind.singular.lowercase()}",previous)
-        section("Details")
-        val panel=form()
-        val title=field("Title",row?.title.orEmpty(),panel=panel)
+        val bar=heading(if(row==null)"New ${kind.singular.lowercase()}" else "Edit ${kind.singular.lowercase()}",previous)
+        val panel = detailPanel("Item information")
+        val title = editorField(panel, "Title", row?.title.orEmpty())
         if(kind==LocalKind.Card) {
             val old=details as? LocalEditFields.Card
-            val holder=field("Cardholder",sensitive=true,panel=panel)
-            val month=field("Month",old?.month?.toString().orEmpty(),panel=panel).apply{inputType=InputType.TYPE_CLASS_NUMBER}
-            val year=field("Year",old?.year?.toString().orEmpty(),panel=panel).apply{inputType=InputType.TYPE_CLASS_NUMBER}
-            try {old?.holder?.let{holder.setText(it,0,it.size)}} finally {details?.clear()}
-            val number=localSecretField(old?.lastFour?.let{"Card number •••• $it"}?:"Card number",
-                if(row==null)"Card number" else "New card number",row==null,false)
-            val cvv=localSecretField("Security code","Security code",row==null,true)
-            action("Save",true) {
-                if(!localFocused(owner)) return@action
+            val holder = editorField(panel, "Cardholder")
+            try { old?.holder?.let { holder.setText(it, 0, it.size) } } finally { details?.clear() }
+            val number = cardSecret(panel, old?.lastFour?.let { "Card number ending in $it" } ?: "Card number", row == null)
+            val month = editorField(panel, "Expiry month", old?.month?.toString().orEmpty(), hint = "MM")
+                .apply { inputType = InputType.TYPE_CLASS_NUMBER }
+            val year = editorField(panel, "Expiry year", old?.year?.toString().orEmpty(), hint = "YYYY")
+                .apply { inputType = InputType.TYPE_CLASS_NUMBER }
+            val cvv = cardSecret(panel, "Security code", row == null, optional = true, present = old?.hasCvv == true)
+            icon(bar, "Save", MaterialRoundedIcon.Check) {
+                if(!localFocused(owner)) return@icon
                 val mm=month.text.toString().toIntOrNull()
                 val yy=year.text.toString().toIntOrNull()
                 val nm=number.mode();val cm=cvv.mode()
                 val n=number.editor.text;val c=cvv.editor.text
-                if(title.text.isBlank()||title.length()>512||holder.length()>512||mm==null||mm !in 1..12||
+                if(title.text.isBlank()||!title.text.fitsDeposit(512)||!holder.text.fitsDeposit(512)||mm==null||mm !in 1..12||
                     yy==null||yy !in 1000..9999||
                     (nm==LocalSecretMode.Set&&(n.length !in 8..19||n.any{it !in '0'..'9'}))||
                     (cm==LocalSecretMode.Set&&(c.length !in setOf(3,4)||c.any{it !in '0'..'9'}))) {
-                    notice="Check the card fields.";return@action
+                    notice="Check the card fields.";return@icon
                 }
                 val draft=LocalDraft.card(title.text,holder.text,if(nm==LocalSecretMode.Set)n else "",mm,yy,
                     if(cm==LocalSecretMode.Set)c else "",nm,cm)
-                number.editor.text.clear();cvv.editor.text.clear()
+                // Keep masked replacements until the write succeeds. On rejection, blank would mean Keep.
                 runLocalTask(owner,secret=draft.input,job={session.saveLocal(row,draft)}){result ->
-                    if(result==null) notice="Check the card fields." else showLocalItems(kind,result)
+                    if(result==null) notice="Check the card fields." else { localCategories(kind.plural); syncChange() }
                 }
             }
         } else {
             val old=details as? LocalEditFields.Identity
-            val name=field("Full name",sensitive=true,panel=panel)
-            val email=field("Email",sensitive=true,panel=panel)
-            val phone=field("Phone",sensitive=true,panel=panel)
-            val address=field("Address",sensitive=true,panel=panel).apply {
-                val face=typeface
-                inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+            val name = editorField(panel, "Full name")
+            val email = editorField(panel, "Email").apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS or
                     InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                typeface=face
-                setSingleLine(false);maxLines=4
-                transformationMethod=android.text.method.PasswordTransformationMethod.getInstance()
+            }
+            val phone = editorField(panel, "Phone").apply { inputType = InputType.TYPE_CLASS_PHONE }
+            val address = editorField(panel, "Address").apply {
+                setSingleLine(false)
+                minLines = 2
+                maxLines = 6
             }
             try {
                 if(old!=null) for((view,chars) in listOf(name to old.name,email to old.email,phone to old.phone,address to old.address))
                     view.setText(chars,0,chars.size)
             } finally {details?.clear()}
-            action("Save",true) {
-                if(!localFocused(owner)) return@action
-                if(title.text.isBlank()||title.length()>512||name.length()>512||email.length()>512||
-                    phone.length()>128||address.length()>4096){notice="Check the identity fields.";return@action}
+            icon(bar, "Save", MaterialRoundedIcon.Check) {
+                if(!localFocused(owner)) return@icon
+                if(title.text.isBlank()||!title.text.fitsDeposit(512)||!name.text.fitsDeposit(512)||!email.text.fitsDeposit(512)||
+                    !phone.text.fitsDeposit(128)||!address.text.fitsDeposit(4096)){notice="Check the identity fields.";return@icon}
                 val draft=LocalDraft.identity(title.text,name.text,email.text,phone.text,address.text)
                 runLocalTask(owner,secret=draft.input,job={session.saveLocal(row,draft)}){result ->
-                    if(result==null) notice="Check the identity fields." else showLocalItems(kind,result)
+                    if(result==null) notice="Check the identity fields." else { localCategories(kind.plural); syncChange() }
                 }
             }
         }
         title.requestFocus()
     }
 
-    private fun openCodes() {
-        runTask("Unlock to retry.", job = session::codes) { showCodes(it) }
+    private fun openCodes() { localCategories("Authenticator") }
+
+    private var pendingTransfer: AuthenticatorTransfer? = null
+
+    private fun discardTransfer() {
+        pendingTransfer?.let { synchronized(it) { it.clear() } }
+        pendingTransfer = null
     }
 
-    private fun showCodes(items: List<Authenticator>, trash: Boolean = false) {
-        val previous = { if (trash) openCodes() else showRows(currentRows) }
-        screen(previous = previous)
-        val bar = heading(if (trash) "Code trash" else "Authenticator", previous)
-        if (!trash) {
-            icon(bar, "Code trash", MaterialRoundedIcon.Delete) { showCodes(items, true) }
-            icon(bar, "Add code", MaterialRoundedIcon.Add) { enrollCode() }
+    private fun authenticatorMenu(anchor: View, previous: () -> Unit, pending: AuthenticatorTransfer? = null) {
+        fun read(camera: Boolean) {
+            val transfer = pending ?: AuthenticatorTransfer().also { discardTransfer(); pendingTransfer = it }
+            readTransfer(transfer, camera, previous)
         }
-        val rows = items.filter { it.deleted == trash }
-        if (rows.isEmpty()) {
-            if (!trash) action("Add code", true) { enrollCode() }
+        popup(anchor, buildList {
+            add(NativeMenuAction(if (pending == null) "Scan QR code" else "Scan next QR code", R.drawable.mypass_scan) { read(true) })
+            add(NativeMenuAction("Read from image", R.drawable.mypass_image) { read(false) })
+            if (pending == null) {
+                add(NativeMenuAction("Enter manually", R.drawable.mypass_note) { enrollCode() })
+                add(NativeMenuAction("Add to existing login", R.drawable.mypass_login) {
+                    localCategories("Choose login", "", SearchBy.ALL, returnTo = previous)
+                })
+            }
+        })
+    }
+
+    private fun readTransfer(transfer: AuthenticatorTransfer, camera: Boolean, previous: () -> Unit) {
+        val token = epoch
+        val read: (String, String) -> Unit = result@{ format, payload ->
+            if (pendingTransfer !== transfer || token != epoch || !unlocked || !foreground) return@result
+            try {
+                require(format == "QR_CODE")
+                transfer.add(payload)
+            } catch (_: IllegalArgumentException) {
+                previous()
+                notice = if (transfer.received == 0) "Choose a TOTP or Google Authenticator transfer QR."
+                    else "Scan a different QR from this transfer."
+                return@result
+            }
+            reviewTransfer(transfer)
+        }
+        if (camera) scanCode(true, previous, read) else readCodeImage(true, read)
+    }
+
+    private fun reviewTransfer(transfer: AuthenticatorTransfer) {
+        val cancel = { discardTransfer(); openCodes() }
+        screen(list = true, previous = cancel)
+        val owner = localOwner()
+        val bar = heading("Review codes", cancel)
+        if (transfer.unsupported > 0)
+            label("Skipped ${transfer.unsupported} unsupported accounts. Only time-based codes can be added.")
+        if (!transfer.complete) {
+            label("Received ${transfer.received} of ${transfer.expected} QR codes. Scan the remaining codes in any order.")
+            addMenu(bar, "Add next QR code") { authenticatorMenu(it, { reviewTransfer(transfer) }, transfer) }
             return
         }
-        section("On this device")
-        val panel = form()
-        rows.forEachIndexed { index, item ->
-            val row = VaultRow()
-            row.bind(item.title, if (item.conflict) "Conflict" else item.account) {
-                codeDetail(item) { showCodes(items, trash) }
+        val accounts = transfer.entries
+        if (accounts.isEmpty()) {
+            label("No supported time-based codes found.")
+            return
+        }
+        if (accounts.size == 1 && transfer.unsupported == 0) {
+            icon(bar, "Add to existing login", null, R.drawable.mypass_login) {
+                if (localFocused(owner) && pendingTransfer === transfer) {
+                    localCategories("Choose login", "", SearchBy.ALL,
+                        returnTo = { reviewTransfer(transfer) }, suggested = accounts.single())
+                }
             }
-            panel.append(row, index > 0)
+        }
+        displayLocal(owner, job = { session.codes() }) { existing ->
+            val seen = existing.filterNot { it.deleted }.mapTo(hashSetOf()) { it.issuer.lowercase() to it.account.lowercase() }
+            val duplicate = accounts.map { !seen.add(it.issuer.lowercase() to it.account.lowercase()) }
+            val selected = BooleanArray(accounts.size) { !duplicate[it] }
+            fun caption() = "Add selected (${selected.count { it }})"
+            if (duplicate.any { it }) label("Matching service and account names are unselected. Tap a row to include it.")
+            else label("Tap an account to include or skip it.")
+            lateinit var save: View
+            val list = ListView(this).apply {
+                nativePanel(colors)
+                filterTouchesWhenObscured = true
+                setEdgeEffectColor(colors.primary)
+                divider = null
+                adapter = object : BaseAdapter() {
+                    override fun getCount() = accounts.size
+                    override fun getItem(position: Int) = accounts[position]
+                    override fun getItemId(position: Int) = position.toLong()
+                    override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
+                        val account = getItem(position)
+                        val summary = account.account + if (duplicate[position]) " · Matching name" else ""
+                        return (recycled as? VaultRow ?: VaultRow()).apply {
+                            bind(account.issuer, summary, checked = selected[position]) {
+                                if (localFocused(owner)) {
+                                    selected[position] = !selected[position]
+                                    save.contentDescription = caption()
+                                    save.tooltipText = caption()
+                                    notifyDataSetChanged()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            page.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+            save = icon(bar, caption(), MaterialRoundedIcon.Check) {
+                if (!localFocused(owner) || pendingTransfer !== transfer) return@icon
+                val chosen = accounts.filterIndexed { index, _ -> selected[index] }
+                if (chosen.isEmpty()) { notice = "Select at least one account."; return@icon }
+                val token = epoch
+                sessionAccount?.let(::recordSyncPending)
+                runTask("Unlock to check which codes were added.", job = {
+                    var added = 0
+                    try {
+                        for (account in chosen) {
+                            val seed = synchronized(transfer) {
+                                if (token == epoch && transfer.complete) account.seed.copyOf() else null
+                            } ?: break
+                            if (session.enroll(account.issuer, account.account, seed, account.settings) != null) added++
+                        }
+                    } finally { synchronized(transfer) { transfer.clear() } }
+                    added
+                }) { added ->
+                    discardTransfer()
+                    openCodes()
+                    if (added > 0) syncChange()
+                    notice = "Added $added of ${chosen.size} selected accounts"
+                }
+            }
         }
     }
 
     private fun enrollCode() {
-        screen(previous = ::openCodes)
-        heading("Add code", ::openCodes)
-        section("On this device")
-        val panel = form()
-        val issuer = field("Service", panel = panel)
-        val user = field("Account", panel = panel)
-        val key = field("Setup key", sensitive = true, panel = panel)
-        issuer.requestFocus()
-        var algorithm = TotpEnrollment.DEFAULT.algorithm
-        var digits = TotpEnrollment.DEFAULT.digits.toString()
+        discardTransfer()
+        codeEditor(null, ::openCodes)
+    }
+
+    private fun codeEditor(item: Authenticator?, previous: () -> Unit) {
+        val cancel = { if (item == null) previous() else codeDetail(item, previous) }
+        screen(previous = cancel)
+        val owner = localOwner()
+        val bar = heading(if (item == null) "Add code" else "Edit code", cancel)
+        val panel = detailPanel("Account details")
+        val title = if (item != null && item.title != item.issuer) editorField(panel, "Title", item.title) else null
+        val issuer = editorField(panel, "Service", item?.issuer.orEmpty())
+        val user = editorField(panel, "Account", item?.account.orEmpty())
+        val key = editorField(panel, "Setup key", sensitive = true, hint = if (item == null) "Setup key" else "Unchanged")
+        val initial = item?.settings ?: TotpEnrollment.DEFAULT
+        var algorithm = initial.algorithm
+        var digits = initial.digits.toString()
         lateinit var options: NativeGroupLayout
-        lateinit var advanced: NativeMaterialButtonView
+        lateinit var advanced: View
         lateinit var period: EditText
-        advanced = action("Advanced options") {
+        advanced = icon(bar, "Advanced options", MaterialRoundedIcon.MoreVert) {
             val expanded = options.visibility != View.VISIBLE
             options.visibility = if (expanded) View.VISIBLE else View.GONE
             val configured = TotpEnrollment.parse(algorithm, digits, period.text.toString())
@@ -1506,7 +3274,7 @@ class MainActivity : Activity() {
                 configured.digits != TotpEnrollment.DEFAULT.digits || configured.period != TotpEnrollment.DEFAULT.period))
                 "Advanced · ${configured.algorithm.replace("SHA", "SHA-")} · ${configured.digits} · ${configured.period}s"
                 else "Advanced options"
-            advanced.bind(if (expanded) "Hide advanced options" else collapsedLabel, true, colors.buttonPalette)
+            advanced.contentDescription = if (expanded) "Hide advanced options" else collapsedLabel
             advanced.stateDescription = if (expanded) "Expanded" else "Collapsed"
         }
         advanced.stateDescription = "Collapsed"
@@ -1532,112 +3300,308 @@ class MainActivity : Activity() {
             algorithm = it
         }
         choose("Digits", listOf("6" to "6", "8" to "8"), digits) { digits = it }
-        period = field("Seconds", TotpEnrollment.DEFAULT.period.toString(), panel = options,
+        period = field("Seconds", initial.period.toString(), panel = options,
             leadingLabel = "Period (seconds)").apply {
             val fieldTypeface = typeface
             inputType = InputType.TYPE_CLASS_NUMBER
             typeface = fieldTypeface
         }
-        action("Add code", true) {
+        lateinit var save: View
+        save = icon(bar, "Save", MaterialRoundedIcon.Check) {
+            if (!localFocused(owner)) return@icon
             val name = issuer.text.toString().trim()
+            val label = title?.text?.toString()?.trim() ?: name
             val account = user.text.toString().trim()
-            if (name.isEmpty() || account.isEmpty() || key.text.isBlank()) {
-                notice = "Enter the service, account and setup key."
-                return@action
+            if (label.isEmpty() || account.isEmpty() || item == null && key.text.isBlank()) {
+                notice = if (item == null) "Enter the service, account and setup key."
+                    else if (title == null) "Enter the service and account." else "Enter the title and account."
+                return@icon
             }
-            if (name.toByteArray().size > 512 || account.toByteArray().size > 512 || key.length() > 512) {
+            if (!label.fitsDeposit(512) || !name.fitsDeposit(512) || !account.fitsDeposit(512) || key.length() > 512) {
                 notice = "Shorten the service, account or setup key."
-                return@action
+                return@icon
             }
             val settings = TotpEnrollment.parse(algorithm, digits, period.text.toString())
             if (settings == null) {
                 options.visibility = View.VISIBLE
-                advanced.bind("Hide advanced options", true, colors.buttonPalette)
+                advanced.contentDescription = "Hide advanced options"
                 advanced.stateDescription = "Expanded"
                 notice = "Enter a period from 1 to 300 seconds."
-                return@action
+                return@icon
             }
-            val seed = key.takeChars()
-            runTask("Unlock to retry.", seed, { session.enroll(name, account, seed, settings) }) { rows ->
-                if (rows == null) notice = "Check the service, account and Base32 key."
-                else showCodes(rows)
+            val changeKey = key.text.isNotBlank()
+            val changeSettings = algorithm != initial.algorithm || settings.digits != initial.digits || settings.period != initial.period
+            if (item != null && !changeKey && !changeSettings && label == item.title && name == item.issuer && account == item.account) {
+                cancel()
+                return@icon
             }
+            fun commit() {
+                if (!localFocused(owner)) return
+                val seed = CharArray(key.length())
+                android.text.TextUtils.getChars(key.text, 0, seed.size, seed, 0)
+                runLocalTask(owner, secret = seed, job = {
+                    session.enroll(name, account, seed, settings, item, label)
+                }) { rows ->
+                    if (rows == null) notice = "Check the service, account and Base32 key."
+                    else {
+                        val updated = if (item == null) null else rows.singleOrNull { it.id.take(32) == item.id.take(32) }
+                        if (updated == null) previous() else codeDetail(updated, previous)
+                        syncChange()
+                        notice = "Saved"
+                    }
+                }
+            }
+            if (item != null && (changeKey || changeSettings))
+                popup(save, listOf(NativeMenuAction(if (changeKey) "Replace setup key" else "Change code settings", 0, onClick = ::commit)))
+            else commit()
         }
     }
 
     private fun codeDetail(item: Authenticator, previous: () -> Unit) {
         screen(previous = previous)
+        localOwner()
         val bar = heading(item.title, previous)
-        label(item.account, BODY_LARGE)
+        val panel = detailPanel("Account details")
+        if (item.issuer.isNotBlank() && item.issuer != item.title) detailField(panel, "Service", item.issuer)
+        detailField(panel, "Account", item.account)
         when {
             item.conflict -> label("Conflicting versions. Editing is disabled.")
-            item.deleted -> action("Restore", true) {
-                runTask("Unlock to check Restore.", job = { session.moveCode(item) }) { showCodes(it) }
+            item.deleted -> icon(bar, "Restore", MaterialRoundedIcon.Undo) {
+                runTask("Unlock to check Restore.", job = { session.moveCode(item) }) { previous(); syncChange() }
             }
             else -> {
+                archiveAction(bar, item.id, previous)
+                icon(bar, "Edit authenticator", MaterialRoundedIcon.Edit) { codeEditor(item, previous) }
                 icon(bar, "Move to Trash", MaterialRoundedIcon.Delete) {
-                    runTask("Unlock to check Trash.", job = { session.moveCode(item) }) { showCodes(it) }
+                    trashSelected(listOf(item.id), previous)
                 }
-                section("Verification code")
-                val line = fieldRow(form())
-                val value = label("••• •••", TITLE_LARGE, line).apply {
-                    setPaddingRelative(dp(12), 0, 0, 0)
-                }
-                eye(line, "code") { shown ->
-                    runTask("Check your clock and unlock again.", job = { session.code(item) }) { code ->
-                        try {
-                            if (hasWindowFocus()) {
-                                val remaining = code.window.remaining(System.currentTimeMillis(), SystemClock.elapsedRealtime())
-                                if (remaining == null) notice = "Code changed. Try again."
-                                else {
-                                    value.setText(String(code.digits).chunked(3).joinToString(" "))
-                                    shown { value.setText("••• •••") }
-                                    timer.postDelayed(hideLater, remaining)
-                                }
-                            }
-                        } finally { code.clear() }
+                liveVerification(item.id)
+            }
+        }
+    }
+
+    private fun liveVerification(id: String, imported: Boolean = false) {
+        detailPanel("Verification code").append(LiveCode(false).apply { bind(id, imported) })
+    }
+
+    // Only attached, visible rows ask for a code. A recycled row must never
+    // inherit a reply or a clipboard action from its previous login.
+    private inner class LiveCode(private val compact: Boolean) : LinearLayout(this@MainActivity) {
+        private val owner = localScreenOwner
+        private val ring = CodeTimer(context, colors.primary)
+        private val digits = design.paragraph(context, "••• •••", if (compact) BODY_LARGE else TITLE_LARGE)
+        private var active: VerificationCode? = null
+        private var listening = false
+        private var target = ""
+        private var imported = false
+        @Volatile private var ticket = 0
+        private val tick = Runnable { update() }
+
+        init {
+            gravity = Gravity.CENTER_VERTICAL
+            setPaddingRelative(dp(if (compact) 4 else 12), 0, 0, 0)
+            minimumHeight = dp(if (compact) 48 else 60)
+            ring.visibility = INVISIBLE
+            addView(ring, dp(30), dp(30))
+            digits.setPaddingRelative(dp(8), 0, 0, 0)
+            addView(digits, if (compact) LayoutParams(-2,-2) else LayoutParams(0,-2,1f))
+            icon(this, "Copy code", MaterialRoundedIcon.ContentCopy) {
+                val value = active
+                if (value != null && focused()) copySecret(value.digits, value.window)
+                else if (focused()) notice = "Open the login to verify this code."
+            }
+        }
+
+        fun bind(id: String, portable: Boolean) {
+            if (target == id && imported == portable) return
+            target = id
+            imported = portable
+            reset()
+        }
+        private fun focused() = owner != null && localFocused(owner) && isAttachedToWindow && isShown
+        override fun onVisibilityAggregated(isVisible: Boolean) {
+            super.onVisibilityAggregated(isVisible)
+            visibilityChanged(isVisible)
+        }
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            visibilityChanged(hasWindowFocus)
+        }
+        override fun onDetachedFromWindow() {
+            reset(false)
+            super.onDetachedFromWindow()
+        }
+
+        // ListView reattaches visible rows when a digit changes the measured width.
+        // Repeated visibility notifications must not blank a still-visible code.
+        private fun visibilityChanged(visible: Boolean) {
+            if (!visible || !focused()) reset(false) else if (!listening) reset()
+        }
+        private fun reset(resume: Boolean = true) {
+            ticket++
+            timer.removeCallbacks(tick)
+            active?.clear()
+            active = null
+            ring.visibility = INVISIBLE
+            digits.setText("••• •••")
+            listening = resume && target.isNotEmpty() && focused()
+            if (listening) timer.postDelayed(tick, if (compact) 40 else 0)
+        }
+        private fun update() {
+            if (!focused()) return reset(false)
+            val value = active
+            if (value != null) {
+                val left = value.window.remaining(System.currentTimeMillis(), SystemClock.elapsedRealtime())
+                if (left == null) return reset()
+                ring.show(left, value.window.periodMillis)
+                ring.visibility = VISIBLE
+                timer.postDelayed(tick, (left - 1) % 1000 + 1)
+                return
+            }
+            val stamp = ++ticket
+            val id = target
+            val portable = imported
+            worker.execute {
+                if (ticket != stamp) return@execute
+                val result = runCatching { if (portable) session.importedCode(id) else session.code(id) }
+                val code = result.getOrNull()
+                timer.post {
+                    if (stamp != ticket || !focused()) { code?.clear(); return@post }
+                    if (result.exceptionOrNull() is CodeWindowChanged) {
+                        timer.postDelayed(tick, 250)
+                        return@post
                     }
-                }
-                icon(line, "Copy code", MaterialRoundedIcon.ContentCopy) {
-                    runTask("Check your clock and unlock again.", job = { session.code(item) }) { code ->
-                        try {
-                            if (hasWindowFocus()) copySecret(code.digits, code.window)
-                        } finally { code.clear() }
+                    if (code == null) {
+                        digits.setText(if (compact) "Open login" else "Unavailable")
+                        return@post
                     }
+                    if (code.window.remaining(System.currentTimeMillis(), SystemClock.elapsedRealtime()) == null) {
+                        code.clear()
+                        timer.postDelayed(tick, 1000)
+                        return@post
+                    }
+                    active = code
+                    digits.setText(String(code.digits).chunked(code.digits.size / 2).joinToString(" "))
+                    update()
                 }
             }
         }
     }
 
-    private fun edit(row: LoginRow?, previous: () -> Unit) {
-        screen(previous = previous)
-        heading(if (row == null) "New login" else "Edit login", previous)
-        section("Login")
-        val panel = form()
-        val title = field("Title", row?.title.orEmpty(), panel = panel)
-        val origin = field("Website", row?.origin.orEmpty(), panel = panel)
-        section("Credentials")
-        val credentials = form()
-        val user = field("Username", row?.user.orEmpty(), panel = credentials)
-        val password = field(if (row == null) "Password" else "New password (optional)", sensitive = true, panel = credentials)
-        title.requestFocus()
-        action("Save", true) {
-            when {
-                title.text.isBlank() -> notice = "Enter a title"
-                password.length() == 0 && row == null -> notice = "Enter a password"
-                else -> {
-                    val name = title.text.toString()
-                    val site = origin.text.toString()
-                    val username = user.text.toString()
-                    val pass = password.takeChars()
-                    runTask("Unlock to check the saved login.", pass, {
-                        val value = if (row != null && pass.isEmpty()) session.reveal(row) else pass
-                        session.save(row, name, site, username, value)
-                    }) { afterChange(it) }
-                }
+    private fun verificationField(read: ((VerificationCode) -> Unit) -> Unit) {
+        section("Verification code")
+        val line = fieldRow(form())
+        val value = label("••• •••", TITLE_LARGE, line).apply {
+            setPaddingRelative(dp(12), 0, 0, 0)
+        }
+        eye(line, "code") { shown ->
+            read { code ->
+                try {
+                    if (hasWindowFocus()) {
+                        val remaining = code.window.remaining(System.currentTimeMillis(), SystemClock.elapsedRealtime())
+                        if (remaining == null) notice = "Code changed. Try again."
+                        else {
+                            value.setText(String(code.digits).chunked(3).joinToString(" "))
+                            shown { value.setText("••• •••") }
+                            timer.postDelayed(hideLater, remaining)
+                        }
+                    }
+                } finally { code.clear() }
+            }
+        }
+        icon(line, "Copy code", MaterialRoundedIcon.ContentCopy) {
+            read { code ->
+                try {
+                    if (hasWindowFocus()) copySecret(code.digits, code.window)
+                } finally { code.clear() }
             }
         }
     }
+
+    private fun edit(row: LoginRow?, previous: () -> Unit) = loginEditor(row, false, previous = previous)
+
+    private fun loginEditor(row: LoginRow?, locked: Boolean, linked: (() -> Unit)? = null,
+                            suggested: AuthenticatorTransfer.Account? = null, previous: () -> Unit) {
+        screen(previous = previous)
+        val owner = localOwner()
+        val bar = heading(if (row == null) "New login" else "Edit login", previous)
+        if (locked) label("This login will be encrypted now and added to your vault on the next unlock.")
+        val panel = detailPanel("Item information")
+        val title = editorField(panel, "Title", row?.title.orEmpty())
+        val user = editorField(panel, "Username", row?.user.orEmpty())
+        val password = editorField(panel, "Password", sensitive = true, hint = if (row == null) "Password" else "Unchanged")
+        generatorControls(password, standalone = false)
+        val setup = if (locked) null else authenticatorField(detailPanel("Authenticator"), owner, row?.hasTotp == true, suggested)
+        val origin = editorField(detailPanel("Websites"), "Website", row?.origin.orEmpty(), hint = "https://example.com")
+        val notes = if (locked) null else editorField(detailPanel("Additional information"), "Notes").apply {
+            setSingleLine(false)
+            minLines = 3
+            maxLines = 12
+        }
+        if (notes != null && row?.hasNotes == true) {
+            notes.isEnabled = false
+            displayLocal(owner, sensitive = true, job = { session.loginNotes(row) }) { text ->
+                try { notes.setText(text, 0, text.size); notes.isEnabled = true }
+                finally { text.fill('\u0000') }
+            }
+        }
+        if (row == null) title.requestFocus()
+        fun save() {
+            val name = title.text.toString()
+            val site = origin.text.toString()
+            val username = user.text.toString()
+            val key = setup?.let { when (it.mode()) {
+                LocalSecretMode.Clear -> ""
+                LocalSecretMode.Set -> it.editor.text.toString()
+                LocalSecretMode.Keep -> null
+            } }
+            val note = notes?.takeIf { it.isEnabled }?.text?.toString()
+            if (name.isBlank()) { notice = "Enter a title"; return }
+            if (password.length() == 0 && row == null) { notice = "Enter a password"; return }
+            if (!name.fitsDeposit(512) || !site.fitsDeposit(2048) || !username.fitsDeposit(1024) ||
+                !password.text.fitsDeposit(4096) || key?.fitsDeposit(8192) == false || note?.fitsDeposit(65536) == false) {
+                notice = "Shorten the login fields."
+                return
+            }
+            if (locked) {
+                if (unlocked || row != null) return
+                val pass = password.takeChars()
+                val error = "Save unconfirmed. Unlock to check your vault."
+                runTask(error, pass, { session.deposit(name, site, username, pass) },
+                    failed = { gate(false, error) }) {
+                    gate(false, "Login queued. Unlock to add it to your vault.")
+                }
+                return
+            }
+            if (!localFocused(owner)) return
+            if (row != null && name == row.title && site == row.origin && username == row.user &&
+                password.length() == 0 && key == null && !row.hasNotes && note.isNullOrEmpty()) {
+                previous()
+                return
+            }
+            val pass = CharArray(password.length())
+            android.text.TextUtils.getChars(password.text, 0, pass.size, pass, 0)
+            runLocalTask(owner, "Unlock to check the saved login.", pass, job = {
+                session.save(row, name, site, username, pass, note, key)
+            }) { rows ->
+                if (rows == null) notice = "Check the authenticator setup key."
+                else {
+                    currentRows = rows
+                    if (linked != null) linked() else localCategories("Logins")
+                    syncChange()
+                    notice = "Saved"
+                }
+            }
+        }
+        lateinit var submit: View
+        submit = icon(bar, "Save", MaterialRoundedIcon.Check) {
+            val mode = setup?.let { it.mode() } ?: LocalSecretMode.Keep
+            if (row?.hasTotp == true && mode != LocalSecretMode.Keep) {
+                popup(submit, listOf(NativeMenuAction(if (mode == LocalSecretMode.Clear) "Remove authenticator" else "Replace authenticator", 0, onClick = ::save)))
+            } else save()
+        }
+    }
+
     private fun scheduleClipboardExpiry() {
         timer.removeCallbacks(clipboardTimeout)
         val delay = ClipboardExpiry.process.tick(foreground && hasWindowFocus() && !isFinishing && !isDestroyed,

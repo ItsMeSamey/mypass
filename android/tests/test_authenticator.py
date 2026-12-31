@@ -29,9 +29,16 @@ class Authenticator(unittest.TestCase):
                         row, = request("enroll", seed=base64.b32encode(KEY).decode(), **fields)
                         self.assertTrue(request("trashCode", id=row["id"])[0]["deleted"])
                         row, = request("authenticators")
-                        request("restoreCode", id=row["id"])
+                        live, = request("restoreCode", id=row["id"])
+                        fields.update(title="Updated", user="renamed")
+                        self.assertEqual(request("editCode", id=live["id"], seed="!", **fields), [{"error": "invalid"}])
+                        saved, = request("editCode", id=live["id"], **fields)
+                        self.assertEqual(live["id"][:32], saved["id"][:32])
+                        self.assertNotEqual(live["id"], saved["id"])
+                        self.assertEqual(request("editCode", id=live["id"], **fields), [{"error": "stale_code"}])
                     row, = request("authenticators")
-                    self.assertEqual(set(row), {"title", "account", "issuer", "id", "deleted", "conflict"})
+                    self.assertEqual(row, dict(title="Updated", account="renamed", issuer="Example", id=saved["id"],
+                                               deleted=False, conflict=False, algorithm="SHA1", digits=6, period=30))
                     self.assertFalse(row["deleted"])
                     start = int(time.time()) // 30
                     result, = request("code", id=row["id"])

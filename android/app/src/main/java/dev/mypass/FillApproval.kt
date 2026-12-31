@@ -16,10 +16,9 @@ import android.view.autofill.AutofillValue
 import android.view.inputmethod.EditorInfo
 import android.widget.LinearLayout
 import android.widget.RemoteViews
-import android.widget.ScrollView
+import dev.mypass.passkeys.ApprovalScreen
 import smallthingz.ui.components.*
 import smallthingz.ui.reverb.ReverbDesign
-import smallthingz.ui.text.NativeTypographyRole
 import java.util.concurrent.Executors
 
 /** Never reuse an unlocked session. Every request requires a fresh unlock and consent. */
@@ -31,8 +30,7 @@ class FillApproval : Activity() {
     private val appearance = ReverbDesign.appearance.sharpControls()
     private val design by lazy { ReverbDesign.theme(this,NativeThemeMode.SYSTEM.isDark(resources.configuration)) }
     private val colors get() = design.palette
-    private lateinit var page: LinearLayout
-    private val controls = mutableListOf<AutoCloseable>()
+    private lateinit var ui: ApprovalScreen
     private val expiry = Runnable { finish() }
     private var master: NativeTextField? = null
     private var busy = false
@@ -51,33 +49,15 @@ class FillApproval : Activity() {
         val g = GrantSlot.claim(intent.action)
         grant = g
         if (state != null || g == null || !valid(g)) { finish(); return }
-        page = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            isSaveFromParentEnabled = false
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
-            val pad = dp(NativeScreenSpacing.HORIZONTAL_DP)
-            setPadding(pad,pad,pad,pad)
-        }
-        setNativeContentView(ScrollView(this).apply {
-            isFillViewport = true
-            setOnApplyWindowInsetsListener { view,insets ->
-                val p = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or
-                    WindowInsets.Type.displayCutout())
-                view.setPadding(p.left,p.top,p.right,p.bottom)
-                insets
-            }
-            addView(page,-1,-2)
-        },colors,appearance)
-        page.postDelayed(expiry,g.expires-SystemClock.elapsedRealtime())
+        ui = ApprovalScreen(this,"Unlock My Pass") { !busy }
+        ui.page.postDelayed(expiry,g.expires-SystemClock.elapsedRealtime())
         gate(g)
     }
 
     private fun gate(g: FillGrant, error: Boolean = false) {
         clear()
-        label("Unlock MyPass",true)
-        label(g.app.pkg)
+        ui.heading("Unlock My Pass")
+        ui.detail(ui.group(),"Requesting app",g.app.pkg)
         val field = appearance.compactField.createField(this,colors).apply {
             hint = "Master password"
             isSaveEnabled = false
@@ -89,13 +69,12 @@ class FillApproval : Activity() {
         }
         master = field
         val row = LinearLayout(this)
-        row.nativePanel(colors)
         row.addView(field,LinearLayout.LayoutParams(0,-2,1f))
         val glyph = NativeGlyphView(this, MaterialRoundedIcon.Visibility, colors.onSurface, ::MaterialRoundedIconDrawable)
         val scale = design.density.density
         val eye = NativeStandardIconButtonView(this,scale,colors.onSurface,glyph,
             { scope, node -> glyph.bindDescriptionAccessibility(scope, { node(glyph) }, { !node(glyph).hidden }) },
-            { page })
+            { ui.page })
         eye.filterTouchesWhenObscured = true
         fun mask(hidden: Boolean) {
             val cursor = field.selectionEnd
@@ -105,15 +84,15 @@ class FillApproval : Activity() {
             glyph.bindGlyph(if (hidden) MaterialRoundedIcon.Visibility else MaterialRoundedIcon.VisibilityOff,colors.onSurface)
             eye.visual.contentDescription = name
             eye.bindAction(scale,name,true,colors.onSurface) {
-                if (hasWindowFocus() && !busy) mask(!hidden)
+                if (master === field && hasWindowFocus() && !busy) mask(!hidden)
             }
             if (!hidden) field.postDelayed({ if (master === field) mask(true) },10_000)
         }
         mask(true)
         row.addView(eye,dp(48),dp(48))
-        page.addView(row,-1,-2)
+        ui.group().addRow(row,NativeGroupLayout.LayoutParams(-1,-2))
         field.requestFocus()
-        if (error) label("Could not unlock the vault.")
+        if (error) ui.label("Could not unlock the vault.")
         fun submit(pass: CharArray) {
             if (busy || !valid(g) || master !== field) {
                 pass.fill('\u0000')
@@ -135,7 +114,7 @@ class FillApproval : Activity() {
                 }
             }
         }
-        action("Unlock",true) {
+        ui.action("Unlock") {
             if (!biometric.prompting) submit(CharArray(field.length()) { field.text[it] })
         }
         if (!error && biometric.enabled && biometric.available) field.post {
@@ -145,32 +124,31 @@ class FillApproval : Activity() {
                 if (pass != null) submit(pass)
             }
         }
-        action("Cancel") { finish() }
     }
 
     private fun choose(g: FillGrant, rows: List<LoginRow>) {
         clear()
-        label("Choose login",true)
-        label(g.app.pkg)
-        if (rows.isEmpty()) label("No available app logins. Save a login without a website in MyPass.")
-        for (row in rows) {
-            val option = NativeSettingsRow(this,colors.pageControls)
-            option.filterTouchesWhenObscured = true
-            option.bind(row.title,row.user) {
-                if (!valid(g)) { finish(); return@bind }
-                clear()
-                label("Fill this login?",true)
-                label(row.title)
-                label(row.user)
-                label("Only for this app and signer")
-                label(g.app.pkg)
-                label(g.app.signer.chunked(16).joinToString("\n"))
-                action("Confirm and fill",true) { release(g,row) }
-                action("Cancel") { finish() }
-            }
-            page.addView(option,-1,-2)
+        ui.heading("Choose login")
+        ui.detail(ui.group(),"Requesting app",g.app.pkg)
+        if (rows.isEmpty()) {
+            ui.label("No available app logins. Save a login without a website in My Pass.")
+            return
         }
-        action("Cancel") { finish() }
+        val accounts = ui.group("Logins")
+        for (row in rows) {
+            ui.choice(accounts,row.title,row.user) {
+                if (!valid(g)) { finish(); return@choice }
+                clear()
+                ui.heading("Fill this login?")
+                val login = ui.group()
+                ui.detail(login,"Login",row.title)
+                ui.detail(login,"Username",row.user)
+                val app = ui.group("Only for this app and signer")
+                ui.detail(app,"Requesting app",g.app.pkg)
+                ui.detail(app,"Signing certificate",g.app.signer.chunked(16).joinToString("\n"))
+                ui.action("Confirm and fill") { release(g,row) }
+            }
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -205,35 +183,16 @@ class FillApproval : Activity() {
     }
 
     private fun dp(n: Int) = (n * design.density.density).toInt()
-    private fun label(text: String, title: Boolean = false) {
-        val role = if (title) NativeTypographyRole.TITLE_LARGE else NativeTypographyRole.BODY_MEDIUM
-        page.addView(design.paragraph(this,text,role),LinearLayout.LayoutParams(-2,-2).apply {
-            bottomMargin = dp(NativeScreenSpacing.CONTROL_GAP_DP)
-        })
-    }
-    private fun action(title: String, primary: Boolean = false, run: () -> Unit) {
-        val recipe = if (primary) appearance.buttons.filled else appearance.buttons.neutralText
-        val button = NativeMaterialButtonView(this,recipe,design.density,design.fontResolver) {
-            if (!busy && hasWindowFocus()) run()
-        }.apply {
-            filterTouchesWhenObscured = true
-            bind(title,true,colors.buttonPalette.copy(accent=colors.onSurface,onAccent=colors.surface))
-        }
-        controls.add(button)
-        page.addView(NativeButtonTouchTarget(button),-2,-2)
-    }
     private fun waitForVault() {
         clear()
         busy = true
-        page.addView(nativeActionSpinner(this,colors.onSurface),dp(32),dp(32))
+        ui.spinner()
     }
     private fun clear() {
         busy = false
         master?.text?.clear()
         master = null
-        controls.forEach { it.close() }
-        controls.clear()
-        if (::page.isInitialized) page.removeAllViews()
+        if (::ui.isInitialized) ui.clear()
     }
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (event.flags and (MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0)
@@ -243,7 +202,7 @@ class FillApproval : Activity() {
     override fun onPause() {
         biometric.cancel()
         grant?.let(GrantSlot::discard)
-        if (::page.isInitialized) page.removeCallbacks(expiry)
+        if (::ui.isInitialized) ui.page.removeCallbacks(expiry)
         clear()
         vault.lock()
         finish()

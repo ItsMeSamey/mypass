@@ -10,7 +10,16 @@ ANDROID = "{http://schemas.android.com/apk/res/android}"
 class ProviderManifestTest(unittest.TestCase):
     def test_only_system_bound_autofill_and_private_approval(self):
         manifests = list((ROOT / "app/src").rglob("AndroidManifest.xml"))
-        service, = [tag for path in manifests for tag in ET.parse(path).findall(".//service")]
+        services = [tag for path in manifests for tag in ET.parse(path).findall(".//service")]
+        self.assertCountEqual([tag.get(ANDROID+"name") for tag in services],
+                              [".MyPassAutofillService", ".DuplicateProvider"])
+        service, = [tag for tag in services if tag.get(ANDROID+"name") == ".MyPassAutofillService"]
+        review, = [tag for tag in services if tag.get(ANDROID+"name") == ".DuplicateProvider"]
+        action, = review.findall("intent-filter/action")
+        self.assertEqual(action.get(ANDROID+"name"), "app.smallthingz.mcp.android.BIND_PROVIDER_V1")
+        policy, = review.findall("meta-data")
+        self.assertEqual(policy.get(ANDROID+"name"), "app.smallthingz.mcp.android.v1.ACCESS_CONTROL_VERSION")
+        self.assertEqual(policy.get(ANDROID+"value"), "2")
         self.assertEqual(service.get(ANDROID+"name"), ".MyPassAutofillService")
         self.assertEqual(service.get(ANDROID+"permission"), "android.permission.BIND_AUTOFILL_SERVICE")
         self.assertEqual(service.get(ANDROID+"exported"), "true")
@@ -25,6 +34,8 @@ class ProviderManifestTest(unittest.TestCase):
     def test_passkey_provider_is_system_bound_and_approval_private(self):
         main = ROOT / "passkeys/src/main"
         manifest = ET.parse(main / "AndroidManifest.xml")
+        chrome, = manifest.findall("./queries/package")
+        self.assertEqual(chrome.get(ANDROID+"name"), "com.android.chrome")
         service, = manifest.findall("./application/service")
         self.assertEqual(service.get(ANDROID+"name"), ".NativePasskeys")
         self.assertEqual(service.get(ANDROID+"permission"), "android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE")
@@ -56,10 +67,16 @@ class ProviderManifestTest(unittest.TestCase):
             control = receivers.pop(".ProbeControl")
             self.assertEqual(control.get(ANDROID+"permission"), "android.permission.DUMP")
             self.assertEqual(control.get(ANDROID+"process"), ":probe")
-            receiver, = receivers.values()
-            self.assertEqual(receiver.attrib[ANDROID+"name"], "dev.mypass.PasswordsChanged")
-            self.assertEqual(receiver.attrib[ANDROID+"permission"], peer+".permission.SYNC")
-            self.assertEqual(centeral_names("./application/receiver/intent-filter/action"), [peer+".PASSWORDS_CHANGED"])
+            expected = {"dev.mypass.PasswordsChanged": "PASSWORDS_CHANGED"}
+            if variant == "release":
+                expected["dev.mypass.ResourceChanged"] = "RESOURCE_CHANGED"
+            self.assertEqual(receivers.keys(), expected.keys())
+            for name, event in expected.items():
+                receiver = receivers[name]
+                self.assertEqual(receiver.attrib[ANDROID+"permission"], peer+".permission.SYNC")
+                self.assertEqual(receiver.attrib[ANDROID+"exported"], "true")
+                action, = receiver.findall("intent-filter/action")
+                self.assertEqual(action.get(ANDROID+"name"), f"{peer}.{event}")
 
     def test_reference_requires_system_and_is_disabled(self):
         expected = {

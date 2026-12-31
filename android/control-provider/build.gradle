@@ -1,0 +1,13 @@
+// Control android-mcp-provider @ source tree 82ea42f3
+apply plugin: 'com.android.library'
+repositories { google(); mavenCentral() }
+android {
+    namespace = 'app.smallthingz.mcp.provider'
+    compileSdk = 37
+    defaultConfig { minSdk = 28 }
+    buildFeatures { aidl = true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

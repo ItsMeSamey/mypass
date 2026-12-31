@@ -1,7 +1,11 @@
 package dev.mypass
 
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import java.security.SecureRandom
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
@@ -40,15 +44,47 @@ internal data class ScreenSessionEnvelope(val encoded: String, val deadline: Lon
     val untilLock get() = enabled == true
 }
 
-/** The provider's volatile secret and the device-unlocked Keystore key are both required. */
-internal class ScreenSession private constructor(private val context: Context, private val session: LoginSession,
+/** A screen lease dies with the process or screen. It never crosses app boundaries. */
+internal class ScreenLease : BroadcastReceiver() {
+    private var registered = false
+    private var key: ByteArray? = null
+
+    @Synchronized fun begin(context: Context): SecretKey {
+        if (!registered) {
+            context.applicationContext.registerReceiver(this, IntentFilter(Intent.ACTION_SCREEN_OFF),
+                Context.RECEIVER_NOT_EXPORTED)
+            registered = true
+        }
+        clear()
+        val fresh = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        key = fresh
+        return SecretKeySpec(fresh, "AES")
+    }
+
+    @Synchronized fun current(): SecretKey = SecretKeySpec(checkNotNull(key), "AES")
+
+    @Synchronized fun clear() {
+        key?.fill(0)
+        key = null
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_SCREEN_OFF) clear()
+    }
+}
+
+/** Both the in-process lease and the device-unlocked Keystore key are required. */
+internal class ScreenSession private constructor(private val context: Context, @Suppress("UNUSED_PARAMETER") session: LoginSession,
     diagnostic: Boolean) {
     constructor(context: Context, session: LoginSession) : this(context,session,false)
     private val prefs = context.getSharedPreferences(if (diagnostic) "probe-screen" else "screen-session", Context.MODE_PRIVATE)
     private val alias = if (diagnostic) "probe.screen" else "personal.screen"
 
+    private val lease = if (diagnostic) probeLease else personalLease
     private val preferenceOwner = if (diagnostic) probePreferences else personalPreferences
     companion object {
+        private val personalLease = ScreenLease()
+        private val probeLease = ScreenLease()
         private val personalPreferences = Any()
         private val probePreferences = Any()
         fun fixture(context: Context, session: LoginSession) = ScreenSession(context,session,true)
@@ -87,6 +123,7 @@ internal class ScreenSession private constructor(private val context: Context, p
      * a successor key, and key identity is not a preference identity. */
     fun clearCaptured(expected: ScreenSessionEnvelope): SessionRetirement? = synchronized(preferenceOwner) {
         if (captureLocked() != expected) return@synchronized null
+        lease.clear()
         val stored = prefs.edit().remove(alias).remove("deadline").commit()
         retirementResult(stored,false,false).also { retirementUnconfirmed = !it.referenceGone }
     }
@@ -105,7 +142,7 @@ internal class ScreenSession private constructor(private val context: Context, p
     val knownVaultPolicy get() = synchronized(preferenceOwner) {
         prefs.contains(alias) || prefs.contains("deadline") || prefs.contains("enabled") || prefs.contains("setup")
     }
-    fun available() = interactive && runCatching { session.deviceSecret().fill(0) }.isSuccess
+    fun available() = interactive && runCatching { keyStore() }.isSuccess
 
     val deadline get() = prefs.getLong("deadline", 0L)
     private fun binding(expires: Long, untilLock: Boolean) = SessionWindow.aad(expires,
@@ -130,6 +167,7 @@ internal class ScreenSession private constructor(private val context: Context, p
     }
 
     fun clear(disable: Boolean = false, force: Boolean = false): SessionRetirement {
+        lease.clear()
         disablePending = disablePending || disable
         if (!saved && !disablePending && !retirementUnconfirmed && !force)
             return SessionRetirement(true,true)
@@ -172,15 +210,10 @@ internal class ScreenSession private constructor(private val context: Context, p
         return cipher.doFinal(data, 12, data.size - 12)
     }
 
-    private fun volatileKey(): SecretKey {
-        check(interactive)
-        val secret = session.deviceSecret()
-        return try { SecretKeySpec(secret, "AES") } finally { secret.fill(0) }
-    }
-
     fun seal(pass: CharArray, expires: Long): ByteArray {
         val aad = binding(expires,expires == Long.MAX_VALUE)
-        val key = volatileKey()
+        check(interactive)
+        val key = lease.begin(context)
         val data = ByteArray(pass.size * 2)
         return try {
             ByteBuffer.wrap(data).asCharBuffer().put(pass)
@@ -193,7 +226,8 @@ internal class ScreenSession private constructor(private val context: Context, p
     fun restore(expected: ScreenSessionEnvelope): CharArray {
         check(owns(expected))
         val aad = binding(expected.deadline,expected.untilLock)
-        val key = volatileKey()
+        check(interactive)
+        val key = lease.current()
         val blob = Base64.decode(expected.encoded, Base64.NO_WRAP)
         val inner = crypt(blob, keyStore().getKey(alias, null) as SecretKey, false,aad)
         val data = crypt(inner, key, false,aad)

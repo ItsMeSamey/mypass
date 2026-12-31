@@ -7,6 +7,7 @@ internal class VerificationWindow private constructor(
     private val wallAtReceipt: Long,
     private val elapsedAtReceipt: Long,
 ) {
+    val periodMillis get() = end - start
     companion object {
         fun received(startSeconds: Long, endSeconds: Long, wall: Long, elapsed: Long): VerificationWindow {
             require(startSeconds >= 0 && endSeconds <= Long.MAX_VALUE / 1000 && endSeconds > startSeconds)

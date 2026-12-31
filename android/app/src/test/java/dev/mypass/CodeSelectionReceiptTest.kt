@@ -17,7 +17,7 @@ class CodeSelectionReceiptTest {
     private fun receipt() = JSONArray().put(JSONObject().put("error","stale_code"))
 
     @Test fun onlyExactCodeOperationsAndCanonicalNonzeroReferencesAccepted() {
-        for (op in listOf("code","trashCode","restoreCode"))
+        for (op in listOf("code","editCode","trashCode","restoreCode"))
             assertTrue(isStaleCodeReply(command(op),receipt()))
         for (op in listOf("authenticators","enroll","reveal","trash","restore","save"))
             assertFalse(isStaleCodeReply(command(op),receipt()))

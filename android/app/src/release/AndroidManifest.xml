@@ -4,6 +4,12 @@
         <package android:name="com.smallthingz.centeral"/>
     </queries>
     <application>
+        <receiver android:name="dev.mypass.ResourceChanged" android:exported="true"
+            android:permission="com.smallthingz.centeral.permission.SYNC">
+            <intent-filter>
+                <action android:name="com.smallthingz.centeral.RESOURCE_CHANGED"/>
+            </intent-filter>
+        </receiver>
         <receiver android:name="dev.mypass.PasswordsChanged" android:exported="true"
             android:permission="com.smallthingz.centeral.permission.SYNC">
             <intent-filter>

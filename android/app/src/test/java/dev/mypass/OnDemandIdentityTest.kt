@@ -37,7 +37,7 @@ class OnDemandIdentityTest {
         assertTrue(owned.startsWith(temp))
         val pm=app.packageManager
         val manager=shadowOf(pm)
-        val endpoint=app.centeral
+        val endpoint=app.legacyVault.provider
         val authority="$endpoint.passwords"
         val signer=Signature(byteArrayOf(11,22,33,44)) // owned fixture signature facts only
         val own=checkNotNull(manager.getInternalMutablePackageInfo(app.packageName))
@@ -95,6 +95,17 @@ class OnDemandIdentityTest {
             // no foreground priming or saved discovered account is required.
             assertEquals(account,LoginSession(app).account()); assertEquals(1,calls.get())
             assertTrue(app.syncPrefs.all.isEmpty())
+            // Refuse an unsupported protocol before opening a descriptor,
+            // then simulate a changed package signature between inspect and open.
+            val binding = app.legacyVault.inspect()
+            assertFalse(binding.recordsV2)
+            assertTrue(runCatching { binding.open(com.smallthingz.mysync.client.LegacyVault.Route.RECORDS) }
+                .exceptionOrNull() is IllegalArgumentException)
+            checkNotNull(manager.getInternalMutablePackageInfo(endpoint)).signatures =
+                arrayOf(Signature(byteArrayOf(55,66)))
+            assertTrue(runCatching { binding.open() }.exceptionOrNull() is IllegalStateException)
+            assertTrue(runCatching { app.legacyVault.inspect() }.isFailure)
+            assertEquals(2, calls.get())
         } finally { controller.pause().stop().destroy() }
     }
 }
