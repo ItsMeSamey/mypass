@@ -436,7 +436,7 @@ static void barcodeFormatsTest() {
 
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
-  smallthingz::DesktopUi uiTheme(app);
+  smallthingz::DesktopUi uiTheme(app, mp::desktopThemeOptions());
   REQUIRE(app.platformName() == "offscreen");
   loginExtrasTest();
   barcodeFormatsTest();

@@ -783,7 +783,7 @@ int main(int argc, char **argv) {
   QApplication app(argc, argv);
   if (app.platformName() != "offscreen")
     return 2;
-  smallthingz::DesktopUi uiTheme(app);
+  smallthingz::DesktopUi uiTheme(app, mp::desktopThemeOptions());
   if(app.arguments().contains("--portable-seed")||app.arguments().contains("--portable-verify")||app.arguments().contains("--portable-serve")||app.arguments().contains("--portable-edit-only")){
     const bool serve=app.arguments().contains("--portable-serve"),editOnly=app.arguments().contains("--portable-edit-only");
     const bool ok=portableNativeFixture(serve||editOnly||app.arguments().contains("--portable-verify"),serve,editOnly);

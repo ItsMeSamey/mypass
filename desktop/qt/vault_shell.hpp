@@ -219,10 +219,7 @@ public:
     layout->setContentsMargins(0,0,0,0);
     layout->setSpacing(0);
     layout->addStretch();
-    auto heading = welcome.font();
-    heading.setPointSizeF(heading.pointSizeF()*1.8);
-    heading.setBold(true);
-    welcome.setFont(heading);
+    welcome.setFont(headingFont(welcome.font(),1.8));
     welcome.setAlignment(Qt::AlignCenter);
     intro.setAlignment(Qt::AlignCenter);
     intro.setWordWrap(true);

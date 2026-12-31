@@ -36,7 +36,7 @@ extern "C" __attribute__((visibility("default"))) int mypass_ui_entry(int argc,c
   app.setDesktopFileName("org.smallthingz.MyPass");
   app.setWindowIcon(QIcon::fromTheme("org.smallthingz.MyPass"));
 
-  smallthingz::DesktopUi ui(app);
+  smallthingz::DesktopUi ui(app, mp::desktopThemeOptions());
   mp::VaultShell shell;
   mp::BrowserServer browser(shell);
   mp::PasskeyServer passkeys(shell);

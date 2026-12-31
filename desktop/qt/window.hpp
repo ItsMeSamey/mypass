@@ -24,7 +24,7 @@
 #ifdef MYPASS_TEST_HARNESS
 #include <cstdio>
 #endif
-#include <smallthingz/desktop_ui.hpp>
+#include "desktop_style.hpp"
 #include <smallthingz/widgets.hpp>
 #include <QRandomGenerator>
 #include <QClipboard>
@@ -1095,7 +1095,7 @@ class Window final : public QWidget {
           const auto caption=codeName?QString("Name"):!code.isEmpty()?QString("Value"):
             ((website||custom)&&!f.present?row.value("label"):v.value("label")).toString();
           auto title=label(caption);
-          auto small=font();small.setPointSizeF(qMax(8.,font().pointSizeF()-1));title->setFont(small);
+          title->setFont(captionFont(font()));
           line->addWidget(title,1);
           if(f.present&&type!="title"&&code.isEmpty()){
             f.remove=new QPushButton;f.remove->setCheckable(true);f.remove->setFixedSize(28,28);
@@ -1159,7 +1159,7 @@ class Window final : public QWidget {
         auto card=new smallthingz::Panel(smallthingz::Surface::Content);content->addWidget(card);
         auto line=card->box();line->setContentsMargins(12,10,12,10);line->setSpacing(3);
         auto title=label(caption+" · Read only");
-        auto small=font();small.setPointSizeF(qMax(8.,font().pointSizeF()-1));title->setFont(small);
+        title->setFont(captionFont(font()));
         line->addWidget(title);
         auto text=label(value);text->setObjectName(name);text->setAccessibleName(caption);line->addWidget(text);
       };
@@ -2102,7 +2102,7 @@ class Window final : public QWidget {
           label->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
           pair->addWidget(label);
         }
-        auto small=font();small.setPointSizeF(qMax(8.,font().pointSizeF()-1));slot.name->setFont(small);
+        slot.name->setFont(captionFont(font()));
         auto emphasis=font();emphasis.setBold(kind!=1);slot.value->setFont(emphasis);
         row->addLayout(pair,1);
         layout->insertWidget(placed,slot.card);
@@ -4337,8 +4337,7 @@ private:
     brand->setAccessibleName("My Pass");
     brandHeader->box()->addWidget(brand);
     brandTitle=new QLabel("My Pass");
-    auto nameFont=font();nameFont.setBold(true);
-    nameFont.setPointSizeF(nameFont.pointSizeF()*1.25);
+    const auto nameFont=headingFont(font(),1.25);
     brandTitle->setFont(nameFont);
     brandHeader->box()->addWidget(brandTitle,1);
     heading->box()->addWidget(brandHeader);
@@ -4613,8 +4612,7 @@ private:
     auto mark=new QLabel;
     mark->setPixmap(launcher.pixmap(56));
     auto appName=new QLabel("My Pass");
-    auto brandFont=font();brandFont.setBold(true);brandFont.setPointSizeF(font().pointSizeF()*1.85);
-    appName->setFont(brandFont);
+    appName->setFont(headingFont(font(),1.85));
     gate->addStretch();
     gate->addWidget(mark,0,Qt::AlignCenter);
     gate->addSpacing(6);
@@ -4628,8 +4626,8 @@ private:
 
 
     gateTitle.setAlignment(Qt::AlignCenter);
-    auto titleFont = gateTitle.font(); titleFont.setPointSizeF(titleFont.pointSizeF()*1.22);
-    titleFont.setBold(true); gateTitle.setFont(titleFont);
+    const auto titleFont = headingFont(gateTitle.font(),1.22);
+    gateTitle.setFont(titleFont);
     formLayout->addWidget(&gateTitle);
     progress.setRange(0,0);
     progress.setFixedHeight(3);

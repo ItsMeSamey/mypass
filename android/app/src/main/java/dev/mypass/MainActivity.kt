@@ -3,7 +3,6 @@ package dev.mypass
 import org.json.JSONObject
 import dev.mypass.passkeys.VaultPasskeyChanges
 import smallthingz.ui.dsl.UndoNoticeView
-import smallthingz.ui.components.sharpControls
 
 import android.app.Activity
 import android.content.*
@@ -88,7 +87,7 @@ class MainActivity : Activity() {
     @Volatile private var epoch = 0L
     private var busy = false
     private var unlocked = false
-    private val appearance = ReverbDesign.appearance.sharpControls()
+    private val appearance = ReverbDesign.appearance
     private val dark by lazy { NativeThemeMode.SYSTEM.isDark(resources.configuration) }
     private val design by lazy { ReverbDesign.theme(this, dark) }
     private val colors get() = design.palette
@@ -133,7 +132,7 @@ class MainActivity : Activity() {
             isSaveFromParentEnabled = false
             setOnApplyWindowInsetsListener { v, insets ->
                 val p = insets.getInsets(WindowInsets.Type.systemBars() or
-                    WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                    WindowInsets.Type.displayCutout() or WindowInsets.Type.systemGestures() or WindowInsets.Type.ime())
                 v.setPadding(p.left, p.top, p.right, p.bottom)
                 insets
             }
@@ -404,7 +403,8 @@ class MainActivity : Activity() {
         button.bindAction(density.density, name, true, colors.onSurface) {
             if (!busy) { hide(); run() }
         }
-        group.addView(button, dp(48), dp(48))
+        val target = toolbarTarget(density.density)
+        group.addView(button, target, target)
         return button.visual
     }
 
@@ -545,6 +545,8 @@ class MainActivity : Activity() {
         page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = if (center) Gravity.CENTER else Gravity.TOP
+            // The header extends through page gutters, never through root insets.
+            if (list) clipToPadding = false
             setPadding(dp(14), dp(8), dp(14), dp(8))
         }
         val content = if (list) page else ScrollView(this).apply {
@@ -553,19 +555,25 @@ class MainActivity : Activity() {
             addView(page)
         }
         val limit = if (center) 388 else 620
-        val width = if (resources.configuration.screenWidthDp > limit) dp(limit) else -1
+        fun capped(child: View) = object : FrameLayout(this@MainActivity) {
+            init { addView(child, -1, -1) }
+            override fun onMeasure(w: Int, h: Int) {
+                val width = minOf(MeasureSpec.getSize(w), dp(limit))
+                super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), h)
+            }
+        }
         val frame = if (list || center) content else LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         }
-        root.addView(frame, FrameLayout.LayoutParams(width, -1, Gravity.CENTER))
+        root.addView(capped(frame), FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         progress = NativeCircularProgress(this, colors.primary,
             requireNotNull(motion.coroutineContext[MonotonicFrameClock]), motion,
             { android.animation.ValueAnimator.getDurationScale() }).apply { visibility = View.GONE }
         root.addView(progress, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             .apply { bottomMargin = dp(12) })
         status = UndoNoticeView(this, colors)
-        root.addView(status, FrameLayout.LayoutParams(width, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+        root.addView(capped(status), FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             .apply { setMargins(dp(14), 0, dp(14), dp(16)) })
         notice = ""
     }
@@ -586,14 +594,16 @@ class MainActivity : Activity() {
     }
 
     private fun primaryAction(value: String, run: () -> Unit) {
-        val button = NativeMaterialButtonView(this, appearance.buttons.filled, density, fonts) {
+        val filled = appearance.buttons.filled
+        val recipe = filled.copy(surface = filled.surface.copy(minimumHeightDp = 48))
+        val button = NativeMaterialButtonView(this, recipe, density, fonts) {
             if (!busy) { hide(); run() }
         }.apply {
             filterTouchesWhenObscured = true
-            bind(value, true, colors.buttonPalette.copy(accent = colors.onSurface, onAccent = colors.surface))
+            bind(value, true, colors.buttonPalette)
         }
         controls.add(button)
-        page.addView(button, -1, dp(48))
+        page.addView(button, -1, -2)
     }
 
     private fun group() = appearance.groupSurfaces.settingsGroup.run {
@@ -1167,7 +1177,7 @@ class MainActivity : Activity() {
         anchor = icon(bar, label, MaterialRoundedIcon.Add) { open(anchor) }
     }
 
-    private fun searchField(bar: LinearLayout?, hint: String, initial: String): EditText {
+    private fun searchField(bar: LinearLayout?, actions: LinearLayout, hint: String, initial: String): EditText {
         lateinit var toggle: () -> Unit
         val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val editor = field(hint, initial, row = row)
@@ -1175,17 +1185,13 @@ class MainActivity : Activity() {
         val (title, find) = if (bar == null) vaultBar(row) { toggle() } else {
             val heading = bar.getChildAt(1)
             bar.addView(row, 2, LinearLayout.LayoutParams(0, -2, 1f))
-            icon(bar, hint, MaterialRoundedIcon.Search) { toggle() }
-            heading to bar.getChildAt(bar.childCount - 1)
+            icon(actions, hint, MaterialRoundedIcon.Search) { toggle() }
+            heading to actions
         }
         fun visible(show: Boolean) {
             title.visibility = if (show) View.GONE else View.VISIBLE
             find.visibility = title.visibility
             row.visibility = if (show) View.VISIBLE else View.GONE
-            if (bar != null) for (i in 3 until bar.childCount) {
-                val action = bar.getChildAt(i)
-                if (action !== find) action.visibility = title.visibility
-            }
         }
         visible(initial.isNotEmpty())
         val previous = back
@@ -1238,16 +1244,30 @@ class MainActivity : Activity() {
             isAccessibilityHeading = true
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
-        val tools = LinearLayout(this).apply {
+        // Shared merged actions round each touch target before summing their widths.
+        val target = toolbarTarget(density.density)
+        val editorParams = LinearLayout.LayoutParams(0, -2, 1f)
+        val leading = object : LinearLayout(this@MainActivity) {
+            override fun onMeasure(w: Int, h: Int) {
+                // Keep Lock reachable even when search needs its own row.
+                val stack = row.visibility == VISIBLE && stackToolbar(MeasureSpec.getSize(w), target * 2, target * 2)
+                orientation = if (stack) VERTICAL else HORIZONTAL
+                editorParams.width = if (stack) -1 else 0
+                editorParams.weight = if (stack) 0f else 1f
+                super.onMeasure(w, h)
+            }
+        }.apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPaddingRelative(dp(8), 0, dp(8), 0)
-            addView(start, dp(96), dp(48))
+            addView(start, target * 2, -2)
             addView(title, LinearLayout.LayoutParams(0, dp(40), 1f))
-            addView(row, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(end, dp(96), dp(48))
+            addView(row, editorParams)
+        }
+        val tools = ToolbarLayout(leading, end, target * 3).apply {
+            setPaddingRelative(dp(8), 0, dp(8), 0)
         }
         val header = FrameLayout(this).apply {
-            addView(ReverbTopBarLayout(this@MainActivity, density.density, colors), -1, -2)
+            addView(ReverbTopBarLayout(this@MainActivity, density.density, colors), -1, -1)
+            minimumHeight = dp(58)
             addView(tools, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
         }
         page.addView(header, LinearLayout.LayoutParams(-1, -2).apply {
@@ -1271,7 +1291,7 @@ class MainActivity : Activity() {
         controls.add(button)
         val floating = NativeFloatingActionRecipe.Default
         root.addView(button, 1, floating.layoutParams(this))
-        (status.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(84)
+        ((status.parent as View).layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(84)
         list.clipToPadding = false
         controls.add(floating.bindScrollClearance(button, list))
         return button
@@ -1616,13 +1636,21 @@ class MainActivity : Activity() {
         lateinit var remember: () -> Unit
         screen(list = true, previous = if (folder.isEmpty()) ({ moveTaskToBack(true); Unit }) else home)
         val owner = localOwner()
-        val toolbar = if (folder.isEmpty()) null else heading(folder, home)
+        val actions = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val toolbar = if (folder.isEmpty()) null else LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            icon(this, "Back", MaterialRoundedIcon.ArrowBack, run = home)
+            label(folder, TITLE_LARGE, this).setTextLayout(maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val titleRoom = (96 * resources.displayMetrics.scaledDensity).toInt()
+            page.addView(ToolbarLayout(this, actions, toolbarTarget(density.density) + titleRoom), -1, -2)
+        }
         var scope = initialScope
         var grouping = initialGroup
         lateinit var render: () -> Unit
-        val search = searchField(toolbar, if (folder.isEmpty()) "Search vault" else "Search " + folder.lowercase(), initial)
+        val search = searchField(toolbar, actions, if (folder.isEmpty()) "Search vault" else "Search " + folder.lowercase(), initial)
         val normalBar = page.getChildAt(0)
-        toolbar?.let { bar ->
+        if (toolbar != null) {
+            val bar = actions
             if (folder in listOf("All items", "Logins", "Archive", "Trash", "Authenticator")) {
                 lateinit var anchor: View
                 anchor = icon(bar, "Group by", MaterialRoundedIcon.FormatListBulleted) {
@@ -1658,8 +1686,6 @@ class MainActivity : Activity() {
             if (attaching) icon(bar, "Add note", MaterialRoundedIcon.Add) { noteEditor(NoteKind.Note, null, null) }
             if (folder == "Barcodes") addMenu(bar, "Add barcode") { remember(); barcodeMenu(it, owner, previous) }
         }
-        if (toolbar != null && (initial.isNotEmpty() || initialScope != SearchBy.ALL))
-            for (i in 3 until toolbar.childCount) toolbar.getChildAt(i).visibility = View.GONE
         val menu = sections + listOf("Password generator", "Settings")
         val symbols = listOf(0, R.drawable.mypass_login, R.drawable.mypass_note, R.drawable.mypass_card,
             R.drawable.mypass_identity, R.drawable.mypass_clock, 0, R.drawable.mypass_barcode, R.drawable.mypass_archive)
@@ -1674,7 +1700,7 @@ class MainActivity : Activity() {
         var duplicates = emptyList<List<Entry>>()
         if (review) {
             label("Same site, username and password. Paths may differ. Long-press to select copies.")
-            icon(requireNotNull(toolbar), "Clean up duplicate logins", MaterialRoundedIcon.CheckCircle) {
+            icon(actions, "Clean up duplicate logins", MaterialRoundedIcon.CheckCircle) {
                 screen(previous = previous)
                 val taskOwner = localOwner()
                 heading("Clean up duplicate logins", previous)
@@ -1693,7 +1719,7 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            icon(requireNotNull(toolbar), "Share with Control", MaterialRoundedIcon.Share) {
+            icon(actions, "Share with Control", MaterialRoundedIcon.Share) {
                 if (duplicates.isEmpty()) notice = "No groups to share."
                 else if (localFocused(owner)) shareDuplicates(duplicates.map { group -> group.map { it.id } }, duplicates.flatten())
             }
