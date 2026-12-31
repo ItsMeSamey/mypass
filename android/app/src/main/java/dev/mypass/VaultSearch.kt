@@ -52,9 +52,8 @@ internal class VaultSearch(val name: String, val user: String = "", origin: Stri
         // Site and domain keys are nonempty by construction. ALL permits empty keys.
         var best = 4
         for (index in keys.indices) {
-            val score = query.rankFolded(keys[index])
-            if (score == 0) return 0
-            if (score < best) best = score
+            best = query.rankFolded(keys[index], best)
+            if (best == 0) break
         }
         return best
     }
@@ -71,11 +70,12 @@ internal class SearchText(query: String, private val fuzzy: Boolean) {
     private val needle = foldSearch(query.trim())
     val isEmpty get() = needle.isEmpty()
     fun rank(value: String): Int = rankFolded(foldSearch(value))
-    fun rankFolded(text: String): Int {
+    // Only run comparisons that could improve an earlier key's rank.
+    fun rankFolded(text: String, best: Int = 4): Int {
         if (text == needle) return 0
-        if (text.startsWith(needle)) return 1
-        if (text.contains(needle)) return 2
-        return if (fuzzy && typo(text)) 3 else 4
+        if (best > 1 && text.startsWith(needle)) return 1
+        if (best > 2 && text.contains(needle)) return 2
+        return if (best > 3 && fuzzy && typo(text)) 3 else best
     }
     private fun typo(text: String): Boolean {
         val n = needle.length

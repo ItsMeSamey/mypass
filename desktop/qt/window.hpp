@@ -70,11 +70,11 @@ bool typoSubstring(std::basic_string_view<C> text, std::basic_string_view<C> nee
   return false;
 }
 template<class C>
-int searchRank(std::basic_string_view<C> text, std::basic_string_view<C> needle, bool fuzzy) {
+int searchRank(std::basic_string_view<C> text, std::basic_string_view<C> needle, bool fuzzy, int best=4) {
   if(text==needle) return 0;
-  if(startsWith(text,needle)) return 1;
-  if(text.find(needle)!=std::basic_string_view<C>::npos) return 2;
-  return fuzzy&&typoSubstring(text,needle)?3:4;
+  if(best>1 && startsWith(text,needle)) return 1;
+  if(best>2 && text.find(needle)!=std::basic_string_view<C>::npos) return 2;
+  return best>3 && fuzzy && typoSubstring(text,needle) ? 3 : best;
 }
 
 inline QStringList loginHosts(const QString &origin) {
@@ -2370,12 +2370,14 @@ class Window final : public QWidget {
         quint64(QDateTime::currentSecsSinceEpoch()-30*86400) : quint64(0);
     for (QTreeWidgetItemIterator iter(&tree,QTreeWidgetItemIterator::NoChildren); *iter; ++iter) {
       auto *it=*iter;
-      const auto &r = rows.at(it->data(0, Qt::UserRole).toInt());
       const auto index=it->data(0,Qt::UserRole).toInt();
+      const auto &r = rows.at(index);
       int rank=query.isEmpty()?0:4;
       if (!query.isEmpty() && index>=0 && size_t(index)<searchKeys.size())
-        for (const auto &key:searchKeys[size_t(index)])
-          rank=std::min(rank,searchRank<char16_t>(key,needle,fuzzy));
+        for (const auto &key:searchKeys[size_t(index)]) {
+          rank=searchRank<char16_t>(key,needle,fuzzy,rank);
+          if (!rank) break;
+        }
       const bool match=rank<4;
       if (it->data(0,SearchRankRole).toInt()!=rank) {it->setData(0,SearchRankRole,rank);reorder=true;}
       const int category=kinds.currentIndex();
@@ -2487,6 +2489,8 @@ class Window final : public QWidget {
       const bool login=categoryIndex(r.kind)==1;
       const auto hosts=loginHosts(r.origin);
       std::vector<std::u16string> keys;
+      keys.reserve(hosts.size()+1+(!login || hosts.isEmpty())+(r.kind==0)+
+                   (login && hosts.isEmpty() && r.username.isEmpty()));
       for (const auto &host:hosts) keys.push_back(foldSearch(host));
       keys.push_back(foldSearch(r.username));
       if (!login || hosts.isEmpty()) keys.push_back(foldSearch(r.title));

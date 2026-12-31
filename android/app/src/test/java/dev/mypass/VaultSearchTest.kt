@@ -34,6 +34,15 @@ class VaultSearchTest {
         assertEquals(1, row.rank(SearchBy.USER, empty))
     }
 
+    @Test fun laterKeysCanOnlyImproveTheBestRank() {
+        for (fuzzy in listOf(false, true)) {
+            val query = SearchText("cbhs", fuzzy)
+            for (key in listOf("cbhs", "cbhs.test", "x.cbhs", "chbs", "other"))
+                for (best in 0..4)
+                    assertEquals(minOf(best, query.rank(key)), query.rankFolded(key, best))
+        }
+    }
+
     @Test fun searchesMetadataAndGroupsByPublicSuffix() {
         val login = VaultSearch("Work", "Alice", "https://mail.Example.co.uk:8443/path?token=hidden")
         val imported = VaultSearch("Personal", "Bob", "drive.example.co.uk")

@@ -431,6 +431,10 @@ inline bool uiTest(Window &w) {
   CHECK(!find(first)->isHidden());
   CHECK(mp::searchRank<char16_t>(u"cbhs",u"chbs",true)==3);
   CHECK(mp::searchRank<char16_t>(u"cbhs",u"chbs",false)==4);
+  for (int best=0; best<=4; ++best)
+    for (const auto key : {u"cbhs",u"cbhs.test",u"x.cbhs",u"chbs",u"other"})
+      CHECK(mp::searchRank<char16_t>(key,u"cbhs",true,best)==
+            std::min(best,mp::searchRank<char16_t>(key,u"cbhs",true)));
   search->clear();
   types->setCurrentIndex(1);
   CHECK(!find(first)->isHidden() && !find(second)->isHidden());

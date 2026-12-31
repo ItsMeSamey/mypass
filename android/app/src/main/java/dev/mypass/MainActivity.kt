@@ -1897,10 +1897,10 @@ class MainActivity : Activity() {
             val query = search.text.toString().trim()
             val searchText = SearchText(query, listPrefs.getBoolean("fuzzySearch", true))
             categories = folder.isEmpty() && query.isEmpty() && scope == SearchBy.ALL && grouping == SearchBy.ALL
-            val matches = if (review) {
+            val matches: List<Entry> = if (review) {
                 val active = entries.filter { it.type == "Logins" && !it.deleted && !archived(it.id) && !it.conflict }
                 duplicates = reviewGroups(duplicateIds, active.associateBy { it.id }) { it.metadata.rank(SearchBy.ALL, searchText) < 4 }
-                duplicates.flatten()
+                emptyList() // The review branch renders groups directly.
             } else if (categories) emptyList() else {
                 val ranks = Array(4) { ArrayList<Entry>() }
                 entries.forEach { item ->
@@ -1920,7 +1920,10 @@ class MainActivity : Activity() {
                         if (rank < ranks.size) ranks[rank].add(item)
                     }
                 }
-                ranks.flatMap { it }
+                val first = ranks.indexOfFirst { it.isNotEmpty() }
+                if (first < 0) emptyList() else ranks[first].apply {
+                    for (i in first + 1 until ranks.size) if (ranks[i].isNotEmpty()) addAll(ranks[i])
+                }
             }
             fun MutableList<SearchRow>.section(key: String, title: String, items: List<Entry>) {
                 val folded = key in folds
@@ -1937,7 +1940,9 @@ class MainActivity : Activity() {
                 for (key in groups.keys.sortedWith(String.CASE_INSENSITIVE_ORDER))
                     section("${grouping.name}:$key", key.ifBlank { "Ungrouped" }, groups.getValue(key))
             }
-            selectable = shown.filterIsInstance<Entry>().filter { canSelect(it) }
+            selectable = buildList {
+                for (item in shown) if (item is Entry && canSelect(item)) add(item)
+            }
             if (selection.count > 0) {
                 val before = selection.count
                 selection.retain(selectable.map { it.id })
