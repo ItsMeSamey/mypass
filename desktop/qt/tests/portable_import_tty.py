@@ -12,7 +12,7 @@ binary='/usr/bin/mypass'; check=sys.argv[1]
 vault=root/'data/mypass/personal/vault.mypass'
 subprocess.run([check,'--portable-seed','-platform','offscreen'],check=True,timeout=45)
 before=vault.read_bytes()
-def import_once(accept):
+def import_once(accept,offline=True):
  master,slave=pty.openpty()
  child=subprocess.Popen([binary,'import','bitwarden'],stdin=slave,stdout=slave,stderr=slave,close_fds=True)
  os.close(slave);buffer=b'';seen=b''
@@ -28,16 +28,16 @@ def import_once(accept):
   _,buffer=buffer.split(marker,1);seen+=marker
   os.write(master,send+b'\n')
  try:
-  expect(b'MyPass password: ',b'synthetic-native-import-password')
-  expect(b'Synthetic Bitwarden input: ',b'synthetic-source-confirmation')
-  expect(b'Import these items into the selected vault? [y/N] ',b'y' if accept else b'n')
+  expect(b'MyPass vault password: ',b'synthetic-native-import-password')
+  if not offline:expect(b'Synthetic Bitwarden input: ',b'synthetic-source-confirmation')
+  expect(b'Import 1 supported items into the selected vault? [y/N] ',b'y' if accept else b'n')
   assert child.wait(timeout=45)==0
  finally:
   if child.poll() is None:child.terminate();child.wait(timeout=5)
   os.close(master)
  # Never print terminal contents or synthetic credentials.
  return seen
-import_once(False);assert vault.read_bytes()==before
+import_once(False,False);assert vault.read_bytes()==before
 import_once(True);after=vault.read_bytes();assert after!=before
 for synthetic in (b'imported-secret',b'ordinary-secret',b'synthetic private note'):
  assert synthetic not in after

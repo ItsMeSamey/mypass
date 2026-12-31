@@ -2,7 +2,7 @@
 name = "mypass-core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 publish = false
 license = "MIT"
 
@@ -25,6 +25,7 @@ data-encoding = { version = "=2.11.1", default-features = false, features = ["al
 form_urlencoded = "=1.2.3"
 url = "=2.5.9"
 psl = "=2.1.284"
+ml-kem = { version = "=0.3.7", features = ["zeroize", "getrandom"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tempfile = "=3.15.0"
@@ -40,6 +41,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
 centeral = []
+mysync-api = ["centeral"]
 
 [[bin]]
 name = "mypass-sync"

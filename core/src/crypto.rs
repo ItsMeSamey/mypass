@@ -1,3 +1,4 @@
+mod columns;
 use crate::{Error, Result};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{AeadInPlace, KeyInit, Tag, XChaCha20Poly1305, XNonce};
@@ -31,6 +32,24 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    #[cfg(target_os="linux")]
+    pub(crate) fn import_key(&self, vault: crate::Id) -> Zeroizing<[u8;32]> {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&self.key[..]).expect("32 byte key");
+        mac.update(b"MyPass/Bitwarden/local-retry/v1");
+        mac.update(&vault);
+        Zeroizing::new((*mac.finalize().as_bytes()).into())
+    }
+
+    pub(crate) fn deposit_key(&self, vault: crate::Id) -> ml_kem::ml_kem_768::DecapsulationKey {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut mac = Hmac::<sha2::Sha512>::new_from_slice(&self.key[..]).expect("32 byte key");
+        mac.update(b"MyPass/locked-login/ml-kem-768/v1");
+        mac.update(&vault);
+        let output = mac.finalize();
+        ml_kem::ml_kem_768::DecapsulationKey::from_seed(*output.as_bytes())
+    }
+
     pub(crate) fn derive(password: &[u8], salt: [u8; 16]) -> Result<Self> {
         if !(1..=1024).contains(&password.len()) {
             return Err(Error::Invalid);
@@ -47,12 +66,13 @@ impl Session {
     }
 
     pub(crate) fn open(password: &[u8], file: &[u8]) -> Result<(Self, Zeroizing<Vec<u8>>)> {
-        let session = Self::derive(password, framed_salt(file, PREFIX, MAX_FILE)?)?;
+        let session = Self::derive(password, framed_salt(file, if file.starts_with(columns::MAGIC) {columns::MAGIC} else {PREFIX}, MAX_FILE)?)?;
         let plain = session.decrypt(file)?;
         Ok((session, plain))
     }
 
     pub(crate) fn decrypt(&self, file: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        if file.starts_with(columns::MAGIC){return self.open_fields(file);}
         if framed_salt(file, PREFIX, MAX_FILE)? != self.salt { return Err(Error::Authentication); }
         self.authenticated_plain(file)
     }

@@ -25,6 +25,7 @@ pub struct Report {
     pub accepted: usize,
     pub passkeys: usize,
     pub rejected: Vec<(usize, Issue)>,
+    pub passkey_errors: BTreeMap<usize,&'static str>,
     pub default_uri_count:usize,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -127,8 +128,9 @@ pub struct PortablePasskey {
     /// Original validated ES256 PKCS#8 DER; never returned by generic reads.
     pub private_key_pkcs8: Vec<u8>,
     pub created: Option<String>,
-    // This first supported portable algorithm is ES256; discoverable credentials
-    // use counter 0. No conversion of other algorithms or nonzero counters.
+    // Omit for previously imported discoverable keys so their encoding remains stable.
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    pub requires_credential_id: bool,
 }
 impl PortableEntry {
     pub(crate) fn deleted_at(&self) -> crate::Result<Option<u64>> {
@@ -171,12 +173,16 @@ impl PortableEntry {
 impl PortablePasskey {
     fn valid(&self) -> bool {
         !self.credential_id.is_empty() && self.credential_id.len() <= 1023 &&
-        !self.user_handle.is_empty() && self.user_handle.len() <= 64 && scope(&self.rp_id) &&
+        (self.requires_credential_id || !self.user_handle.is_empty()) && self.user_handle.len() <= 64 && scope(&self.rp_id) &&
         self.private_key_pkcs8.len() <= 4096 && SecretKey::from_pkcs8_der(&self.private_key_pkcs8).is_ok()
     }
     // Only the native, verified-RP, unlocked ceremony may call this on an
     // exact current live unconflicted record. No private-key export or free-form sign.
-    pub(crate) fn assertion(&self, rp: &str, credential_id: &[u8], verified_client_data_hash: &[u8;32])
+    #[cfg(test)]
+    pub(crate) fn assertion(&self,rp:&str,id:&[u8],hash:&[u8;32])->crate::Result<([u8;37],Vec<u8>)>{
+        self.assertion_for_source(&[0;32],rp,id,hash)
+    }
+    pub(crate) fn assertion_for_source(&self, source:&[u8;32],rp: &str, credential_id: &[u8], verified_client_data_hash: &[u8;32])
         -> crate::Result<([u8;37], Vec<u8>)> {
         use p256::ecdsa::{signature::Signer, Signature, SigningKey};
         use sha2::{Digest, Sha256};
@@ -187,9 +193,9 @@ impl PortablePasskey {
         let key = SigningKey::from(sk);
         let mut auth = [0u8;37];
         auth[..32].copy_from_slice(&Sha256::digest(rp.as_bytes()));
-        // UP+UV is justified ONLY after native trusted user mediation; portable
-        // backed-up credential uses BE+BS. Zero counter remains zero.
-        auth[32] = 0x1d;
+        // A fresh vault key is backup eligible. Local persistence alone
+        // provides no evidence of a second copy. Keep imported flags intact.
+        auth[32] = if *source == crate::portable_ceremony::vault_source() { 0x0d } else { 0x1d };
         let mut input = [0u8;69];
         input[..37].copy_from_slice(&auth);
         input[37..].copy_from_slice(verified_client_data_hash);
@@ -318,7 +324,8 @@ fn uuid(s: &str) -> Option<[u8; 16]> {
 }
 fn decode(s: &str, max: usize) -> Option<Zeroizing<Vec<u8>>> {
     if s.len() > max.saturating_mul(2) { return None }
-    let value = Zeroizing::new(BASE64URL_NOPAD.decode(s.as_bytes()).ok()?);
+    let encoding=if s.ends_with('='){data_encoding::BASE64URL}else{BASE64URL_NOPAD};
+    let value = Zeroizing::new(encoding.decode(s.as_bytes()).ok()?);
     if value.is_empty() || value.len() > max { return None }
     Some(value)
 }
@@ -328,23 +335,29 @@ fn scope(rp: &str) -> bool {
             !label.starts_with('-') && !label.ends_with('-') &&
             label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
-fn passkey(src: &CliPasskey) -> Result<PortablePasskey, Issue> {
-    if src.key_type != "public-key" || src.key_algorithm != "ECDSA" ||
-       src.key_curve != "P-256" || src.counter != "0" ||
-       src.discoverable != "true" || !scope(&src.rp_id) {
-        return Err(Issue::UnsupportedPasskey)
-    }
+fn passkey(src: &CliPasskey) -> Result<PortablePasskey, &'static str> {
+    if src.key_type != "public-key" {return Err("credential type");}
+    if src.key_algorithm != "ECDSA" {return Err("algorithm is not ECDSA");}
+    if src.key_curve != "P-256" {return Err("curve is not P-256");}
+    if !scope(&src.rp_id) {return Err("relying party format");}
     let cid = if let Some(b64) = src.credential_id.strip_prefix("b64.") {
-        decode(b64, 1023).ok_or(Issue::UnsupportedPasskey)?
+        decode(b64, 1023).ok_or("credential ID encoding")?
     } else {
-        Zeroizing::new(uuid(&src.credential_id).ok_or(Issue::UnsupportedPasskey)?.to_vec())
+        Zeroizing::new(uuid(&src.credential_id).ok_or("credential ID format")?.to_vec())
     };
-    let handle = decode(src.user_handle.as_deref().ok_or(Issue::UnsupportedPasskey)?, 64)
-        .ok_or(Issue::UnsupportedPasskey)?;
-    let der = decode(&src.key_value, 4096).ok_or(Issue::UnsupportedPasskey)?;
-    SecretKey::from_pkcs8_der(&der).map_err(|_| Issue::UnsupportedPasskey)?;
+    let der = decode(&src.key_value, 4096).ok_or("key encoding")?;
+    SecretKey::from_pkcs8_der(&der).map_err(|_| "key format is not P-256 PKCS#8")?;
+    if src.counter != "0" {return Err("nonzero or missing signature counter");}
+    let requires_credential_id=match src.discoverable.as_str(){
+        "true"=>false,"false"=>true,_=>return Err("invalid discoverability flag")
+    };
+    let handle=match src.user_handle.as_deref(){
+        None|Some("") if requires_credential_id=>Zeroizing::new(Vec::new()),
+        Some(value)=>decode(value,64).ok_or("user handle encoding or length")?,
+        None=>return Err("missing user handle"),
+    };
     Ok(PortablePasskey {
-        credential_id: cid.to_vec(), rp_id: src.rp_id.clone(),
+        requires_credential_id, credential_id: cid.to_vec(), rp_id: src.rp_id.clone(),
         rp_name: src.rp_name.clone(), username: src.user_name.clone(),
         display_name: src.user_display_name.clone(), user_handle: handle.to_vec(),
         private_key_pkcs8: der.to_vec(), created: src.creation_date.clone(),
@@ -352,7 +365,7 @@ fn passkey(src: &CliPasskey) -> Result<PortablePasskey, Issue> {
 }
 fn unwrapped(v: Option<SecretText>) -> Option<String> { v.map(|x| x.to_string()) }
 
-fn entry(mut src: CliEntry<'_>, source_account: [u8;32]) -> Result<PortableEntry, Issue> {
+fn entry(mut src: CliEntry<'_>, source_account: [u8;32], key_error: &mut Option<&'static str>) -> Result<PortableEntry, Issue> {
     if src.object.as_deref().is_some_and(|x| x != "item") { return Err(Issue::MalformedOrUnknown) }
     if src.organization_id.is_some() || !src.collection_ids.is_empty() { return Err(Issue::Organization) }
     if !src.attachments.is_empty() { return Err(Issue::Attachment) }
@@ -380,7 +393,8 @@ fn entry(mut src: CliEntry<'_>, source_account: [u8;32]) -> Result<PortableEntry
                 l.uris.iter().any(|u| u.match_mode.is_some_and(|m| m > 5)) {
                 return Err(Issue::Bounds)
             }
-            let passkeys: Result<Vec<_>, _> = l.fido2_credentials.iter().map(passkey).collect();
+            let passkeys: Result<Vec<_>, _> = l.fido2_credentials.iter().map(|k|
+                passkey(k).map_err(|reason|{*key_error=Some(reason);Issue::UnsupportedPasskey})).collect();
             Some(PortableLogin {
                 username: l.username.take(), password: l.password.take(), totp: l.totp.take(),
                 urls: std::mem::take(&mut l.uris), passkeys: passkeys?,
@@ -490,10 +504,11 @@ fn prepare_rows(rows: Vec<&RawValue>, source_account:[u8;32]) -> Result<Plan,Iss
     let mut ids = BTreeSet::new();
     let mut key_ids = BTreeSet::new();
     for (i, row) in rows.iter().enumerate() {
+        let mut key_error=None;
         let staged = (|| {
             if row.get().len() > MAX_ITEM { return Err(Issue::Bounds) }
             let src = serde_json::from_str::<CliEntry<'_>>(row.get()).map_err(|_| Issue::MalformedOrUnknown)?;
-            let item = entry(src, source_account)?;
+            let item = entry(src, source_account,&mut key_error)?;
             item.validate().map_err(|_| Issue::Bounds)?;
             if ids.contains(&item.id) { return Err(Issue::DuplicateItem) }
             let mut item_keys = BTreeSet::new();
@@ -509,6 +524,7 @@ fn prepare_rows(rows: Vec<&RawValue>, source_account:[u8;32]) -> Result<Plan,Iss
             key_ids.extend(item_keys);
             Ok(item)
         })();
+        if let Some(reason)=key_error {plan.report.passkey_errors.insert(i,reason);}
         match staged {
             Ok(item) => {
                 plan.report.passkeys += item.login.as_ref().map_or(0, |l| l.passkeys.len());
@@ -567,6 +583,18 @@ mod tests {
         assert!(p.set_source_default(0).is_err());
         assert_eq!(p.entries[0].source_default_match,Some(1));
     }
+    #[test] fn passkey_summary_exposes_presence_only_for_unrestricted_entries() {
+        for reprompt in [0,1] {
+            let mut login=synthetic();
+            login["folderId"]=Value::Null;
+            login["reprompt"]=json!(reprompt);
+            let mut h=crate::history::History::new();
+            assert_eq!(h.import_portable(&plan(vec![login])).unwrap(),1);
+            let rows=crate::wire::previews_portable(&h,crate::history::View::Live,0).unwrap();
+            assert_eq!(rows[8+32]&64!=0,reprompt==0);
+            assert!(!rows.windows(15).any(|w|w==b"fixture.invalid"));
+        }
+    }
     #[test] fn exact_login_and_portable_key() {
         let original = synthetic();
         let expected = BASE64URL_NOPAD.decode(original["login"]["fido2Credentials"][0]["keyValue"].as_str().unwrap().as_bytes()).unwrap();
@@ -583,13 +611,19 @@ mod tests {
         assert_eq!(key.credential_id, [0xaa,0xbb,0xcc,0xdd,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc]);
         assert_eq!(key.user_handle,[1,2,3]); assert!(key.private_key_pkcs8 == expected);
     }
+    #[test] fn padded_handle_keeps_bytes() {
+        let mut item=synthetic();
+        item["login"]["fido2Credentials"][0]["userHandle"]=json!("AQI=");
+        let p=plan(vec![item]);
+        assert_eq!(p.entries[0].login.as_ref().unwrap().passkeys[0].user_handle,[1,2]);
+    }
     #[test] fn unsupported_never_degrades_login() {
         for (field, val) in [("counter",json!("1")),("keyAlgorithm",json!("ML-DSA")),
-            ("keyValue",json!("AQID")),("discoverable",json!("false")),
+            ("keyValue",json!("AQID")),("discoverable",json!("unknown")),
             ("userHandle",json!("")),("rpId",json!("https://fixture.invalid"))] {
             let mut item = synthetic(); item["login"]["fido2Credentials"][0][field] = val;
             let p = plan(vec![item]); assert!(!p.complete()); assert!(p.entries.is_empty());
-            assert_eq!(p.report.rejected,vec![(0,Issue::UnsupportedPasskey)]);
+            assert_eq!(p.report.rejected,vec![(0,Issue::UnsupportedPasskey)]);assert!(p.report.passkey_errors.contains_key(&0));
         }
     }
     #[test] fn reject_unknown_org_attachment_and_duplicate() {

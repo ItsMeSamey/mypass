@@ -18,12 +18,24 @@ struct Command {
     id: String,
     #[serde(default)]
     title: String,
+    #[serde(default,deserialize_with="local_items::parse_cursor")]
+    body: Option<String>,
+    #[serde(default,rename="attachmentId",deserialize_with="local_items::parse_cursor")]
+    attachment_id: Option<String>,
     #[serde(default)]
+    archived: Option<bool>,
+    #[serde(default)]
+    ids: Option<Vec<String>>,
+    #[serde(default,alias="username")]
     user: String,
     #[serde(default)]
     origin: String,
     #[serde(default)]
     password: String,
+    #[serde(default,deserialize_with="local_items::parse_cursor")]
+    notes: Option<String>,
+    #[serde(default,deserialize_with="local_items::parse_cursor")]
+    totp: Option<String>,
     #[serde(default)]
     account: String,
     #[serde(default)]
@@ -102,7 +114,8 @@ fn send_code(
     now: u64,
 ) -> Result<()> {
     if now < window.start || now >= window.end {
-        return Err(Error::TooLate);
+        // An expired code must not end the session or reach the clipboard.
+        return send(out, &[json!({"error":"clock"})]);
     }
     #[derive(Serialize)]
     struct Code<'a> {
@@ -122,6 +135,57 @@ fn send_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_cleanup_and_restore_use_exact_heads_and_recover_after_stale_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture");
+        let mut e = Engine::create(&path, b"synthetic test phrase", [1;16], || Ok(())).unwrap();
+        for n in 2..=4 {
+            let item = Item::Login {
+                notes: None, totp: None,
+                title: "fixture".into(), origin: "example.test".into(),
+                username: "fixture".into(), password: "synthetic".into(),
+            };
+            e.change(&path, [n;16], Change::Insert(item), || Ok(())).unwrap();
+        }
+        let run = |e: &mut Engine, value: serde_json::Value| {
+            let line = format!("{value}\n");
+            let mut cmd = read_command(&mut line.as_bytes()).unwrap();
+            let mut out = Vec::new();
+            note_files(e, &path, &mut cmd, &mut out).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap()
+        };
+        let cleanup = json!({"op":"cleanupDuplicates"});
+        assert_eq!(run(&mut e, cleanup.clone()),
+            json!([{"moved":2,"restored":0,"ambiguous":0,"groups":1}]));
+        assert_eq!(run(&mut e, cleanup)[0]["moved"], 0);
+        let ids: Vec<_> = e.history().summaries(View::Trash).iter()
+            .map(|s| HEXLOWER.encode(&[s.item.id, s.item.revision].concat())).collect();
+        assert_eq!(ids.len(), 2);
+        let stale = json!([{"error":"stale_batch"}]);
+        let mut bad = ids.clone();
+        bad[1].replace_range(32.., &"ff".repeat(16));
+        assert_eq!(run(&mut e, json!({"op":"restoreBatch","ids":bad})), stale);
+        assert_eq!(e.history().summaries(View::Trash).len(), 2);
+        let restore = json!({"op":"restoreBatch","ids":ids});
+        assert_eq!(run(&mut e, restore.clone()), json!([{"changed":true}]));
+        assert_eq!(run(&mut e, restore), stale);
+        assert_eq!(run(&mut e, json!({"op":"duplicates"}))[0].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn mobile_cleanup_rejects_mixed_command_arguments() {
+        for value in [
+            json!({"op":"restoreBatch"}), json!({"op":"restoreBatch","ids":[]}),
+            json!({"op":"restoreBatch","ids":["x"],"id":"x"}),
+            json!({"op":"cleanupDuplicates","ids":["x"]}),
+            json!({"op":"cleanupDuplicates","id":"x"}),
+            json!({"op":"cleanupDuplicates","password":"unexpected"}),
+        ] {
+            assert!(matches!(read_command(&mut format!("{value}\n").as_bytes()), Err(Error::Invalid)));
+        }
+    }
 
     #[test]
     fn enrollment_settings_preserve_defaults_and_support_exact_model_domain() {
@@ -182,10 +246,22 @@ mod tests {
             json!([{"code":"00000000","remaining":30,"start":30,"end":60}]));
         for invalid_now in [29,60,61] {
             out.clear();
-            assert!(matches!(send_code(&mut out, "000000", window, invalid_now), Err(Error::TooLate)));
-            assert!(out.is_empty());
+            send_code(&mut out, "000000", window, invalid_now).unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&out).unwrap(), json!([{"error":"clock"}]));
         }
     }
+    #[test]
+    fn escaped_full_size_notes_use_the_bounded_edit_frame() {
+        let mut command=json!({"op":"saveNote","title":"fixture","password":"\0".repeat(65_536)});
+        let read=|value:&serde_json::Value|read_command(&mut format!("{value}\n").as_bytes());
+        assert_eq!(read(&command).unwrap().password.len(),65_536);
+        command["op"]=json!("readNote");
+        assert!(matches!(read(&command),Err(Error::Invalid)));
+        command["op"]=json!("saveNote");
+        command["password"]=json!("a".repeat(crate::wire::MAX_REQUEST));
+        assert!(matches!(read(&command),Err(Error::TooLarge)));
+    }
+
     #[test]
     fn portable_wire_requires_separate_discovery_and_exact_assertion_shape() {
         let cmd=|value:serde_json::Value|{
@@ -194,7 +270,14 @@ mod tests {
         };
         let query="{\"origin\":\"https://example.com\"}";
         assert!(cmd(json!({"op":"portable_unlock","password":"synthetic"})));
+        assert!(cmd(json!({"op":"portable_unlock","password":"synthetic","account":"a".repeat(64)})));
+        assert!(!cmd(json!({"op":"portable_unlock","password":"synthetic","account":"Z".repeat(64)})));
         assert!(!cmd(json!({"op":"portable_unlock","password":"synthetic","account":"x"})));
+        for op in ["portable_create","portable_publish"] {
+            assert!(cmd(json!({"op":op,"portableRequest":query})));
+            assert!(!cmd(json!({"op":op,"portableRequest":query,"uv":true})));
+            assert!(!cmd(json!({"op":op,"portableRequest":query,"portablePassword":"test"})));
+        }
         assert!(cmd(json!({"op":"portable_discover","portableRequest":query})));
         assert!(cmd(json!({"op":"portable_assert","portableRequest":query,"portableItem":"one","portableRevision":"two","portableCredential":"three"})));
         assert!(!cmd(json!({"op":"portable_assert","portableRequest":query,"portableItem":"one","portableRevision":"two","portableCredential":"three","uv":true})));
@@ -211,13 +294,31 @@ mod tests {
 fn read_command(input: &mut impl BufRead) -> Result<Command> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(65536));
     input
-        .take(65536)
+        .take(crate::wire::FILE_FRAME as u64)
         .read_until(b'\n', &mut bytes)
         .map_err(|_| Error::Io)?;
     if bytes.last() != Some(&b'\n') {
         return Err(Error::Closed);
     }
     let command: Command = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    let batch = matches!(command.op.as_str(), "trashBatch" | "restoreBatch");
+    if batch != command.ids.is_some() {return Err(Error::Invalid);}
+    if batch {
+        if bytes.len()>300*1024 || !command.ids.as_ref().is_some_and(|ids|(1..=4096).contains(&ids.len())) {return Err(Error::Invalid);}
+    } else if matches!(command.op.as_str(),"portable_local"|"save"|"saveNote") {
+        if bytes.len()>crate::wire::MAX_REQUEST{return Err(Error::TooLarge);}
+    } else if command.op!="attach" && bytes.len()>65536 {return Err(Error::Invalid);}
+    if command.op!="save" && (command.notes.is_some() || command.totp.is_some()){return Err(Error::Invalid);}
+    if (command.op=="archive")!=command.archived.is_some() || (command.op=="attach")!=command.body.is_some() ||
+       (command.op=="readAttachment")!=command.attachment_id.is_some(){return Err(Error::Invalid);}
+    let no_id = batch || matches!(command.op.as_str(),"refreshVault"|"archived"|"olderTrash"|"duplicates"|"cleanupDuplicates");
+    if (no_id || matches!(command.op.as_str(),"attachments"|"attach"|"readAttachment"|"archive")) &&
+        (no_id!=command.id.is_empty() || command.op!="attach" && !command.title.is_empty() ||
+         !command.user.is_empty() || !command.origin.is_empty() || !command.password.is_empty() ||
+         !command.account.is_empty() || !command.issuer.is_empty() || !command.seed.is_empty() ||
+         command.algorithm!="SHA1" || command.digits!=default_digits() || command.period!=default_period()) {
+        return Err(Error::Invalid);
+    }
     // Dedicated local-only command family; never silently accept its typed
     // payload on a login, authenticator, account or provider operation.
     if command.op == "local" {
@@ -234,9 +335,11 @@ fn read_command(input: &mut impl BufRead) -> Result<Command> {
             command.algorithm!="SHA1"||command.digits!=default_digits()||command.period!=default_period(){return Err(Error::Invalid);}
     }else if command.portable_local.is_some(){return Err(Error::Invalid);}
     if command.op=="portable_unlock" && (command.password.is_empty()||!command.id.is_empty()||!command.title.is_empty()||
-        !command.user.is_empty()||!command.origin.is_empty()||!command.account.is_empty()||!command.issuer.is_empty()||!command.seed.is_empty()||
+        !command.user.is_empty()||!command.origin.is_empty()||!command.issuer.is_empty()||!command.seed.is_empty()||
+        (!command.account.is_empty() && (command.account.len()!=64 ||
+            device(&mut command.account.as_bytes()).is_err()))||
         command.algorithm!="SHA1"||command.digits!=default_digits()||command.period!=default_period()){return Err(Error::Invalid);}
-    let portable=matches!(command.op.as_str(),"portable_discover"|"portable_assert"|"portable_web_discover"|"portable_web_reveal");
+    let portable=matches!(command.op.as_str(),"portable_create"|"portable_publish"|"portable_discover"|"portable_assert"|"portable_web_discover"|"portable_web_reveal");
     if portable {
         if command.portable_request.is_empty() || !command.id.is_empty() || !command.title.is_empty() ||
             !command.user.is_empty() || !command.origin.is_empty() || !command.password.is_empty() ||
@@ -263,7 +366,7 @@ fn portable_id(raw:&str,min:usize,max:usize)->Result<Vec<u8>> {
 }
 fn portable_reply(out:&mut impl Write,bytes:&[u8],object:bool)->Result<()> {
     // Same private bounded line protocol as local typed metadata. The
-    // returned JSON is strictly descriptors or assertion; no DER/key bytes.
+    // returned JSON is only descriptors, public registration data or assertions.
     if bytes.len()>crate::wire::MAX_REQUEST{return Err(Error::TooLarge);}
     if object {out.write_all(b"[").map_err(|_|Error::Io)?;}
     out.write_all(bytes).map_err(|_|Error::Io)?;
@@ -278,12 +381,16 @@ fn authenticators(engine: &Engine, out: &mut impl Write) -> Result<()> {
                 title,
                 issuer,
                 account,
+                algorithm,
+                digits,
+                period,
                 ..
             } = item
             {
                 let id = HEXLOWER.encode(&[s.item.id, s.item.revision].concat());
                 rows.push(
                     json!({"id":id,"title":title,"issuer":issuer,"account":account,
+                    "algorithm":algorithm,"digits":digits,"period":period,
                     "deleted":s.deleted.is_some(),"conflict":s.conflict}),
                 );
             }
@@ -325,6 +432,67 @@ fn stale_code(engine: &Engine, path: &std::path::Path, out: &mut impl Write) -> 
     send(out,&[json!({"error":"stale_code"})])
 }
 
+fn note_files(engine:&mut Engine,path:&std::path::Path,cmd:&mut Command,out:&mut impl Write)->Result<()> {
+    if let Some(ids)=cmd.ids.take() {
+        let items=ids.iter().map(|s|nonzero_reference(s)).collect::<Result<Vec<_>>>()?;
+        let result = match cmd.op.as_str() {
+            "trashBatch" => engine.trash_batch(path, token()?, items, || Ok(())),
+            "restoreBatch" => engine.restore_batch(path, token()?, items, || Ok(())),
+            _ => return Err(Error::Invalid),
+        };
+        let reply = match result {
+            Ok(_) => json!({"changed":true}),
+            Err(Error::StaleItem) => json!({"error":"stale_batch"}),
+            Err(error) => return Err(error),
+        };
+        return local_items::protected_send(engine, path, out, &[reply]);
+    }
+    if cmd.op == "cleanupDuplicates" {
+        let (moved, restored, ambiguous, groups) = engine.cleanup_duplicates(path, token()?, || Ok(()))?;
+        return local_items::protected_send(engine, path, out, &[json!({
+            "moved":moved, "restored":restored, "ambiguous":ambiguous, "groups":groups
+        })]);
+    }
+    if cmd.op=="duplicates" {
+        return local_items::protected_send(engine,path,out,&engine.history().duplicate_groups());
+    }
+    if cmd.op=="olderTrash" {
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|Error::Clock)?.as_secs();
+        let cutoff=now.saturating_sub(30*86400);
+        let ids:Vec<_>=engine.history().summaries(View::Trash).iter()
+            .filter(|s|!s.conflict && s.deleted.is_some_and(|t|t<cutoff))
+            .map(|s|HEXLOWER.encode(&s.item.id)).collect();
+        return local_items::protected_send(engine,path,out,&ids);
+    }
+    if matches!(cmd.op.as_str(),"archive"|"archived") {
+        if let Some(flag)=cmd.archived {
+            engine.archive(path,token()?,nonzero_reference(&cmd.id)?,flag,||Ok(()))?;
+        }
+        let mut ids:Vec<_>=engine.history().archived_ids().into_iter().map(|id|HEXLOWER.encode(&id)).collect();
+        ids.sort_unstable();
+        return local_items::protected_send(engine,path,out,&ids);
+    }
+    let parent=nonzero_reference(&cmd.id)?;
+    storage::confirm(path,&engine.snapshot())?;
+    if let Some(child)=&cmd.attachment_id {
+        #[derive(Serialize)]
+        struct FileData<'a>{data:&'a str}
+        let data=engine.history().attachment(parent,nonzero_reference(child)?)?;
+        let snapshot=engine.snapshot();
+        let lock=storage::current(path,&snapshot)?;
+        let mut bytes=Zeroizing::new(Vec::with_capacity(data.len()+20));
+        serde_json::to_writer(&mut *bytes,&[FileData{data}]).map_err(|_|Error::Invalid)?;
+        drop(lock);
+        bytes.push(b'\n');
+        return out.write_all(&bytes).and_then(|_|out.flush()).map_err(|_|Error::Io);
+    }
+    if let Some(body)=cmd.body.take(){
+        engine.attach(path,token()?,parent,std::mem::take(&mut cmd.title),body,||Ok(()))?;
+    }
+    let rows=engine.history().attachments(parent)?;
+    local_items::protected_send(engine,path,out,&rows)
+}
+
 fn session() -> Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
@@ -332,12 +500,25 @@ fn session() -> Result<()> {
         .map_err(|_| Error::Io)?
         .join("personal.mypass");
     let mut cmd = read_command(&mut input)?;
+    if cmd.op=="deposit" {
+        if !cmd.id.is_empty() || !cmd.account.is_empty() || !cmd.issuer.is_empty() || !cmd.seed.is_empty() ||
+            cmd.algorithm!="SHA1" || cmd.digits!=default_digits() || cmd.period!=default_period() {
+            return Err(Error::Invalid);
+        }
+        crate::engine::inbox::deposit(&path, Item::Login {
+            notes: None, totp: None,
+            title: std::mem::take(&mut cmd.title), origin: std::mem::take(&mut cmd.origin),
+            username: std::mem::take(&mut cmd.user), password: std::mem::take(&mut cmd.password),
+        })?;
+        return out.write_all(b"OK\n").map_err(|_|Error::Io);
+    }
     let portable_only=cmd.op=="portable_unlock";
     let mut engine = match cmd.op.as_str() {
         "create" => Engine::create(&path, cmd.password.as_bytes(), token()?, || Ok(()))?,
         "unlock" | "sync" | "portable_unlock" => Engine::unlock(&path, cmd.password.as_bytes(), None)?,
         _ => return Err(Error::Invalid),
     };
+    if matches!(cmd.op.as_str(), "unlock" | "create") { engine.collect_deposits(&path, || true)?; }
     if cmd.op == "sync" {
         if cmd.account.len() != 64 || !cmd.account.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Invalid);
@@ -355,6 +536,12 @@ fn session() -> Result<()> {
             .map_err(|_| Error::Io)?;
         return Ok(());
     }
+    // A linked passkey registration can return one encrypted snapshot after
+    // publication. It never opens a general vault session or returns login rows.
+    let publication = if portable_only && !cmd.account.is_empty() {
+        let session = key(&cmd.account, cmd.password.as_bytes())?;
+        Some((std::mem::take(&mut cmd.account), session))
+    } else { None };
     // Bind once at unlock. Only the derived account key lives until lock.
     let sync = if cmd.op == "unlock" && !cmd.account.is_empty() {
         if cmd.account.len() != 64 || !cmd.account.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -386,12 +573,12 @@ fn session() -> Result<()> {
                 if let Item::Login {
                     title,
                     origin,
-                    username,
+                    username, notes, totp,
                     ..
                 } = item
                 {
                     let key = HEXLOWER.encode(&[summary.item.id, summary.item.revision].concat());
-                    rows.push(json!({"id":key,"title":title,"origin":origin,"user":username,"deleted":summary.deleted.is_some(),"conflict":summary.conflict}));
+                    rows.push(json!({"id":key,"title":title,"origin":origin,"user":username,"hasTotp":totp.is_some(),"hasNotes":notes.is_some(),"deleted":summary.deleted.is_some(),"conflict":summary.conflict}));
                 }
             }
         }
@@ -399,12 +586,37 @@ fn session() -> Result<()> {
         }
         loop {
             let mut cmd = read_command(&mut input)?;
-            if portable_only!=matches!(cmd.op.as_str(),"portable_discover"|"portable_assert"){return Err(Error::Invalid);}
+            if publication.is_some() && cmd.op != "portable_create" { return Err(Error::Invalid); }
+            if portable_only!=matches!(cmd.op.as_str(),"portable_create"|"portable_discover"|"portable_assert"){return Err(Error::Invalid);}
             if cmd.op != "local" {local_pages.retire();}
             if cmd.op != "portable_local" {portable_pages.retire();portable_edit_grant=None;}
             if cmd.op!="portable_assert" {portable_discovery=None;}
             if cmd.op!="portable_web_reveal" {web_discovery=None;}
             let change = match cmd.op.as_str() {
+                "portable_create" => {
+                    // The app can only publish the key just prepared. EOF, a
+                    // different request or any other command cancels staging.
+                    let (registration,public)=crate::portable_ceremony::Registration::prepare(&engine,cmd.portable_request.as_bytes())?;
+                    drop(storage::current(&path,&engine.snapshot())?);
+                    portable_reply(&mut out,&public,true)?;
+                    let verified=read_command(&mut input)?;
+                    if verified.op!="portable_publish" || verified.portable_request!=cmd.portable_request {
+                        return Err(Error::Invalid);
+                    }
+                    registration.publish_after_platform_uv(&mut engine,&path,||Ok(()))?;
+                    portable_reply(&mut out,br#"{"saved":true}"#,true)?;
+                    if let Some((account, session)) = publication {
+                        // A failed upload cannot undo the local save. Include
+                        // prior writer data without changing an open UI's vault.
+                        let owner = device(&mut input)?;
+                        let (_, bytes, _) = vault::prepare(&account, &session, &engine, &owner, None, &mut input)?;
+                        storage::confirm(&path, &engine.snapshot())?;
+                        out.write_all(&(bytes.len() as u32).to_be_bytes())
+                            .and_then(|_| out.write_all(&bytes)).and_then(|_| out.flush())
+                            .map_err(|_| Error::Io)?;
+                    }
+                    return Ok(());
+                }
                 "portable_discover" => {
                     let request=crate::portable_ceremony::NativeRequest::parse_verified_origin(cmd.portable_request.as_bytes())?;
                     let snapshot=engine.snapshot();
@@ -445,6 +657,70 @@ fn session() -> Result<()> {
                     let result=crate::portable_web_login::reveal(&engine,&path,&query,item,cmd.portable_password.as_ref().map(|p|p.as_bytes()))?;
                     portable_reply(&mut out,&result,true)?;continue;
                 }
+                "trashBatch" | "restoreBatch" | "cleanupDuplicates" | "duplicates" | "olderTrash" | "archived" | "archive" | "attachments" | "attach" | "readAttachment" => {
+                    if let Err(error)=note_files(&mut engine,&path,&mut cmd,&mut out){
+                        let reason=match error{
+                            Error::Invalid=>"invalid", Error::TooLarge=>"too_large",
+                            Error::Unavailable|Error::Authentication=>"unavailable",
+                            Error::Missing=>"missing", Error::StaleItem=>"stale_note",
+                            _=>return Err(error),
+                        };
+                        local_items::protected_send(&engine,&path,&mut out,&[json!({"error":reason})])?;
+                    }
+                    continue;
+                }
+                "notes" | "readNote" | "saveNote" | "trashNote" | "restoreNote" => {
+                    storage::confirm(&path, &engine.snapshot())?;
+                    let target = if cmd.op == "notes" || (cmd.op == "saveNote" && cmd.id.is_empty()) {
+                        None
+                    } else {
+                        let id = nonzero_reference(&cmd.id)?;
+                        let view = if cmd.op == "restoreNote" { View::Trash } else { View::Live };
+                        let Some(Item::SecureNote { body, .. }) = engine.history().current_head(id, view) else {
+                            send(&mut out, &[json!({"error":"stale_note"})])?;
+                            continue;
+                        };
+                        if cmd.op == "readNote" {
+                            local_items::protected_send(&engine, &path, &mut out, &[body])?;
+                            continue;
+                        }
+                        Some(id)
+                    };
+                    if cmd.op != "notes" {
+                        let change = match (cmd.op.as_str(), target) {
+                            ("trashNote", Some(id)) => Change::Delete(id),
+                            ("restoreNote", Some(id)) => Change::Restore(id),
+                            ("saveNote", prior) => {
+                                let item = Item::SecureNote { title: std::mem::take(&mut cmd.title),
+                                    body: std::mem::take(&mut cmd.password) };
+                                item.validate()?;
+                                match prior {
+                                    Some(id) => Change::Replace(id, item),
+                                    None => Change::Insert(item),
+                                }
+                            }
+                            _ => return Err(Error::Invalid),
+                        };
+                        engine.change(&path, token()?, change, || Ok(()))?;
+                    }
+                    let files=engine.history().attachment_parents();
+                    let mut notes = Vec::new();
+                    for view in [View::Live, View::Trash] {
+                        for (s, item) in engine.history().preview_heads(view) {
+                            if let Item::SecureNote { title, .. } = item {
+                                let id = HEXLOWER.encode(&[s.item.id, s.item.revision].concat());
+                                notes.push(json!({"id":id,"hasFiles":files.contains(&s.item.id), "title":title, "deleted":s.deleted.is_some(),
+                                    "conflict":s.conflict}));
+                            }
+                        }
+                    }
+                    local_items::protected_send(&engine, &path, &mut out, &notes)?;
+                    continue;
+                }
+                "refreshVault" => {
+                    engine.refresh_committed(&path)?;
+                    break;
+                }
                 "logins" => break, // Read-only refresh through the checked outer list.
                 "portable_local" => {
                     portable_items::execute(cmd.portable_local.as_mut().ok_or(Error::Invalid)?,&mut portable_pages,&mut portable_edit_grant,&mut engine,&path,sync.as_ref().map(|(a,_,_)|a.as_str()),&mut out)?;
@@ -454,9 +730,17 @@ fn session() -> Result<()> {
                     local_items::execute(cmd.local.as_mut().ok_or(Error::Invalid)?,&mut local_pages,&mut engine,&path,&mut out)?;
                     continue;
                 }
+                "loginNotes" => {
+                    let Some(Item::Login{notes,..})=current_login(&engine,nonzero_reference(&cmd.id)?,View::Live)
+                        else{stale_login(&engine,&path,&mut out)?;continue;};
+                    local_items::protected_send(&engine,&path,&mut out,&[notes.as_deref().unwrap_or_default()])?;
+                    continue;
+                }
                 "code" => {
                     storage::confirm(&path, &engine.snapshot())?;
-                    let Some(item) = current_code(&engine,nonzero_reference(&cmd.id)?,View::Live) else {
+                    let id=nonzero_reference(&cmd.id)?;
+                    let Some(item) = engine.history().current_head(id,View::Live)
+                        .filter(|i|matches!(i,Item::Totp{..}|Item::Login{totp:Some(_),..})) else {
                         stale_code(&engine,&path,&mut out)?;
                         continue;
                     };
@@ -465,7 +749,6 @@ fn session() -> Result<()> {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_err(|_| Error::Clock)?
                         .as_secs();
-                    window.valid_now()?;
                     send_code(
                         &mut out,
                         std::str::from_utf8(&digits[17..]).map_err(|_| Error::Invalid)?,
@@ -474,15 +757,32 @@ fn session() -> Result<()> {
                     )?;
                     continue;
                 }
-                "authenticators" | "enroll" | "trashCode" | "restoreCode" => {
+                "authenticators" | "enroll" | "editCode" | "trashCode" | "restoreCode" => {
                     storage::confirm(&path, &engine.snapshot())?;
-                    if cmd.op == "enroll" {
+                    if matches!(cmd.op.as_str(), "enroll" | "editCode") {
+                        let base = if cmd.op == "editCode" {
+                            let id = nonzero_reference(&cmd.id)?;
+                            let Some(Item::Totp { secret_base32, .. }) = current_code(&engine, id, View::Live) else {
+                                stale_code(&engine, &path, &mut out)?;
+                                continue;
+                            };
+                            // Renaming or changing settings never returns the seed to Android.
+                            if cmd.seed.is_empty() { cmd.seed.clone_from(secret_base32); }
+                            Some(id)
+                        } else {
+                            if !cmd.id.is_empty() { return Err(Error::Invalid); }
+                            None
+                        };
                         let item = take_totp_item(&mut cmd);
                         if item.validate().is_err() {
                             send(&mut out, &[json!({"error":"invalid"})])?;
                             continue;
                         }
-                        engine.change_totp(&path, token()?, Change::Insert(item), || Ok(()))?;
+                        let change = match base {
+                            Some(id) => Change::Replace(id, item),
+                            None => Change::Insert(item),
+                        };
+                        engine.change_totp(&path, token()?, change, || Ok(()))?;
                     } else if cmd.op != "authenticators" {
                         let id = nonzero_reference(&cmd.id)?;
                         let restore = cmd.op == "restoreCode";
@@ -500,6 +800,16 @@ fn session() -> Result<()> {
                     }
                     authenticators(&engine, &mut out)?;
                     continue;
+                }
+                "exchange_fields" => {
+                    let (account, session, _) = sync.as_ref().ok_or(Error::Invalid)?;
+                    if cmd.account != *account { return Err(Error::Invalid); }
+                    let owner=device(&mut input)?;
+                    let (records,bytes,_)=vault::prepare(account,session,&engine,&owner,None,&mut input)?;
+                    engine.accept_vault(&path,&records,||Ok(()))?;
+                    out.write_all(&(bytes.len() as u32).to_be_bytes())
+                        .and_then(|_|out.write_all(&bytes)).map_err(|_|Error::Io)?;
+                    break;
                 }
                 "exchange" => {
                     let (account, session, _) = sync.as_ref().ok_or(Error::Invalid)?;
@@ -531,22 +841,27 @@ fn session() -> Result<()> {
                     continue;
                 }
                 "save" => {
+                    let base = if cmd.id.is_empty(){None}else{
+                        let r = nonzero_reference(&cmd.id)?;
+                        let Some(Item::Login{password,..})=current_login(&engine,r,View::Live) else {
+                            stale_login(&engine,&path,&mut out)?;
+                            continue;
+                        };
+                        if cmd.password.is_empty() {cmd.password.clone_from(password);}
+                        Some(r)
+                    };
                     let item = Item::Login {
+                        notes: cmd.notes.take(), totp: cmd.totp.take(),
                         title: std::mem::take(&mut cmd.title),
                         username: std::mem::take(&mut cmd.user),
                         origin: std::mem::take(&mut cmd.origin),
                         password: std::mem::take(&mut cmd.password),
                     };
-                    if cmd.id.is_empty() {
-                        Change::Insert(item)
-                    } else {
-                        let r = reference(&cmd.id)?;
-                        if current_login(&engine,r,View::Live).is_none() {
-                            stale_login(&engine,&path,&mut out)?;
-                            continue;
-                        }
-                        Change::Replace(r, item)
+                    if item.validate().is_err(){
+                        local_items::protected_send(&engine,&path,&mut out,&[json!({"error":"invalid"})])?;
+                        continue;
                     }
+                    if let Some(r)=base {Change::Replace(r,item)} else {Change::Insert(item)}
                 }
                 "trash" | "restore" => {
                     let r=reference(&cmd.id)?;

@@ -1,12 +1,21 @@
 #pragma once
 #include "vault_dir.hpp"
+#include "barcode.hpp"
+#include "favicon.hpp"
 #include "browser_request.hpp"
 #include "session_key.hpp"
 #include "session_policy.hpp"
 #include <QtWidgets>
+#if defined(MYPASS_MYSYNC_API) && !defined(MYPASS_TEST_HARNESS)
+#include <mysync.h>
+#endif
 #include <QDate>
 #include <QJsonArray>
 #include <QFileSystemWatcher>
+#include <arpa/inet.h>
+#include <QLibrary>
+#include <QSaveFile>
+#include <algorithm>
 #include <memory>
 #include <functional>
 #include <optional>
@@ -57,17 +66,20 @@ inline QString editablePlainText(const QPlainTextEdit &field) {
   return value;
 }
 struct LoginData {
-  QString title, origin, username, password;
+  QString title, origin, username, password, notes, setup;
+  bool hasTotp=false, writeNotes=false, writeSetup=false;
   LoginData() = default;
   LoginData(const LoginData &) = delete;
   LoginData &operator=(const LoginData &) = delete;
+  LoginData &operator=(LoginData &&) = default;
   ~LoginData() {
-    for (auto *field : {&title, &origin, &username, &password})
+    for (auto *field : {&title, &origin, &username, &password, &notes, &setup})
       wipeText(*field);
   }
   bool same(const LoginData &other) const {
     return title == other.title && origin == other.origin &&
-           username == other.username && password == other.password;
+           username == other.username && password == other.password &&
+           notes == other.notes && !writeSetup;
   }
   bool valid() const {
     auto fits = [](const QString &s, qsizetype limit) {
@@ -77,12 +89,27 @@ struct LoginData {
     };
     return !title.trimmed().isEmpty() && !password.isEmpty() &&
            fits(title, 512) && fits(origin, 2048) && fits(username, 1024) &&
-           fits(password, 4096);
+           fits(password, 4096) && fits(notes,65536) && fits(setup,8192);
+  }
+  bool decode(const QJsonObject &value) {
+    const auto note=value.value("notes"), linked=value.value("has_totp");
+    if (value.size()!=4+int(!note.isUndefined())+int(!linked.isUndefined()) ||
+        !value.value("title").isString() || !value.value("origin").isString() ||
+        !value.value("username").isString() || !value.value("password").isString() ||
+        !(note.isUndefined() || note.isString()) || !(linked.isUndefined() || linked.isBool())) return false;
+    title=value.value("title").toString();
+    origin=value.value("origin").toString();
+    username=value.value("username").toString();
+    password=value.value("password").toString();
+    notes=note.toString();
+    hasTotp=linked.toBool();
+    return valid();
   }
   QByteArray encoded() const {
-    return QJsonDocument(QJsonObject{{"login", QJsonObject{
-        {"title", title}, {"origin", origin}, {"username", username},
-        {"password", password}}}}).toJson(QJsonDocument::Compact);
+    QJsonObject login{{"title", title}, {"origin", origin}, {"username", username}, {"password", password}};
+    if (writeNotes) login.insert("notes",notes);
+    if (writeSetup) login.insert("totp",setup);
+    return QJsonDocument(QJsonObject{{"login",login}}).toJson(QJsonDocument::Compact);
   }
 };
 // No password clipboard action, including while an explicit reveal is held.
@@ -237,7 +264,7 @@ inline bool encodeTotp(Buffer &out, const QString &title, const QString &issuer,
                        int digits, int period, const Ref *expected=nullptr) {
   wipe(out.bytes);
   if (title.trimmed().isEmpty() || account.trimmed().isEmpty() ||
-      !canonicalSeed(seed) || algorithm < 1 || algorithm > 3 ||
+      (!(expected && seed.isEmpty()) && !canonicalSeed(seed)) || algorithm < 1 || algorithm > 3 ||
       (digits != 6 && digits != 8) || period < 1 || period > 300) return false;
   Buffer t,i,a;
   t.bytes = title.toUtf8(); i.bytes = issuer.toUtf8(); a.bytes = account.toUtf8();
@@ -299,6 +326,7 @@ struct SupplementalData {
   explicit SupplementalData(SupplementalKind k) : kind(k) {}
   SupplementalData(const SupplementalData &) = delete;
   SupplementalData &operator=(const SupplementalData &) = delete;
+  SupplementalData &operator=(SupplementalData &&) = default;
   ~SupplementalData() {
     for (auto *field : {&title, &holder, &number, &cvv, &name, &email, &phone, &address, &lastFour})
       wipeText(*field);
@@ -422,17 +450,6 @@ protected:
     if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide ||
         event->type() == QEvent::Close)
       mask();
-    return false;
-  }
-};
-class SeedDialogGuard final : public QObject {
-  std::function<void(QEvent::Type)> action;
-public:
-  explicit SeedDialogGuard(std::function<void(QEvent::Type)> f):action(std::move(f)){}
-protected:
-  bool eventFilter(QObject *,QEvent *e) override {
-    if(e->type()==QEvent::WindowDeactivate||e->type()==QEvent::Hide||e->type()==QEvent::Close)
-      action(e->type());
     return false;
   }
 };
@@ -561,7 +578,7 @@ class Window final : public QWidget {
   const bool createOnly = false;
   Id expectedOrigin{}; // worker only
   bool unsafe = false, recoveryOnly = false, requiresUnlock = false;
-  QTimer idle, codeTimer, syncWake;
+  QTimer idle, codeTimer, syncWake, syncRetry, iconRefresh;
   SessionKey cache;
   QAction *resume = nullptr;
   bool keep = false;
@@ -577,6 +594,15 @@ class Window final : public QWidget {
     idle.start(now < 0 ? 0 : hourMs);
   }
   bool eventFilter(QObject *target, QEvent *event) override {
+    if (active && target==tree.viewport() && (event->type()==QEvent::Resize || event->type()==QEvent::Show)) {
+      if (emptyTitle) emptyTitle->setGeometry(tree.viewport()->rect());
+      iconRefresh.start();
+    }
+    if (target==detailStack && detailStack && detailHeader && (event->type()==QEvent::Resize ||
+        event->type()==QEvent::Show || event->type()==QEvent::Hide)) {
+      detailHeader->columnWidth=event->type()==QEvent::Hide || !threeColumns() ? 0 : detailStack->width()+16;
+      detailHeader->updateGeometry();
+    }
     if (!idle.isActive()) return false;
     switch (event->type()) {
     case QEvent::ApplicationActivate:
@@ -612,7 +638,7 @@ class Window final : public QWidget {
   };
   bool pendingSync = false;
   bool staleItemRefresh = false;
-  QString syncWarning, sessionWarning;
+  QString syncWarning, sessionWarning, importNotice;
   QString linkStateWarning() const {
     switch (configuredLink.state) {
     case LinkState::Unlinked: return {};
@@ -638,8 +664,8 @@ class Window final : public QWidget {
     return configuredLink.state!=LinkState::Unavailable && !configuredLink.account.isEmpty() && configuredLink.inode!=0;
   }
   QString currentStatus() const {
-    if (!linkWarning.isEmpty()) return withRetirementWarning(linkWarning,sessionWarning);
-    return sessionWarning.isEmpty() ? syncWarning : sessionWarning;
+    const auto warning=withRetirementWarning(linkWarning.isEmpty()?syncWarning:linkWarning,sessionWarning);
+    return withRetirementWarning(importNotice,warning);
   }
   // UI thread, after the current worker receipt only. A temporarily busy
   // root may retain a last-known checked display, never active authority or
@@ -653,7 +679,7 @@ class Window final : public QWidget {
     linked=configuredLink.state==LinkState::Linked && configuredLink.account==effective ? effective : QByteArray{};
     linkWarning=linkStateWarning();
     if (linked.isEmpty()) {
-      pendingSync=false; syncWake.stop();
+      pendingSync=false; syncWake.stop(); syncRetry.stop();
       const auto old=changes.files()+changes.directories();
       if (!old.isEmpty()) changes.removePaths(old);
     }
@@ -700,7 +726,7 @@ class Window final : public QWidget {
     if (op == MYPASS_CREATE)
       requiresUnlock = true;
   }
-  QList<Row> rows;
+  QList<Row> rows, loadingRows;
   Id restoreSelection{};
   quint32 previewTotal = 0;
   enum class ReadIntent { Edit, View, Reveal, Copy, Browser };
@@ -712,6 +738,7 @@ class Window final : public QWidget {
   std::function<void(const LoginData *)> browserReply;
   std::optional<BrowserPasskeyRequest> passkeyRequest;
   std::function<void(const QByteArray *,bool)> passkeyReply;
+  std::atomic_bool cancelRegistration{false};
   QPointer<QDialog> passkeyDialog;
   std::optional<BrowserFillRequest> nativeFillRequest;
   std::function<void(const QByteArray*)> nativeFillReply;
@@ -743,39 +770,74 @@ class Window final : public QWidget {
     }
   }
   smallthingz::Panel gatePanel{smallthingz::Surface::Content};
-  smallthingz::Panel *heading=nullptr;
-  smallthingz::IconButton *otherTypes=nullptr;
+  smallthingz::Panel *heading=nullptr, *brandHeader=nullptr;
+  QLabel *brandTitle=nullptr, *listTitle=nullptr;
+  // Match the splitter without imposing a fixed minimum when the window shrinks.
+  struct DetailHeader final : smallthingz::Panel {
+    DetailHeader() : Panel(smallthingz::Surface::Side,nullptr,QBoxLayout::LeftToRight) {}
+    int columnWidth=0;
+    QSize sizeHint() const override {
+      auto hint=Panel::sizeHint();
+      if (columnWidth) hint.setWidth(columnWidth);
+      return hint;
+    }
+  } *detailHeader=nullptr;
   QScrollArea *detailPane=nullptr;
   QListWidget *navigation=nullptr;
   QWidget *rail=nullptr, *loginFields=nullptr;
-  QLabel *emptyMark=nullptr, *emptyTitle=nullptr, *detailMark=nullptr;
+  QLabel *emptyTitle=nullptr, *detailMark=nullptr;
+  int visibleItems=0;
   QBoxLayout *passwordSlot{}, *codeSlot{};
-  QLabel loginUser, loginSite, masked{"••••••••"};
+  QLabel loginUser, loginSite, masked{"••••••••"}, loginNotes, linkedCode, codeCaption{"One-time code"};
   smallthingz::IconButton *copyUser=nullptr;
   static int categoryIndex(int kind) {
     if(kind<6)return kind;
     if(kind<=9)return kind-5;
-    return kind-4;
+    return 2; // Additional imported record types keep their original fields.
   }
   static QString typeSymbol(int kind) {
-    static const QStringList icons{"view-grid","dialog-password","document-properties","wallet","user-identity","clock","dialog-password","wallet","user-identity","document-properties"};
+    static const QStringList icons{"view-grid","dialog-password","document-properties","wallet","user-identity","clock","mail-attachment","view-barcode","archive-insert","edit-delete"};
     return icons.value(kind,"document-properties");
   }
   QIcon glyph(const QString &name) const {
     return smallthingz::systemIcon(*this,name,QStyle::SP_FileIcon);
   }
+  QStackedWidget *detailStack=nullptr;
+  QWidget *listPane=nullptr;
+  QToolButton *backToList=nullptr;
+  bool compactDetail=false;
+  bool threeColumns() const {
+    return navigation && width() >= navigation->width()+16+32+8+270+320;
+  }
   void adapt() {
-    if (!rail) return;
-    const bool wide = width() >= qMax(780,fontMetrics().horizontalAdvance("Authenticator")*8+100);
-    const bool populated = active && !rows.isEmpty();
+    if (!detailStack || !backToList) return;
+    const bool wide=threeColumns();
+    const int row=index();
+    const bool hasDetail=active && row>=0 && row<rows.size();
+    if (!hasDetail) compactDetail=false;
+    auto form=native?static_cast<EditorPanel*>(native):static_cast<EditorPanel*>(draft);
+    const bool editing=form&&detailStack->indexOf(form)>=0;
+    const bool single=!wide && (compactDetail||editing);
+    if(editing)detailStack->setCurrentWidget(form);
+    else detailStack->setCurrentIndex(hasDetail ? 1 : 0);
+    listPane->setVisible(!single);
+    detailStack->setVisible(active && (wide || single));
+    detailHeader->columnWidth=wide ? detailStack->width()+16 : 0;
+    detailHeader->updateGeometry();
+    backToList->setVisible(single&&!editing);
+    const bool populated = active;
     rail->setVisible(populated && wide);
-    kinds.setVisible(populated && !wide);
-    vaultName.setVisible((active && (wide || (!populated && width() >= 550))) || recoveryOnly);
+    const bool searching=!single && populated && !rows.isEmpty() && findButton->isChecked();
+    brandTitle->setVisible(wide || recoveryOnly);
+    brandHeader->setFixedWidth(wide || recoveryOnly ? navigation->width()+16 : 44);
+    kinds.setVisible(populated && !wide && !single && !searching);
+    listTitle->setVisible(populated && (wide || single) && !searching);
+    listTitle->setText(kinds.currentText());
+    search.setVisible(searching);
+    vaultName.setVisible((active && wide) || recoveryOnly);
   }
   void resizeEvent(QResizeEvent *e) override { QWidget::resizeEvent(e); adapt(); }
   QSplitter *entries=nullptr;
-  QSpacerItem *centerSpace=nullptr, *bottomSpace=nullptr;
-  QHBoxLayout *creationRow=nullptr;
   QProgressBar progress;
   smallthingz::IconButton *settings = nullptr;
   QAction *stay = nullptr, *sync = nullptr;
@@ -783,11 +845,36 @@ class Window final : public QWidget {
   QVBoxLayout *gateForm = nullptr;
   QLabel vaultName, gateTitle, detailTitle, detailInfo, revealed, codeTime;
   QComboBox kinds;
-  QPushButton view{"View details"}, reveal{"Reveal password"}, copy{"Copy password"};
-  QPushButton showCode{"Show one-time code"}, copyCode{"Copy one-time code"}, replaceSeed{"Replace authenticator…"};
+  QPushButton reveal{"Reveal password"}, copy{"Copy password"};
+  QPushButton showCode{"Show one-time code"}, copyCode{"Copy one-time code"}, replaceSeed{"Edit authenticator…"};
   QByteArray revealLease;
   SecretLineEdit password{QString()}, confirmation{QString()};
   QLineEdit search;
+  smallthingz::IconButton *findButton=nullptr, *groupButton=nullptr, *newButton=nullptr;
+  enum class Group { None, Site, Domain, Username };
+  Group grouping=Group::None;
+  QString groupKey(const Row &r,Group mode) const {
+    if (r.conflict) return {};
+    if (mode==Group::Username) return r.username;
+    if ((r.kind!=1 && r.kind!=6) || r.origin.isEmpty()) return {};
+    // Display only. Never use these labels to decide whether to fill a login.
+    const auto url=QUrl(r.origin.contains("://") ? r.origin : "https://"+r.origin,QUrl::StrictMode);
+    if (!url.isValid() || !url.userInfo().isEmpty()) return {};
+    auto host=url.host(QUrl::EncodeUnicode);
+    if (host.endsWith('.')) host.chop(1);
+    if (mode!=Group::Domain || host.isEmpty() || host.contains(':')) return host;
+    const auto encoded=host.toLatin1();
+    in_addr address{};
+    if (inet_pton(AF_INET,encoded.constData(),&address)==1) return host;
+    // Preserve the exact host if the system public suffix list is unavailable.
+    using Builtin=const void *(*)();
+    using Domain=const char *(*)(const void *,const char *);
+    static const auto builtin=reinterpret_cast<Builtin>(QLibrary::resolve("libpsl.so.5","psl_builtin"));
+    static const auto domain=reinterpret_cast<Domain>(QLibrary::resolve("libpsl.so.5","psl_registrable_domain"));
+    static const auto psl=builtin ? builtin() : nullptr;
+    const char *name=psl && domain ? domain(psl,encoded.constData()) : nullptr;
+    return name ? QString::fromLatin1(name) : host;
+  }
   struct Notice : QLabel {
     Notice() { hide(); }
     void setText(const QString &message) {
@@ -797,30 +884,563 @@ class Window final : public QWidget {
     void clear() { setText({}); }
   } status;
 
+  QPushButton depositLogin{"Save a login while locked…"};
   QPushButton enter{"&Create vault"}, lock{"&Lock"}, add{"&New note…"},
       addLogin{"New &login…"}, addCard{"New &card…"},
       addIdentity{"New &identity…"}, addTotp{"New &authenticator…"}, edit{"&Open entry…"}, move{"Move to &Trash"}, resolve{"Check receipt"};
-  QTabBar tabs;
+  static constexpr int filesType=6,barcodeType=7,archiveType=8,trashType=9;
+  bool inTrash=false;
+  QPushButton archiveItem;
+  QLabel barcode;
+  static bool isBarcode(const Row &row) {
+    return (row.kind==2 || row.kind==7) && row.title.startsWith("Barcode: ");
+  }
+  void displayBarcode(const QString &body) {
+    const int i=index();
+    if (i<0 || !isBarcode(rows.at(i)) || !selectedRef(rows.at(i).ref)) return;
+    const auto pixmap=barcodePixmap(body,QSize(320,220));
+    if (pixmap.isNull()) return;
+    barcode.setPixmap(pixmap);
+    barcode.show();
+  }
   QTreeWidget tree;
-  QPointer<QDialog> editor;
-  QPointer<QDialog> portableDialog;
+  static QString passkeyCaption(const QJsonObject &key,bool reprompt) {
+    QStringList values{key.value("rp_id").toString()};
+    if(!reprompt)for(auto name:{"display_name","username"}){
+      const auto value=key.value(name).toString();
+      if(!value.isEmpty()&&!values.contains(value))values.append(value);
+    }
+    return values.join("\n");
+  }
+  struct EditorPanel : smallthingz::Panel {
+    QDialogButtonBox *buttons;
+    QLabel *message;
+    QVBoxLayout *content;
+    EditorPanel(const QString &heading,const QString &name):smallthingz::Panel(smallthingz::Surface::Side){
+      setWindowTitle(heading);setObjectName(name+"Editor");
+      auto layout=box();layout->setContentsMargins(14,14,14,14);layout->setSpacing(8);
+      auto head=new QHBoxLayout;
+      auto caption=new QLabel(heading);
+      caption->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+      auto bold=caption->font();bold.setBold(true);caption->setFont(bold);
+      head->addWidget(caption,1);
+      buttons=new QDialogButtonBox(QDialogButtonBox::Save|QDialogButtonBox::Cancel);
+      buttons->button(QDialogButtonBox::Save)->setObjectName(name+"Save");
+      buttons->button(QDialogButtonBox::Cancel)->setObjectName(name+"Cancel");
+      head->addWidget(buttons);layout->addLayout(head);
+      message=new QLabel;message->setObjectName(name+"Warning");
+      message->setTextFormat(Qt::PlainText);message->setWordWrap(true);message->hide();
+      layout->addWidget(message);
+      auto scroll=new QScrollArea;
+      scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);
+      scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+      smallthingz::useSlimBars(*scroll,"edit");
+      auto page=new QWidget;
+      content=new QVBoxLayout(page);content->setContentsMargins(0,0,4,0);content->setSpacing(8);
+      scroll->setWidget(page);page->setAutoFillBackground(false);
+      scroll->viewport()->setAutoFillBackground(false);layout->addWidget(scroll,1);
+    }
+    void warn(const QString &text) {
+      message->setText(text);message->setVisible(!text.isEmpty());
+    }
+  };
+  struct PortableEditor final : EditorPanel {
+    struct Input {
+      QJsonObject selector;
+      QString initial,displayed,name;
+      bool present=false,hidden=false,nullName=false,nullValue=false;
+      int mode=0;
+      QLineEdit *value=nullptr,*customName=nullptr;
+      QTextEdit *notes=nullptr;
+      QComboBox *option=nullptr;
+      QPushButton *remove=nullptr;
+      QCheckBox *favorite=nullptr;
+      QString text() const {
+        if(!notes)return value?value->text():QString{};
+        return notes->document()->toRawText().replace(QChar::ParagraphSeparator,QLatin1Char('\n'));
+      }
+    };
+    QList<Input> inputs;
+    Ref ref;
+    bool reprompt,barcode,unsupportedTotp;
+    QJsonArray keys;
+    QString folder,initialFormat;
+    Buffer grant,pending;
+    QDeadlineTimer expires;
+    QActionGroup *formats=nullptr;
+    PortableEditor(Ref expected,bool code,const QJsonObject &preview)
+        :EditorPanel(preview.value("category")=="login"?"Edit login":"Edit item","portable"),ref(expected),
+         reprompt(preview.value("reprompt").toBool()),barcode(code),
+         unsupportedTotp(preview.value("totp_present").toBool()&&!preview.value("totp").toBool()),
+         keys(preview.value("passkeys").toArray()),folder(preview.value("folder").toString()) {
+    }
+    void clear() {
+      wipe(grant.bytes);wipe(pending.bytes);keys={};wipeText(folder);
+      for(auto &f:inputs){
+        if(f.value){auto text=f.value->text();f.value->setText({});wipeText(text);}
+        if(f.customName)f.customName->setText({});
+        if(f.notes)f.notes->setPlainText({});
+        wipeText(f.initial);wipeText(f.displayed);wipeText(f.name);
+      }
+      inputs.clear();
+      for(auto label:findChildren<QLabel*>())label->clear();
+    }
+    static int group(const QJsonObject &selector) {
+      const auto type=selector["type"].toString();
+      const int kind=selector["kind"].toInt();
+      if(type=="title"||type=="favorite")return 0;
+      if(type=="field")return kind==1?6:kind==7?4:1;
+      if(type=="totp")return 2;
+      if(type=="website")return 3;
+      if(type=="custom")return 5;
+      return -1;
+    }
+    bool populate(const QJsonArray &rows) {
+      if(rows.isEmpty()||rows.size()>4096)return false;
+      QList<QJsonObject> groups[7];
+      for(const auto &r:rows){
+        const auto row=r.toObject(),selector=row.value("selector").toObject(),v=row.value("view").toObject();
+        const int section=group(selector);
+        if(section<0||!row.value("label").isString()||!v.value("present").isBool()||
+           !v.value("concealed").isBool()||!v.value("label").isString()||
+           (v.value("concealed").toBool()&&!v.value("value").isNull()))return false;
+        groups[section].append(row);
+      }
+      auto label=[](const QString &text){
+        auto out=new QLabel(text);out->setTextFormat(Qt::PlainText);out->setWordWrap(true);
+        out->setMinimumWidth(0);out->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);return out;
+      };
+      for(int i=0;i<7;++i){
+        if(groups[i].isEmpty())continue;
+        auto card=new smallthingz::Panel(smallthingz::Surface::Content);content->addWidget(card);
+        auto box=card->box();box->setContentsMargins(12,10,12,10);box->setSpacing(6);
+        for(const auto &row:std::as_const(groups[i])){
+          const auto s=row.value("selector").toObject(),v=row.value("view").toObject();
+          const auto type=s.value("type").toString(),number=QString::number(s.value("index").toInt());
+          const int kind=s.value("kind").toInt();
+          const bool website=type=="website",custom=type=="custom";
+          Input f;f.selector=s;f.present=v.value("present").toBool();f.hidden=v.value("concealed").toBool();
+          if(type=="favorite"){
+            f.favorite=new QCheckBox("Favorite");f.favorite->setObjectName("portableFavorite");
+            f.mode=v.value("flag").toBool();f.favorite->setChecked(f.mode);
+            box->addWidget(f.favorite);inputs.append(f);continue;
+          }
+          const bool codeName=barcode&&type=="title";
+          const auto text=v.value("value").toString();
+          const auto code=barcode&&i==6?barcodeKind(text):QString{};
+          f.initial=codeName&&text.startsWith("Barcode: ")?text.mid(9):code.isEmpty()?text:text.mid(code.size()+1);
+          f.nullValue=v.value("value").isNull();
+          auto line=new QHBoxLayout;box->addLayout(line);
+          const auto caption=codeName?QString("Name"):!code.isEmpty()?QString("Value"):
+            ((website||custom)&&!f.present?row.value("label"):v.value("label")).toString();
+          auto title=label(caption);
+          auto small=font();small.setPointSizeF(qMax(8.,font().pointSizeF()-1));title->setFont(small);
+          line->addWidget(title,1);
+          if(f.present&&type!="title"&&code.isEmpty()){
+            f.remove=new QPushButton;f.remove->setCheckable(true);f.remove->setFixedSize(28,28);
+            symbol(*f.remove,"list-remove","Remove "+caption);line->addWidget(f.remove);
+            connect(f.remove,&QPushButton::toggled,title,[button=f.remove,title,caption](bool removed){
+              title->setText(removed?caption+" · Will be removed":caption);
+              symbol(*button,removed?"list-add":"list-remove",(removed?"Keep ":"Remove ")+caption);
+            });
+          }
+          auto fields=new QWidget;auto controls=new QVBoxLayout(fields);
+          controls->setContentsMargins(0,0,0,0);controls->setSpacing(4);box->addWidget(fields);
+          if(f.remove)connect(f.remove,&QPushButton::toggled,fields,&QWidget::setDisabled);
+          if(custom){
+            f.customName=new QLineEdit;f.customName->setObjectName("portableCustomName"+number);
+            f.customName->setPlaceholderText("Name");f.customName->setAccessibleName("Custom field name");
+            f.name=v.value("name").toString();f.nullName=v.value("name").isNull();
+            f.customName->setText(f.name);controls->addWidget(f.customName);
+          }
+          if(i==6){
+            f.notes=new QTextEdit;f.notes->setObjectName("portableNotes");f.notes->setAcceptRichText(false);
+            f.notes->setAccessibleName(caption);f.notes->setUndoRedoEnabled(false);
+            f.notes->setInputMethodHints(Qt::ImhSensitiveData|Qt::ImhNoPredictiveText);
+            f.notes->setPlainText(f.initial);f.notes->setFixedHeight(f.notes->fontMetrics().lineSpacing()*5+14);
+            controls->addWidget(f.notes);
+            if(!code.isEmpty())formats=barcodeFormats(*buttons,code);
+          }else{
+            f.value=f.hidden||custom?new SecretLineEdit(QString{}):new QLineEdit;
+            f.value->setObjectName(type=="title"?"portableTitle":website?"portableWebsite"+number:
+              custom?"portableCustomValue"+number:type=="totp"?"portableTotp":kind==2?"portableUsername":
+              kind==3?"portablePassword":"portableField"+number);
+            f.value->setProperty("present",f.present);f.value->setAccessibleName(caption);
+            f.value->setMaxLength(65537); // Let the core reject overflow rather than silently truncate.
+            f.value->setText(f.initial);
+            if(type=="totp"&&unsupportedTotp)controls->addWidget(label("Unsupported format. Enter a new setup key to replace it."));
+            if(f.hidden&&f.present)f.value->setPlaceholderText("Leave blank to keep current value");
+            else if(type=="totp")f.value->setPlaceholderText("Base32 key or otpauth://totp/ URI");
+            else if(custom)f.value->setPlaceholderText("Value");
+            controls->addWidget(f.value);
+          }
+          if(website||custom){
+            f.option=new QComboBox;controls->addWidget(f.option);
+            if(website){
+              f.option->setObjectName("portableMatch"+number);f.option->setAccessibleName("Website match");
+              const QStringList names{"Domain","Host","Starts with","Exact","Regular expression","Never"};
+              const int inherited=v.value("default_match").toInt(-1);
+              if(inherited>=0&&inherited<names.size())f.option->addItem("Default ("+names[inherited]+")",-1);
+              for(int j=0;j<names.size();++j)f.option->addItem(names[j],j);
+              f.mode=v.value("match_mode").toInt(inherited<0?3:-1);f.option->setCurrentIndex(f.option->findData(f.mode));
+            }else{
+              f.option->setObjectName("portableCustomType"+number);f.option->setAccessibleName("Custom field type");
+              f.option->addItems({"Text","Hidden","Boolean"});f.mode=v.value("field_type").toInt();
+              f.option->setCurrentIndex(f.mode);
+              auto mask=[input=f.value,hidden=f.hidden](int k){input->setEchoMode(hidden||k==1?QLineEdit::Password:QLineEdit::Normal);};
+              mask(f.mode);connect(f.option,&QComboBox::currentIndexChanged,f.value,mask);
+            }
+          }
+          f.displayed=f.text();inputs.append(f);
+        }
+      }
+      auto readOnly=[&](const QString &caption,const QString &value,const QString &name){
+        auto card=new smallthingz::Panel(smallthingz::Surface::Content);content->addWidget(card);
+        auto line=card->box();line->setContentsMargins(12,10,12,10);line->setSpacing(3);
+        auto title=label(caption+" · Read only");
+        auto small=font();small.setPointSizeF(qMax(8.,font().pointSizeF()-1));title->setFont(small);
+        line->addWidget(title);
+        auto text=label(value);text->setObjectName(name);text->setAccessibleName(caption);line->addWidget(text);
+      };
+      for(const auto &key:std::as_const(keys))readOnly("Passkey",passkeyCaption(key.toObject(),reprompt),"portablePasskey");
+      keys={};
+      if(!folder.isEmpty())readOnly("Folder",folder,"portableFolder");
+      content->addStretch();return true;
+    }
+    bool changes(QJsonArray &out,bool &sensitive) {
+      for(const auto &f:std::as_const(inputs)){
+        auto change=f.selector;
+        if(f.favorite){
+          if(f.favorite->isChecked()==bool(f.mode))continue;
+          change["value"]=f.favorite->isChecked();out.append(change);continue;
+        }
+        const auto type=change.value("type").toString();
+        const bool website=type=="website",custom=type=="custom",remove=f.remove&&f.remove->isChecked();
+        const int mode=!f.option?0:website?f.option->currentData().toInt():f.option->currentIndex();
+        const auto name=f.customName?f.customName->text():QString{};
+        auto value=unchangedField(f.text(),f.displayed,f.initial);
+        const auto format=f.notes&&formats?selectedBarcode(*formats,value):QString{};
+        if(!remove&&value==f.initial&&mode==f.mode&&name==f.name&&
+           (!f.notes||!formats||format==initialFormat))continue;
+        if(!f.present&&value.isEmpty()&&name.isEmpty())continue;
+        const auto null=QJsonValue(QJsonValue::Null);
+        const bool keep=custom&&f.present&&f.hidden&&!remove&&value.isEmpty();
+        if(remove||(f.hidden&&f.present&&!keep))sensitive=true;
+        if(website){
+          if(!remove&&value.trimmed().isEmpty()){warn("Enter a website or choose Remove.");return false;}
+          change["uri"]=remove?null:QJsonValue(value);
+          change["match_mode"]=remove||mode<0?null:QJsonValue(mode);
+        }else if(custom){
+          if(keep&&mode!=1){warn("Enter a replacement before changing a hidden field to text.");return false;}
+          change["remove"]=remove;change["preserve_value"]=keep;
+          change["name"]=remove||(f.present&&f.nullName&&name.isEmpty())?null:QJsonValue(name);
+          change["field_type"]=remove?null:QJsonValue(mode);
+          change["value"]=remove||keep||(f.present&&f.nullValue&&value.isEmpty())?null:QJsonValue(value);
+        }else{
+          if(type=="title"){
+            if(value.trimmed().isEmpty()){warn("Enter a name.");return false;}
+            if(barcode)value.prepend("Barcode: ");
+          }
+          if(f.notes&&formats){
+            if(!validBarcode(format,value)){warn("Check the barcode value.");return false;}
+            value.prepend(format+"\n");
+          }
+          change["value"]=remove?null:QJsonValue(value);
+        }
+        if(f.hidden||custom)wipeText(value);
+        out.append(change);
+      }
+      return true;
+    }
+  };
+  QPointer<QWidget> editor;
+  PortableEditor *draft=nullptr;
   QPointer<QLabel> portableValue;
-  Ref portableRef{};
+  Ref inlineRef{};
+  QWidget *portablePanel=nullptr;
   quint64 portableEpoch=0;
   quint8 portableKind=0;
   quint16 portableIndex=0;
   bool portableCopy=false;
-  QJsonObject portableEditSelector;
+  quint64 selectionEpoch=0;
+  int movingOp=0, movingTotal=0, dispatchedMoves=0;
+  bool refreshAfterMove=false;
+  QList<Ref> moves; // Uncommitted only, including the active write.
+  QSet<QByteArray> hiddenMoves; // Exact revisions until the next authoritative list.
+  QString moveWarning;
+  bool pendingDetail=false, refreshingList=false;
+  QPointer<QMenu> rowMenu;
+  QAction *fetchIcons=nullptr, *recentTrash=nullptr;
+  QAction *reviewAction=nullptr;
+  QPushButton doneReview{"Done"};
+  QLabel reviewLabel;
+  QHash<QByteArray,int> duplicateGroups;
+  bool reviewing() const { return !duplicateGroups.isEmpty(); }
+  bool grouped() const { return reviewing() || grouping!=Group::None; }
+  bool pruneDuplicates() {
+    QHash<int,int> counts;
+    QHash<QByteArray,int> matches;
+    for (const auto &r:rows) {
+      if (categoryIndex(r.kind)!=1 || r.conflict || r.trashed || r.archived) continue;
+      const auto key=reference(r.ref);
+      const int group=duplicateGroups.value(key);
+      if (group) {matches.insert(key,group);++counts[group];}
+    }
+    matches.removeIf([&](QHash<QByteArray,int>::iterator it){return counts.value(it.value())<2;});
+    duplicateGroups.swap(matches);
+    return reviewing();
+  }
+  void reviewDuplicates(const QByteArray &bytes) {
+    const auto doc=QJsonDocument::fromJson(bytes);
+    const auto invalid=[this]{status.setText("Could not verify duplicate groups. Try again.");};
+    if (!doc.isArray()) return invalid();
+    QHash<QByteArray,int> matches;
+    int number=0;
+    for (const auto &group:doc.array()) {
+      const auto refs=group.toArray();
+      if (refs.size()<2) return invalid();
+      ++number;
+      for (const auto &ref:refs) {
+        const auto hex=ref.toString().toLatin1();
+        const auto key=QByteArray::fromHex(hex);
+        if (key.size()!=32 || key.toHex()!=hex || matches.contains(key)) return invalid();
+        matches.insert(key,number);
+      }
+    }
+    duplicateGroups.swap(matches);
+    if (!pruneDuplicates()) {
+      status.setText("No duplicate logins found.");
+      return;
+    }
+    {
+      QSignalBlocker category(&kinds),sidebar(navigation),query(&search);
+      search.clear();
+      kinds.setCurrentIndex(1);
+      navigation->setCurrentRow(1);
+    }
+    restoreSelection={};
+    showRows();
+  }
+  struct ListPosition {
+    int scroll=0,offset=0;
+    QString anchor;
+    QSet<QString> collapsed;
+  };
+  ListPosition listPosition() const {
+    ListPosition saved;
+    saved.scroll=tree.verticalScrollBar()->value();
+    auto *top=tree.itemAt(QPoint(tree.viewport()->width()/2,0));
+    if (top && !top->childCount()) {
+      saved.anchor=top->data(0,Qt::UserRole+1).toString();
+      saved.offset=tree.visualItemRect(top).top();
+    }
+    if (grouped()) for (int n=0;n<tree.topLevelItemCount();++n) {
+      auto *group=tree.topLevelItem(n);
+      if (!group->isExpanded()) saved.collapsed.insert(group->text(0));
+    }
+    return saved;
+  }
+  void restorePosition(const ListPosition &saved) {
+    if (!saved.collapsed.isEmpty() && grouped()) for (int n=0;n<tree.topLevelItemCount();++n) {
+      auto *group=tree.topLevelItem(n);
+      if (saved.collapsed.contains(group->text(0))) group->setExpanded(false);
+    }
+    if (!saved.scroll) return;
+    tree.doItemsLayout();
+    auto *bar=tree.verticalScrollBar();
+    if (!saved.anchor.isEmpty()) {
+      for (QTreeWidgetItemIterator it(&tree,QTreeWidgetItemIterator::NoChildren); *it; ++it) {
+        if ((*it)->isHidden() || (*it)->data(0,Qt::UserRole+1).toString()!=saved.anchor) continue;
+        const auto rect=tree.visualItemRect(*it);
+        if (!rect.isEmpty()) {
+          bar->setValue(bar->value()+rect.top()-saved.offset);
+          return;
+        }
+      }
+    }
+    bar->setValue(saved.scroll);
+  }
+  QList<Ref> selectedEntries() const {
+    QList<Ref> result;
+    for (auto *item:tree.selectedItems()) {
+      if (item->isHidden() || (item->parent() && !item->parent()->isExpanded())) continue;
+      const int i=item->data(0,Qt::UserRole).toInt();
+      if (i<0 || i>=rows.size() || rows.at(i).conflict || rows.at(i).trashed!=inTrash) return {};
+      result.append(rows.at(i).ref);
+    }
+    return result;
+  }
+  void continueActions() {
+    if (!active || busy || stop || failed || recovering() || editor) return;
+    // Resolve the current row after a write, never replay a saved read intent.
+    if (std::exchange(pendingDetail,false) && inTrash==(kinds.currentIndex()==trashType)) {
+      showDetail();
+      if (busy) return;
+    }
+    if (movingOp && !moves.isEmpty()) {
+      if (movingOp!=MYPASS_RESTORE)
+        movingOp=moves.size()>1 ? MYPASS_TRASH_BATCH : MYPASS_DELETE;
+      dispatchedMoves=movingOp==MYPASS_TRASH_BATCH ? moves.size() : 1;
+      if (movingOp==MYPASS_TRASH_BATCH) {
+        QByteArray packed;
+        packed.reserve(32*moves.size());
+        for (const auto &ref:std::as_const(moves)) packed.append(reference(ref));
+        request(movingOp,std::move(packed));
+      } else {
+        request(movingOp,reference(moves.first()));
+      }
+      return;
+    }
+    if (inTrash!=(kinds.currentIndex()==trashType)) {
+      inTrash=!inTrash;
+      finishBrowser(nullptr);
+      return reload(false);
+    }
+    if (refreshAfterMove) {
+      // A successful move removes exactly the acknowledged revisions from
+      // this view. The opposite view is fetched when the user opens it.
+      refreshAfterMove=false;
+      const auto saved=listPosition();
+      const auto i=index();
+      if (i>=0 && !rows.at(i).conflict) restoreSelection=rows.at(i).ref.id;
+      auto end=std::remove_if(rows.begin(),rows.end(),[this](Row &row){
+        if (!hiddenMoves.contains(reference(row.ref))) return false;
+        for (auto *text:{&row.title,&row.username,&row.origin}) wipeText(*text);
+        return true;
+      });
+      rows.erase(end,rows.end());
+      hiddenMoves.clear();
+      if (reviewing()) pruneDuplicates();
+      showRows();
+      restorePosition(saved);
+    }
+  }
+  void moveSelection() {
+    if (!active || failed || stop || editor || recovering() || browserReply ||
+        (inTrash!=(kinds.currentIndex()==trashType)) || (movingOp && inTrash)) return;
+    auto selected=selectedEntries();
+    if (selected.isEmpty()) return;
+    if (!inTrash && selected.size()+moves.size()>4096) {
+      status.setText("Select up to 4096 items to move to Trash at once.");return;
+    }
+    if (!inTrash && (selected.size()>1 || reviewing())) {
+      const auto owner=generation, epoch=selectionEpoch;
+      auto question=selected.size()==1 ? QStringLiteral("Move this login to Trash?")
+                                       : QString("Move %1 selected items to Trash?").arg(selected.size());
+      if (reviewing()) {
+        QHash<int,int> remaining;
+        for (auto it=duplicateGroups.cbegin();it!=duplicateGroups.cend();++it)
+          if (!hiddenMoves.contains(it.key())) ++remaining[it.value()];
+        for (const auto &ref:selected) --remaining[duplicateGroups.value(reference(ref))];
+        if (remaining.values().contains(0))
+          question+="\nThis removes every login in at least one matching group.";
+        question+="\nNotes, passkeys and other fields may differ.";
+      }
+      QMessageBox box(QMessageBox::Question,"Move to Trash",question,
+                      QMessageBox::Yes|QMessageBox::Cancel,this);
+      box.setObjectName("confirmTrash");
+      box.setDefaultButton(QMessageBox::Cancel);
+      QShortcut lockPrompt(QKeySequence("Ctrl+L"),&box);
+      connect(&lockPrompt,&QShortcut::activated,this,[this]{seal();});
+      setVaultEditor(&box);
+      const int answer=box.exec();
+      setVaultEditor(nullptr);
+      if (answer!=QMessageBox::Yes || owner!=generation || epoch!=selectionEpoch || !active || stop) return;
+      const auto confirmed=selectedEntries();
+      if (confirmed.size()!=selected.size() || !std::equal(confirmed.cbegin(),confirmed.cend(),selected.cbegin(),
+          [](const Ref &a,const Ref &b){return a.id==b.id && a.revision==b.revision;})) return;
+    }
+    const auto saved=listPosition();
+    if (!movingOp) {
+      movingTotal=0;
+      movingOp=inTrash ? MYPASS_RESTORE : MYPASS_DELETE;
+    }
+    // Clicks can arrive while the worker owns the previous prefix.
+    // Only its own receipt can retire that prefix.
+    for (const auto &ref:std::as_const(selected)) hiddenMoves.insert(reference(ref));
+    movingTotal+=selected.size();
+    moves.append(std::move(selected));
+    ++selectionEpoch;
+    pendingDetail=false;
+    restoreSelection={};
+    auto *anchor=tree.itemAt(QPoint(tree.viewport()->width()/2,0));
+    {
+      QSignalBlocker block(&tree);
+      const auto items=tree.selectedItems();
+      tree.clearSelection();
+      tree.setCurrentItem(nullptr);
+      if (!grouped()) for (auto *item:items) {
+        const int i=item->data(0,Qt::UserRole).toInt();
+        if (i>=0 && i<rows.size() && !item->isHidden() && hiddenMoves.contains(reference(rows.at(i).ref))) {
+          item->setHidden(true);
+          --visibleItems;
+        }
+      }
+    }
+    if (grouped()) {
+      filter();
+      restorePosition(saved);
+    } else {
+      showDetail();
+      controls();
+      if (saved.scroll) {
+        tree.doItemsLayout();
+        auto *bar=tree.verticalScrollBar();
+        bar->setValue(anchor && !anchor->isHidden() ?
+            bar->value()+tree.visualItemRect(anchor).top()-saved.offset : saved.scroll);
+      }
+    }
+    continueActions();
+  }
+  void rowActions(QPoint pos) {
+    if (!active || failed || stop || editor || recovering() || (movingOp && inTrash) || browserReply) return;
+    auto *item=tree.itemAt(pos);
+    if (!item || item->childCount()) return;
+    if (!item->isSelected()) tree.setCurrentItem(item,0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+    else tree.setCurrentItem(item,0,QItemSelectionModel::NoUpdate);
+    const auto selected=selectedEntries();
+    if (selected.isEmpty() || index()<0 || index()>=rows.size()) return;
+    if (rowMenu) rowMenu->close();
+    auto *menu=new QMenu(&tree);
+    rowMenu=menu;
+    menu->setObjectName("entryMenu");
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    const auto epoch=selectionEpoch;
+    const auto owner=generation;
+    auto action=[&](const QString &title,auto run) {
+      menu->addAction(title,this,[this,epoch,owner,run]{
+        if (owner==generation && epoch==selectionEpoch && active && !stop && !editor) run();
+      });
+    };
+    if (!inTrash && selected.size()==1) {
+      const auto kind=rows.at(index()).kind;
+      if (kind==1) {
+        action("Copy username",[this]{copyUser->click();});
+        action("Copy password",[this]{copy.click();});
+        menu->addSeparator();
+      }
+      action("Edit",[this,kind]{(kind==5?replaceSeed:edit).click();});
+      action(rows.at(index()).archived?"Unarchive":"Archive",[this]{archiveItem.click();});
+      menu->addSeparator();
+    }
+    const int n=selected.size();
+    action(inTrash ? (n==1?QStringLiteral("Restore"):QString("Restore %1 items").arg(n)) :
+                     (n==1?QStringLiteral("Move to Trash"):QString("Move %1 items to Trash").arg(n)),
+           [this]{moveSelection();});
+    smallthingz::compact(*menu);
+    menu->popup(tree.viewport()->mapToGlobal(pos));
+  }
   int index() const {
     auto item = tree.currentItem();
-    return item && !item->isHidden() ? item->data(0, Qt::UserRole).toInt() : -1;
+    if (!item || item->isHidden() || (item->parent() && !item->parent()->isExpanded())) return -1;
+    return item->data(0,Qt::UserRole).toInt();
   }
   bool selectedRef(const Ref &expected) const {
     const auto i = index();
     return active && !busy && !recovering() && !failed && !stop &&
-           tabs.currentIndex() == 0 && expected.id != Id{} &&
+           !inTrash && expected.id != Id{} &&
            expected.revision != Id{} && i >= 0 && i < rows.size() &&
-           !rows.at(i).conflict && rows.at(i).ref.id == expected.id &&
+           !rows.at(i).trashed && !rows.at(i).conflict && rows.at(i).ref.id == expected.id &&
            rows.at(i).ref.revision == expected.revision;
   }
   static QString kindName(quint8 kind) {
@@ -843,11 +1463,12 @@ class Window final : public QWidget {
   }
   void hideReveal() {
     ++revealEpoch;
-    if(portableValue){auto old=portableValue->text();portableValue->setText("••••••••");wipeText(old);}
+    if(portableValue){auto old=portableValue->text();portableValue->setText("••••••••");portableValue.clear();wipeText(old);}
     revealed.clear();
     revealed.hide(); masked.show();
     for(const auto &entry:supplementalRows) if(entry.value) entry.value->setText("••••••••");
     revealLease.clear();
+    linkedCode.clear(); linkedCode.hide();
     codeTimer.stop(); codeWindow={};
     codeTime.clear(); codeTime.hide();
   }
@@ -860,7 +1481,7 @@ class Window final : public QWidget {
     codeTimer.start(qMin(250,left));
   }
   void updateSupplemental(quint8 kind,bool selected,bool ready) {
-    const bool visible=selected&&(kind==3||kind==4)&&tabs.currentIndex()==0;
+    const bool visible=selected&&(kind==3||kind==4)&&!inTrash;
     if(supplementalPanel) supplementalPanel->setVisible(visible);
     for(const auto &entry:supplementalRows) {
       entry.panel->setVisible(visible&&entry.kind==kind);
@@ -869,9 +1490,18 @@ class Window final : public QWidget {
     }
   }
   void showDetail() {
+    pendingDetail=false;
     hideReveal();
     loginUser.clear(); loginSite.clear();
     const int i = index();
+    const bool eligible=active && !inTrash && i>=0 && i<rows.size() &&
+                        !rows.at(i).trashed && !rows.at(i).conflict;
+    const bool same=eligible && inlineRef.id==rows.at(i).ref.id && inlineRef.revision==rows.at(i).ref.revision;
+    const bool staged=eligible && stagedRef.id==rows.at(i).ref.id && stagedRef.revision==rows.at(i).ref.revision;
+    if (!same && !staged) {
+      clearPortableDetails();
+      detailPane->verticalScrollBar()->setValue(0);
+    }
     if (!active || i < 0 || i >= rows.size()) {
       detailTitle.clear();
       detailInfo.clear();
@@ -890,8 +1520,11 @@ class Window final : public QWidget {
       revealed.hide();
     }
     loginFields->setVisible(login);
-    const bool supplemental=(r.kind==3||r.kind==4)&&!r.conflict&&tabs.currentIndex()==0;
-    detailInfo.setVisible(!login&&!supplemental);
+    const bool supplemental=(r.kind==3||r.kind==4)&&!r.conflict&&!inTrash;
+    // Never paint the generic type label between selection and field delivery.
+    const bool inlineDetails=!r.conflict && !inTrash && (r.kind==2 || r.kind>=6);
+    detailInfo.setVisible(!login && !supplemental && (!inlineDetails ||
+        (same && (r.kind==2 || !portablePanel->layout()->count()))));
     updateSupplemental(r.kind,!r.conflict,!busy&&!recovering()&&!failed&&!stop);
     if (login) {
       loginUser.setText(r.username);
@@ -902,14 +1535,25 @@ class Window final : public QWidget {
       info += "\n\nUsername: " + r.username + "\nWebsite: " + r.origin + "\nPassword: ••••••••";
     if (r.kind == 5) info = r.username + "\n" + r.origin;
     if (r.conflict) info += "\nConflicting revisions — editing disabled";
-    detailInfo.setText(info);
+    if (!same || r.kind!=2) detailInfo.setText(info);
+    if (!same && (inlineDetails || (eligible && r.kind==1 && r.hasNotes))) {
+      if (!staged && r.kind==6) showPortableDetails({},r.ref,&r);
+      pendingDetail=busy || editor;
+      if (!pendingDetail && selectedRef(r.ref)) readSelected(ReadIntent::View);
+    }
   }
-  void clearRows() {
+  void clearRows(bool keepLogin=false,bool replacing=false) {
     restoreSelection = {};
-    tree.clear();
+    pendingDetail=false;
+    ++selectionEpoch;
+    if (rowMenu) rowMenu->close();
+    if (!keepLogin) clearPortableDetails();
+    QSignalBlocker block(&tree);
+    if (!replacing) tree.clear();
     for (auto &r : rows)
       for (auto *v : {&r.title, &r.username, &r.origin}) wipeText(*v);
     rows.clear();
+    visibleItems=0;
     detailTitle.clear();
     detailInfo.clear();
     loginUser.clear(); loginSite.clear();
@@ -939,7 +1583,14 @@ class Window final : public QWidget {
       return;
     }
     if (rows.at(i).kind == 5) {
-      if (next == ReadIntent::View) { codeIntentEpoch=revealEpoch; request(MYPASS_TOTP_CODE,reference(rows.at(i).ref)); }
+      if (next == ReadIntent::Edit && isActiveWindow()) {
+        codeIntentEpoch=revealEpoch;
+        request(MYPASS_TOTP_OPTIONS,reference(rows.at(i).ref));
+      } else if (next == ReadIntent::View) { codeIntentEpoch=revealEpoch; request(MYPASS_TOTP_CODE,reference(rows.at(i).ref)); }
+      return;
+    }
+    if (next==ReadIntent::View && kind==1) {
+      if (rows.at(i).hasNotes) request(MYPASS_LOGIN_NOTES,reference(rows.at(i).ref));
       return;
     }
     request(MYPASS_READ_LOCAL, reference(rows.at(i).ref));
@@ -953,18 +1604,26 @@ class Window final : public QWidget {
     const auto requestBytes=passkeyRequest->coreJson();
     QJsonParseError err;const auto doc=QJsonDocument::fromJson(bytes,&err);const auto rows=doc.array();
     if(err.error!=QJsonParseError::NoError||!doc.isArray()||rows.size()>256){finishPasskey(nullptr);return;}
-    if(rows.isEmpty()){finishPasskey(nullptr,true);return;}
+    const bool create=passkeyRequest->create;
+    if(rows.isEmpty()&&!create){finishPasskey(nullptr,true);return;}
     QDialog dialog(this);setVaultEditor(&dialog);passkeyDialog=&dialog;
-    dialog.setWindowTitle("Use a passkey");dialog.setObjectName("portablePasskeyChooser");
+    dialog.setWindowTitle(create?"Create a passkey":"Use a passkey");
+    dialog.setObjectName(create?"portablePasskeyCreate":"portablePasskeyChooser");
     QVBoxLayout layout(&dialog);
     auto origin=new QLabel(passkeyRequest->origin,&dialog);origin->setTextFormat(Qt::PlainText);layout.addWidget(origin);
-    QListWidget choices;smallthingz::compact(choices);layout.addWidget(&choices);
+    QListWidget choices;smallthingz::compact(choices);
+    if(create){
+      auto target=new QLabel("Save a passkey in My Pass for "+passkeyRequest->rpId,&dialog);
+      target->setTextFormat(Qt::PlainText);target->setWordWrap(true);layout.addWidget(target);
+      choices.addItem(passkeyRequest->username);
+    }
+    layout.addWidget(&choices);
     bool valid=true;
     for(const auto &value:rows){
       const auto row=value.toObject();
       const auto item=passkeyBase64(row["itemId"].toString(),16,16),revision=passkeyBase64(row["revisionId"].toString(),16,16);
-      const auto credential=passkeyBase64(row["credentialId"].toString(),1,1023),handle=passkeyBase64(row["userHandle"].toString(),1,64);
-      if(row.size()!=8||!item||!revision||!credential||!handle||row["rpId"]!=passkeyRequest->rpId||
+      const auto credential=passkeyBase64(row["credentialId"].toString(),1,1023);
+      if(row.size()!=8||!item||!revision||!credential||!passkeyRequest->validHandle(row)||row["rpId"]!=passkeyRequest->rpId||
          !row["reprompt"].isBool()){valid=false;break;}
       QString label=row["username"].toString();
       if(label.isEmpty())label=row["displayName"].toString();
@@ -979,7 +1638,7 @@ class Window final : public QWidget {
     verify.setPlaceholderText("MyPass password");verify.setAccessibleName("Verify MyPass password");
     layout.addWidget(&verify);
     QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
-    buttons.button(QDialogButtonBox::Ok)->setText("Use passkey");
+    buttons.button(QDialogButtonBox::Ok)->setText(create?"Create passkey":"Use passkey");
     auto browser=buttons.addButton("Use browser",QDialogButtonBox::ActionRole);
     bool browserFallback=false;connect(browser,&QPushButton::clicked,&dialog,[&]{browserFallback=true;dialog.reject();});
     layout.addWidget(&buttons);
@@ -1003,15 +1662,19 @@ class Window final : public QWidget {
 #endif
     if(browserFallback){finishPasskey(nullptr,true);return;}
     if(!accepted||!choice||!passkeyRequest||!passkeyReply||passkeyRequest->id!=requestId||
-       ref.size()!=32||credential.isEmpty()||credential.size()>1023||
+       (!create&&(ref.size()!=32||credential.isEmpty()||credential.size()>1023))||
        localPassword.bytes.isEmpty()||localPassword.bytes.size()>1024||!active||stop){
       finishPasskey(nullptr);return;
     }
     Buffer body;body.bytes.resize(4);qToLittleEndian<quint32>(quint32(requestBytes.size()),body.bytes.data());
-    body.bytes.append(requestBytes);body.bytes.append(ref);
-    char len[2];qToLittleEndian<quint16>(quint16(credential.size()),len);body.bytes.append(len,2);
-    body.bytes.append(credential);body.bytes.append(localPassword.bytes);
-    request(MYPASS_DESKTOP_PASSKEY_ASSERT,std::move(body.bytes));
+    body.bytes.append(requestBytes);
+    if(!create){
+      body.bytes.append(ref);
+      char len[2];qToLittleEndian<quint16>(quint16(credential.size()),len);body.bytes.append(len,2);
+      body.bytes.append(credential);
+    }else cancelRegistration=false;
+    body.bytes.append(localPassword.bytes);
+    request(create?MYPASS_DESKTOP_PASSKEY_CREATE:MYPASS_DESKTOP_PASSKEY_ASSERT,std::move(body.bytes));
   }
   void chooseNativeFill(const QByteArray &bytes){
 #ifdef MYPASS_TEST_HARNESS
@@ -1058,8 +1721,10 @@ class Window final : public QWidget {
     request(MYPASS_DESKTOP_FILL_SELECTED,std::move(body.bytes));
   }
   bool portableReauth(QByteArray &proof) {
-    if(!portableDialog)return false;
-    QDialog prompt(portableDialog);
+    QDialog prompt(this);
+    setVaultEditor(&prompt);
+    QShortcut lockPrompt(QKeySequence("Ctrl+L"),&prompt);
+    connect(&lockPrompt,&QShortcut::activated,this,[this]{seal();});
     prompt.setWindowTitle("Verify password");
     QVBoxLayout layout(&prompt);
     SecretLineEdit input{QString()};input.setEchoMode(QLineEdit::Password);
@@ -1072,76 +1737,376 @@ class Window final : public QWidget {
     connect(qApp,&QGuiApplication::applicationStateChanged,&prompt,[&](Qt::ApplicationState x){if(x!=Qt::ApplicationActive)prompt.reject();});
     input.setFocus();
     const bool accepted=prompt.exec()==QDialog::Accepted;
+    setVaultEditor(draft);
     auto text=input.text();input.clear();
     if(accepted&&!text.isEmpty())proof=text.toUtf8();
     wipeText(text);return accepted&&!proof.isEmpty()&&proof.size()<=1024;
   }
-  void editPortableSelected(const QByteArray &bytes,Ref expected) {
-    if(!portableDialog||!portableDialog->isActiveWindow()||!selectedRef(expected)||
-       portableRef.id!=expected.id||portableRef.revision!=expected.revision||portableEditSelector.isEmpty())return;
-    const auto selector=std::exchange(portableEditSelector,QJsonObject{});
-    const auto body=QJsonDocument::fromJson(bytes).object(),v=body.value("view").toObject();
-    const auto encoded=body.value("grant").toString().toLatin1();
-    auto grant=QByteArray::fromBase64(encoded,QByteArray::Base64UrlEncoding|QByteArray::AbortOnBase64DecodingErrors);
-    if(body.size()!=2||v.size()!=9||grant.size()!=16||
-       grant.toBase64(QByteArray::Base64UrlEncoding|QByteArray::OmitTrailingEquals)!=encoded||
-       !v.value("label").isString()||!v.value("present").isBool()||!v.value("concealed").isBool())return;
-    const auto type=selector.value("type").toString();
-    const bool website=type=="website",custom=type=="custom",flag=type=="favorite";
-    const bool present=v.value("present").toBool(),concealed=v.value("concealed").toBool();
-    QDialog editor(portableDialog);editor.setWindowTitle(v.value("label").toString());
-    auto layout=new QFormLayout(&editor);
-    SecretLineEdit value{QString()};value.setEchoMode(concealed?QLineEdit::Password:QLineEdit::Normal);
-    QTextEdit multiline;multiline.setAcceptRichText(false);
-    const bool notes=type=="field"&&selector.value("kind").toInt()==1;
-    const auto initial=v.value("value").toString();
-    if(notes){multiline.setPlainText(initial);layout->addRow("Notes",&multiline);}
-    else if(!flag){value.setText(initial);layout->addRow("Value",&value);}
-    QCheckBox favorite("Favorite"),remove(custom||website?"Remove this field":"Clear this value"),keep("Keep current protected value");
-    if(flag){favorite.setChecked(v.value("flag").toBool());layout->addRow(&favorite);}
-    if(present&&type!="title"&&!flag)layout->addRow(&remove);
-    if(custom&&present&&concealed){keep.setChecked(true);layout->addRow(&keep);}
-    QLineEdit name;QComboBox mode,kind;
-    if(custom){name.setText(v.value("name").toString());kind.addItems({"Text","Hidden","Boolean"});
-      kind.setCurrentIndex(v.value("field_type").toInt(0));layout->addRow("Name",&name);layout->addRow("Type",&kind);}
-    if(website){mode.addItems({"Account default","Domain","Host","Starts with","Exact","Regular expression","Never"});
-      mode.setCurrentIndex(v.value("match_mode").isNull()?0:v.value("match_mode").toInt()+1);
-      if(v.value("default_match").isNull()&&mode.currentIndex()==0)mode.setCurrentIndex(4);
-      layout->addRow("Match",&mode);}
-    QDialogButtonBox buttons(QDialogButtonBox::Save|QDialogButtonBox::Cancel);
-    layout->addRow(&buttons);
-    auto refresh=[&]{const bool clear=remove.isChecked(),retaining=keep.isChecked()&&custom&&present&&concealed;
-      value.setEnabled(!clear&&!retaining);multiline.setEnabled(!clear);name.setEnabled(!clear);kind.setEnabled(!clear);mode.setEnabled(!clear);
-      buttons.button(QDialogButtonBox::Save)->setEnabled(flag||clear||retaining||!concealed||!value.text().isEmpty());};
-    connect(&remove,&QCheckBox::toggled,&editor,[&]{refresh();});connect(&keep,&QCheckBox::toggled,&editor,[&]{refresh();});
-    connect(&value,&QLineEdit::textChanged,&editor,[&]{refresh();});
-    connect(&buttons,&QDialogButtonBox::accepted,&editor,&QDialog::accept);
-    connect(&buttons,&QDialogButtonBox::rejected,&editor,&QDialog::reject);
-    connect(qApp,&QGuiApplication::applicationStateChanged,&editor,[&](Qt::ApplicationState state){if(state!=Qt::ApplicationActive)editor.reject();});
-    refresh();
-    const bool accepted=editor.exec()==QDialog::Accepted;
-    auto text=notes?multiline.toPlainText():value.text();multiline.clear();value.clear();
-    auto fieldName=name.text();name.clear();
-    if(!accepted||!portableDialog||!selectedRef(expected)||QApplication::activeModalWidget()!=portableDialog){wipeText(text);wipeText(fieldName);wipe(grant);return;}
-    QJsonObject change=selector;
-    if(flag)change["value"]=favorite.isChecked();
-    else if(website){
-      change["uri"]=remove.isChecked()?QJsonValue(QJsonValue::Null):QJsonValue(text);
-      change["match_mode"]=remove.isChecked()||mode.currentIndex()==0?QJsonValue(QJsonValue::Null):QJsonValue(mode.currentIndex()-1);
-    }else if(custom){
-      const bool clear=remove.isChecked(),retaining=keep.isChecked()&&present&&concealed&&!clear;
-      change["remove"]=clear;change["preserve_value"]=retaining;
-      change["name"]=clear?QJsonValue(QJsonValue::Null):QJsonValue(fieldName);
-      change["field_type"]=clear?QJsonValue(QJsonValue::Null):QJsonValue(kind.currentIndex());
-      change["value"]=clear||retaining?QJsonValue(QJsonValue::Null):QJsonValue(text);
-    }else change["value"]=remove.isChecked()?QJsonValue(QJsonValue::Null):QJsonValue(text);
-    Buffer payload;payload.bytes=reference(expected);payload.bytes.append(grant);
-    payload.bytes.append(QJsonDocument(change).toJson(QJsonDocument::Compact));
-    change={};wipeText(text);wipeText(fieldName);wipe(grant);
-    request(MYPASS_PORTABLE_EDIT_COMMIT,std::move(payload.bytes));portableDialog->accept();
+  void closePortableEditor() {
+    if(!draft)return;
+    auto form=std::exchange(draft,nullptr);
+    if(editor==form)setVaultEditor(nullptr);
+    detailStack->removeWidget(form);
+    form->clear();form->hide();form->deleteLater();
+  }
+  void submitPortable() {
+    if(!draft||!selectedRef(draft->ref)||draft->grant.bytes.size()!=16||draft->pending.bytes.isEmpty())return;
+    Buffer payload;payload.bytes=reference(draft->ref);
+    payload.bytes.append(draft->grant.bytes).append(draft->pending.bytes);
+    wipe(draft->grant.bytes);wipe(draft->pending.bytes);
+    request(MYPASS_PORTABLE_EDIT_BATCH,std::move(payload.bytes));
+  }
+  void savePortable() {
+    if(!draft||editor!=draft||!isActiveWindow()||!selectedRef(draft->ref))return;
+    auto form=draft;
+    form->warn({});
+    QJsonArray changes;bool sensitive=false;
+    if(!form->changes(changes,sensitive))return;
+    if(changes.isEmpty()){closePortableEditor();controls();return;}
+    Buffer encoded;encoded.bytes=QJsonDocument(changes).toJson(QJsonDocument::Compact);
+    changes={};
+    if(encoded.bytes.size()>MYPASS_LOCAL_MAX_REQUEST-59-48){form->warn("The changes are too large to save.");return;}
+    if(sensitive){
+      QMessageBox prompt(QMessageBox::Question,"Save changes","Replace protected values or remove the selected fields?",
+                         QMessageBox::Yes|QMessageBox::No,this);
+      prompt.setDefaultButton(QMessageBox::No);setVaultEditor(&prompt);
+      QShortcut lockPrompt(QKeySequence("Ctrl+L"),&prompt);
+      connect(&lockPrompt,&QShortcut::activated,this,[this]{seal();});
+      const bool confirmed=prompt.exec()==QMessageBox::Yes;
+      setVaultEditor(draft);
+      if(!confirmed||draft!=form||!selectedRef(form->ref))return;
+    }
+    if(form->reprompt&&!form->expires.hasExpired()&&!form->grant.bytes.isEmpty()){
+      form->pending=std::move(encoded);submitPortable();return;
+    }
+    Buffer proof;
+    if(form->reprompt&&!portableReauth(proof.bytes))return;
+    if(form!=draft||!selectedRef(form->ref))return;
+    form->pending=std::move(encoded);
+    auto body=reference(form->ref);body.append(proof.bytes);
+    request(MYPASS_PORTABLE_EDIT_FORM,std::move(body));
+  }
+  void portableEditError(const QString &text) {
+#ifdef MYPASS_TEST_HARNESS
+    std::fprintf(stderr,"Portable inline editor rejected: active=%d selected=%d draft=%d reason=%s\n",
+                 int(isActiveWindow()),int(draft&&selectedRef(draft->ref)),int(draft!=nullptr),qPrintable(text));
+#endif
+    if(draft&&draft->inputs.isEmpty())closePortableEditor();
+    if(draft){
+      wipe(draft->grant.bytes);wipe(draft->pending.bytes);
+      draft->warn(text);
+    }else status.setText(text);
+    controls();
+  }
+  void receivePortableForm(const QByteArray &bytes,Ref expected) {
+    if(!draft||!selectedRef(expected)||reference(expected)!=reference(draft->ref)||!isActiveWindow()){
+      portableEditError("Return to the entry and try again.");return;
+    }
+    const auto data=QJsonDocument::fromJson(bytes).object();
+    const auto token=passkeyBase64(data.value("grant").toString(),16,16);
+    const auto fields=data.value("editors").toArray();
+    if(!token||fields.isEmpty()||fields.size()>4096){
+      portableEditError("Could not open this entry for editing.");return;
+    }
+    draft->grant.bytes=*token;draft->expires=QDeadlineTimer(115000);
+    if(!draft->pending.bytes.isEmpty()){submitPortable();return;}
+    if(!draft->populate(fields)){
+      closePortableEditor();portableEditError("Could not read the editable fields.");return;
+    }
+    detailStack->addWidget(draft);
+    connect(draft->buttons,&QDialogButtonBox::accepted,this,[this]{savePortable();});
+    connect(draft->buttons,&QDialogButtonBox::rejected,this,[this]{
+      if(!draft||busy)return;
+      closePortableEditor();controls();
+    });
+    controls();
+    if(auto title=draft->findChild<QLineEdit*>("portableTitle"))title->setFocus();
+#ifdef MYPASS_TEST_HARNESS
+    std::fprintf(stderr,"Portable inline editor opened: visible=%d selected=%d\n",int(draft->isVisible()),int(detailStack->currentWidget()==draft));
+#endif
+  }
+  static constexpr int maxAttachment=1024*1024;
+  QWidget *attachments=nullptr;
+  QVBoxLayout *attachmentRows=nullptr;
+  QString savePath;
+  qint64 saveSize=-1;
+  static bool attachmentName(const QString &name) {
+    if (name.trimmed().isEmpty() || name=="." || name==".." || name.toUtf8().size()>255 ||
+        name.contains('/') || name.contains('\\')) return false;
+    for (auto ch:name) if (ch.category()==QChar::Other_Control) return false;
+    return true;
+  }
+  void clearAttachments() {
+    wipeText(savePath);saveSize=-1;
+    attachments->hide();
+    while (auto *item=attachmentRows->takeAt(0)) {
+      auto *row=item->widget();
+      for (auto *label:row->findChildren<QLabel*>()) label->clear();
+      row->hide();row->deleteLater();delete item;
+    }
+  }
+  void chooseAttachment(Ref expected,const QByteArray &id={},const QString &name={},int size=0) {
+    if (editor || !selectedRef(expected) || !attachments->isVisible()) return;
+    const auto owner=generation;
+    const bool save=!id.isEmpty();
+    hideReveal();
+    QFileDialog picker(this,save?"Save attachment as":"Attach file (up to 1 MiB)");
+    picker.setAcceptMode(save?QFileDialog::AcceptSave:QFileDialog::AcceptOpen);
+    picker.setFileMode(save?QFileDialog::AnyFile:QFileDialog::ExistingFile);
+    picker.setSupportedSchemes({"file"});
+    if (save) picker.selectFile(name);
+    else picker.setNameFilters({"All files (*)","Photos (*.jpg *.jpeg *.png *.webp *.heic *.avif)"});
+    QShortcut lockPicker(QKeySequence("Ctrl+L"),&picker);
+    connect(&lockPicker,&QShortcut::activated,this,[this]{seal();});
+    setVaultEditor(&picker);
+    const bool accepted=picker.exec()==QDialog::Accepted;
+    setVaultEditor(nullptr);
+    if (!accepted || owner!=generation || !selectedRef(expected) || picker.selectedFiles().size()!=1) return;
+    const auto file=picker.selectedFiles().first();
+    const QFileInfo info(file);
+    if (!info.isAbsolute() || info.isSymLink() || !attachmentName(info.fileName())) {
+      status.setText("Choose a local file with a valid name.");return;
+    }
+    if (save) {
+      const auto dest=info.dir().canonicalPath();
+      const auto vault=QFileInfo(QFile::decodeName(path)).dir().canonicalPath();
+      if (dest.isEmpty() || (!vault.isEmpty() && (dest==vault || dest.startsWith(vault+"/")))) {
+        status.setText("Choose a folder outside the vault.");return;
+      }
+      savePath=file;saveSize=size;
+      request(MYPASS_READ_ATTACHMENT,reference(expected)+id);
+      return;
+    }
+    local::Fd fd(::open(QFile::encodeName(file).constData(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
+    struct stat st{};
+    QFile input;
+    if (fd.get()<0 || fstat(fd.get(),&st) || !S_ISREG(st.st_mode) ||
+        !input.open(fd.get(),QIODevice::ReadOnly,QFileDevice::DontCloseHandle)) {
+      status.setText("Could not open that file.");return;
+    }
+    if (st.st_size>maxAttachment) {status.setText("Choose a file no larger than 1 MiB.");return;}
+    Buffer raw,encoded,payload;
+    raw.bytes=input.read(maxAttachment+1);
+    if (input.error()!=QFileDevice::NoError || raw.bytes.size()!=st.st_size) {
+      status.setText("Could not read the complete file. Try again.");return;
+    }
+    encoded.bytes=raw.bytes.toBase64();
+    payload.bytes=reference(expected);
+    auto header=QJsonDocument(QJsonObject{{"name",info.fileName()}}).toJson(QJsonDocument::Compact);
+    header.chop(1);
+    payload.bytes.reserve(32+header.size()+encoded.bytes.size()+12);
+    payload.bytes.append(header).append(",\"data\":\"").append(encoded.bytes).append("\"}");
+    request(MYPASS_ATTACH,std::move(payload.bytes));
+  }
+  void showAttachments(const QByteArray &bytes,Ref expected) {
+    clearAttachments();
+    const auto doc=QJsonDocument::fromJson(bytes);
+    if (!doc.isArray()) {status.setText("Could not list attachments.");return;}
+    for (const auto &entry:doc.array()) {
+      const auto obj=entry.toObject();
+      const auto name=obj.value("name").toString();
+      const int size=obj.value("size").toInt(-1);
+      const auto text=obj.value("id").toString().toLatin1();
+      const auto id=QByteArray::fromHex(text);
+      if (obj.size()!=3 || !attachmentName(name) || size<0 || size>maxAttachment ||
+          id.size()!=32 || id.toHex()!=text) {
+        clearAttachments(); status.setText("Invalid attachment list.");return;
+      }
+      auto *panel=new smallthingz::Panel(smallthingz::Surface::Content);
+      auto *row=panel->box();row->setDirection(QBoxLayout::LeftToRight);
+      row->setContentsMargins(12,8,8,8);
+      auto *label=new QLabel;label->setTextFormat(Qt::PlainText);
+      label->setWordWrap(true);label->setMinimumWidth(0);
+      label->setText(name+"\n"+QLocale().formattedDataSize(size));
+      auto *save=new smallthingz::IconButton("Save as…","document-save-as",QStyle::SP_DialogSaveButton);
+      save->setObjectName("saveAttachment");
+      row->addWidget(label,1);row->addWidget(save);
+      attachmentRows->addWidget(panel);
+      connect(save,&QToolButton::clicked,this,[this,expected,id,name,size]{chooseAttachment(expected,id,name,size);});
+    }
+    attachments->show();
+  }
+  void saveAttachment(Answer &a) {
+    const auto destination=std::exchange(savePath,QString{});
+    const auto size=std::exchange(saveSize,qint64(-1));
+    if (!selectedRef({a.readItem,a.readRevision}) || destination.isEmpty() || !isVisible() ||
+        size!=a.payload.bytes.size() || size>maxAttachment || QFileInfo(destination).isSymLink()) {
+      status.setText("Attachment was not saved.");return;
+    }
+    QSaveFile file(destination);
+    if (!file.open(QIODevice::WriteOnly) ||
+        !file.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner) ||
+        file.write(a.payload.bytes)!=size || stop || mypass_local_v2_now_ms()>=a.deadline || !file.commit()) {
+      status.setText("Could not save the attachment.");return;
+    }
+    status.setText("Attachment saved.");
+  }
+  // A summary has at most one card per kind. These pointers refer only to
+  // inert cards owned by portablePanel, never to fields from an earlier view.
+  struct StagedCard {
+    smallthingz::Panel *card=nullptr;
+    QLabel *name=nullptr, *value=nullptr;
+  };
+  Ref stagedRef{};
+  QHash<int,StagedCard> stagedCards;
+  void discardPortableCard(QLayoutItem *item) {
+    if (auto *widget=item->widget()) {
+      // A verification dialog may still be unwinding a button callback.
+      widget->hide();
+      for (auto *button:widget->findChildren<QPushButton*>())
+        QObject::disconnect(button,nullptr,this,nullptr);
+      for (auto *label:widget->findChildren<QLabel*>()) {
+        auto old=label->text(); label->clear(); wipeText(old);
+      }
+      widget->deleteLater();
+    }
+    delete item;
+  }
+  void clearPortableDetails() {
+    stagedCards.clear(); stagedRef={};
+    auto oldNotes=loginNotes.text(); loginNotes.clear(); loginNotes.hide(); wipeText(oldNotes);
+    barcode.clear(); barcode.hide();
+    clearAttachments();
+    if (!portablePanel) return;
+    portablePanel->hide();
+    inlineRef={};
+    while (auto *item=portablePanel->layout()->takeAt(0)) discardPortableCard(item);
+  }
+  void accessPortable(Ref expected,QPointer<QLabel> label,int kind,int pos,bool reprompt,bool clipboard) {
+    if (!label || !isActiveWindow() || editor || !selectedRef(expected)) return;
+    if (!clipboard && portableValue==label) { hideReveal(); return; }
+    hideReveal();
+    const auto epoch=generation;
+    Buffer proof;
+    if (reprompt && !portableReauth(proof.bytes)) return;
+    if (!label || !label->isVisible() || generation!=epoch || !selectedRef(expected) || QApplication::activeModalWidget() ||
+        inlineRef.id!=expected.id || inlineRef.revision!=expected.revision) return;
+    portableValue=label;
+    portableEpoch=revealEpoch; portableKind=quint8(kind); portableIndex=quint16(pos); portableCopy=clipboard;
+    auto body=reference(expected);
+    if (kind!=8) {
+      body.append(char(kind));
+      char indexBytes[2]; qToLittleEndian<quint16>(quint16(pos),indexBytes); body.append(indexBytes,2);
+    }
+    body.append(proof.bytes);
+    request(kind==8 ? MYPASS_PORTABLE_TOTP : MYPASS_PORTABLE_FIELD,std::move(body));
+  }
+  void showPortableDetails(const QJsonObject &object,Ref expected,const Row *summary=nullptr) {
+    auto *layout=static_cast<QVBoxLayout*>(portablePanel->layout());
+    if (summary) {
+      if (layout->count()) clearPortableDetails();
+      stagedRef=expected;
+    } else {
+      if (!selectedRef(expected)) return;
+      if (stagedRef.id!=expected.id || stagedRef.revision!=expected.revision)
+        clearPortableDetails();
+    }
+    const bool reprompt=object.value("reprompt").toBool();
+    int placed=0;
+    auto field=[&](const QString &caption,const QString &text,int kind=0,int pos=0,bool maskedField=false) {
+      // Only the first website can reuse the summary. Its final URL index
+      // and every action come exclusively from this revision's preview.
+      auto slot=summary ? StagedCard{} : stagedCards.take(kind);
+      if (!slot.card) {
+        slot.card=new smallthingz::Panel(smallthingz::Surface::Content);
+        auto *row=slot.card->box();
+        row->setDirection(QBoxLayout::LeftToRight);
+        row->setContentsMargins(12,10,8,10); row->setSpacing(4);
+        auto *pair=new QVBoxLayout; pair->setSpacing(3);
+        slot.name=new QLabel;
+        slot.value=new QLabel;
+        for (auto *label:{slot.name,slot.value}) {
+          label->setTextFormat(Qt::PlainText);
+          label->setWordWrap(true);
+          label->setTextInteractionFlags(Qt::NoTextInteraction);
+          label->setMinimumWidth(0);
+          label->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+          pair->addWidget(label);
+        }
+        auto small=font();small.setPointSizeF(qMax(8.,font().pointSizeF()-1));slot.name->setFont(small);
+        auto emphasis=font();emphasis.setBold(kind!=1);slot.value->setFont(emphasis);
+        row->addLayout(pair,1);
+        layout->insertWidget(placed,slot.card);
+      } else {
+        auto *row=slot.card->box();
+        delete row->takeAt(row->count()-1); // summary's action spacer
+        if (layout->itemAt(placed)->widget()!=slot.card) {
+          layout->removeWidget(slot.card);
+          layout->insertWidget(placed,slot.card);
+        }
+      }
+      ++placed;
+      auto *row=slot.card->box();
+      auto *value=slot.value;
+      slot.name->setText(caption);
+      value->setAccessibleName(caption);
+      if (!summary) value->setObjectName(QString("portableValue_%1_%2").arg(kind).arg(pos));
+      value->setText(maskedField ? QStringLiteral("••••••••") : text);
+      if (summary) {
+        row->addSpacing(maskedField?68:34);
+        stagedCards.insert(kind,slot);
+        return;
+      }
+      if (kind<=0) return;
+      for (const bool clipboard:{false,true}) {
+        if (!clipboard && !maskedField) continue;
+        auto *button=new QPushButton;
+        symbol(*button,clipboard?"edit-copy":"view-reveal",(clipboard?"Copy ":"Reveal ")+caption);
+        button->setFixedSize(30,30);row->addWidget(button);
+        connect(button,&QPushButton::clicked,this,[this,expected,value,button,kind,pos,reprompt,clipboard,maskedField]{
+          if (!button->isVisible() || !selectedRef(expected) || !isActiveWindow() ||
+              inlineRef.id!=expected.id || inlineRef.revision!=expected.revision) return;
+          if (maskedField) accessPortable(expected,value,kind,pos,reprompt,clipboard);
+          else { ClipboardLease::instance().publish(value->text()); copied(*button); }
+        });
+      }
+    };
+    // Use only the already authorized row metadata until the exact-revision
+    // preview arrives. These cards have no callbacks or previous entry data.
+    if (summary) {
+      if (!summary->username.isEmpty()) field("Username",summary->username,2);
+      if (summary->hasPassword) field("Password",{},3,0,true);
+      if (summary->hasTotp) field("One-time code",{},8,0,true);
+      if (!summary->origin.isEmpty()) field("Website",summary->origin,4);
+      if (summary->hasPasskey) field("Passkey","Saved on this login",-1);
+      portablePanel->setVisible(layout->count()>0);
+      return;
+    }
+    const auto fields=object.value("fields").toArray();
+    auto section=[&](int kind) {
+      for (const auto &item:fields) {
+        const auto f=item.toObject();
+        if (f.value("kind").toInt()!=kind) continue;
+        const int pos=f.value("index").toInt();
+        const auto value=f.value("value");
+        const bool hidden=reprompt || kind==3 || kind==6 || f.value("concealed").toBool() || !value.isString();
+        auto caption=f.value("label").toString();
+        if (kind==6 && caption!="Previous password") caption="Previous password · "+caption;
+        field(caption,hidden?QString():value.toString(),kind,pos,hidden);
+        if (kind==1 && !hidden) displayBarcode(value.toString());
+      }
+    };
+    section(2); section(3);
+    if (object.value("totp").toBool()) field("One-time code",{},8,0,true);
+    else if (object.value("totp_present").toBool()) field("Authenticator","Unsupported format");
+    section(4); section(7); section(5); section(1);
+    int keyIndex=0;
+    for (const auto &entry:object.value("passkeys").toArray()) {
+      field("Passkey",passkeyCaption(entry.toObject(),reprompt),-1,keyIndex++);
+    }
+    const auto folder=object.value("folder").toString();
+    if (!folder.isEmpty()) field("Folder",folder);
+    section(6);
+    // A missing or unsupported field must not leave its summary on screen.
+    stagedCards.clear(); stagedRef={};
+    while (layout->count()>placed) discardPortableCard(layout->takeAt(placed));
+    inlineRef=expected;
+    detailInfo.setVisible(!layout->count());
+    portablePanel->setVisible(layout->count()>0);
+    if (!reprompt && rows.at(index()).kind==7) request(MYPASS_ATTACHMENTS,reference(expected));
   }
   void openPortable(const QByteArray &bytes,Ref expected) {
-    if(!selectedRef(expected)||!isActiveWindow())return;
+    if(!selectedRef(expected))return;
     QJsonParseError error;const auto doc=QJsonDocument::fromJson(bytes,&error);
     const auto object=doc.object();
     const auto fields=object.value("fields").toArray(),keys=object.value("passkeys").toArray();
@@ -1149,97 +2114,33 @@ class Window final : public QWidget {
        !object.value("category").isString()||!object.value("reprompt").isBool()||
        !object.value("totp").isBool()||!object.value("totp_present").isBool()||!object.value("fields").isArray()||!object.value("passkeys").isArray()||
        fields.size()>4096||keys.size()>64)return;
-    const bool reprompt=object.value("reprompt").toBool();
-    QDialog dialog(this);setVaultEditor(&dialog);portableDialog=&dialog;portableRef=expected;
-    dialog.setWindowTitle(object.value("title").toString());
-    auto layout=new QVBoxLayout(&dialog);
-    auto info=new QLabel(object.value("folder").toString(),&dialog);info->setTextFormat(Qt::PlainText);
-    if(!info->text().isEmpty())layout->addWidget(info);else info->hide();
-    auto list=new QTreeWidget(&dialog);list->setHeaderHidden(true);list->setRootIsDecorated(false);
-    list->setUniformRowHeights(true);smallthingz::compact(*list);
-    bool valid=true;
-    for(const auto &row:fields){
-      const auto f=row.toObject();const auto k=f.value("kind").toInt(-1),i=f.value("index").toInt(-1);
-      const auto label=f.value("label").toString();
-      if(f.size()!=4||k<1||k>7||i<0||i>65535||!f.value("label").isString()||
-         !f.value("concealed").isBool()||label.size()>8192){valid=false;break;}
-      auto item=new QTreeWidgetItem(list,{label});item->setData(0,Qt::UserRole,k);item->setData(0,Qt::UserRole+1,i);
+    for (const auto &row:fields) {
+      const auto f=row.toObject();
+      const auto k=f.value("kind").toInt(-1), i=f.value("index").toInt(-1);
+      const auto value=f.value("value");
+      if (f.size()!=(value.isUndefined()?4:5) || k<1 || k>7 || i<0 || i>65535 ||
+          !f.value("label").isString() || f.value("label").toString().size()>8192 ||
+          !f.value("concealed").isBool() || !(value.isUndefined()||value.isNull()||value.isString())) return;
     }
-    if(object.value("totp").toBool()){
-      auto item=new QTreeWidgetItem(list,{"One-time code"});item->setData(0,Qt::UserRole,8);item->setData(0,Qt::UserRole+1,0);
-    }else if(object.value("totp_present").toBool()){
-      auto item=new QTreeWidgetItem(list,{"Authenticator · unsupported format"});item->setDisabled(true);
-    }
-    for(const auto &row:keys){
+    for(const auto &row:keys) {
       const auto key=row.toObject();
-      if(key.size()!=3||!key.value("rp_id").isString()){valid=false;break;}
-      auto item=new QTreeWidgetItem(list,{"Passkey · "+key.value("rp_id").toString()});
-      item->setData(0,Qt::UserRole,0);item->setDisabled(true);
+      if(key.size()!=3||!key.value("rp_id").isString()) return;
     }
-    const auto editors=object.value("editors").toArray();
-    if(!object.value("editors").isArray()||editors.size()>4096)valid=false;
-    auto editChoice=new QComboBox(&dialog);
-    for(const auto &row:editors){const auto f=row.toObject(),selector=f.value("selector").toObject();
-      if(f.size()!=2||!f.value("label").isString()||selector.isEmpty()||!selector.value("type").isString()){valid=false;break;}
-      QString label=f.value("label").toString();
-      if(selector.contains("index")&&(selector.value("type").toString()=="website"||selector.value("type").toString()=="custom"))
-        label+=QString(" · %1").arg(selector.value("index").toInt()+1);
-      editChoice->addItem(label,QVariant::fromValue(selector));}
-    if(!valid){portableDialog.clear();setVaultEditor(nullptr);return;}
-    layout->addWidget(list,1);
-    auto value=new QLabel("••••••••",&dialog);value->setTextFormat(Qt::PlainText);value->setWordWrap(true);
-    value->setTextInteractionFlags(Qt::NoTextInteraction);portableValue=value;layout->addWidget(value);
-    auto buttons=new QHBoxLayout;auto show=new QPushButton(&dialog),copyField=new QPushButton(&dialog);
-    symbol(*show,"view-visible","Reveal selected field");symbol(*copyField,"edit-copy","Copy selected field");
-    buttons->addStretch();buttons->addWidget(show);buttons->addWidget(copyField);layout->addLayout(buttons);
-    auto select=[&]{
-      hideReveal();auto item=list->currentItem();const bool enabled=item&&item->data(0,Qt::UserRole).toInt()>0;
-      show->setEnabled(enabled);copyField->setEnabled(enabled);
-    };
-    connect(list,&QTreeWidget::currentItemChanged,&dialog,[&](QTreeWidgetItem*,QTreeWidgetItem*){select();});
-    auto access=[&,expected](bool clipboard){
-      if(!dialog.isActiveWindow()||busy||!selectedRef(expected))return;
-      auto item=list->currentItem();if(!item)return;
-      const int k=item->data(0,Qt::UserRole).toInt(),i=item->data(0,Qt::UserRole+1).toInt();
-      if(k<1||k>8)return;
-      Buffer proof;
-      if(reprompt&&!portableReauth(proof.bytes))return;
-      if(!selectedRef(expected)||QApplication::activeModalWidget()!=&dialog)return;
-      hideReveal();portableEpoch=revealEpoch;portableKind=quint8(k);portableIndex=quint16(i);portableCopy=clipboard;
-      auto body=reference(expected);
-      if(k!=8){body.append(char(k));char indexBytes[2];qToLittleEndian<quint16>(quint16(i),indexBytes);body.append(indexBytes,2);}
-      body.append(proof.bytes);request(k==8?MYPASS_PORTABLE_TOTP:MYPASS_PORTABLE_FIELD,std::move(body));
-    };
-    connect(show,&QPushButton::clicked,&dialog,[&]{access(false);});
-    connect(copyField,&QPushButton::clicked,&dialog,[&]{access(true);});
-    auto edits=new QHBoxLayout;auto editField=new QPushButton(&dialog),undoField=new QPushButton(&dialog);
-    symbol(*editField,"document-edit","Edit selected field");symbol(*undoField,"edit-undo","Undo previous edit");
-    edits->addWidget(editChoice,1);edits->addWidget(editField);edits->addWidget(undoField);layout->addLayout(edits);
-    connect(editField,&QPushButton::clicked,&dialog,[&,expected]{
-      if(!dialog.isActiveWindow()||busy||!selectedRef(expected)||editChoice->currentIndex()<0)return;
-      Buffer proof;if(reprompt&&!portableReauth(proof.bytes))return;
-      if(!selectedRef(expected)||QApplication::activeModalWidget()!=&dialog)return;
-      portableEditSelector=editChoice->currentData().value<QJsonObject>();
-      const auto encoded=QJsonDocument(portableEditSelector).toJson(QJsonDocument::Compact);
-      if(encoded.isEmpty()||encoded.size()>256)return;
-      auto body=reference(expected);char size[2];qToLittleEndian<quint16>(quint16(encoded.size()),size);
-      body.append(size,2).append(encoded).append(proof.bytes);
-      request(MYPASS_PORTABLE_EDIT_PREPARE,std::move(body));
-    });
-    connect(undoField,&QPushButton::clicked,&dialog,[&,expected]{
-      if(!dialog.isActiveWindow()||busy||!selectedRef(expected))return;
-      if(QMessageBox::question(&dialog,"Undo edit","Restore the previous revision?")!=QMessageBox::Yes)return;
-      Buffer proof;if(reprompt&&!portableReauth(proof.bytes))return;
-      if(!selectedRef(expected)||QApplication::activeModalWidget()!=&dialog)return;
-      auto body=reference(expected);body.append(proof.bytes);request(MYPASS_PORTABLE_UNDO,std::move(body));dialog.accept();
-    });
-    connect(qApp,&QGuiApplication::applicationStateChanged,&dialog,[&](Qt::ApplicationState state){
-      if(state!=Qt::ApplicationActive){hideReveal();dialog.reject();}
-    });
-    QShortcut lockEditor(QKeySequence("Ctrl+L"),&dialog);connect(&lockEditor,&QShortcut::activated,this,[this]{seal();});
-    if(list->topLevelItemCount())list->setCurrentItem(list->topLevelItem(0));else select();
-    dialog.resize(460,360);dialog.exec();hideReveal();portableValue.clear();portableDialog.clear();portableRef={};portableEditSelector={};
-    setVaultEditor(nullptr);
+    if (intent==ReadIntent::View) { showPortableDetails(object,expected); return; }
+    if (intent!=ReadIntent::Edit || !isActiveWindow()) return;
+    const bool reprompt=object.value("reprompt").toBool();
+    Buffer proof;
+    const bool approved=!reprompt||portableReauth(proof.bytes);
+#ifdef MYPASS_TEST_HARNESS
+    std::fprintf(stderr,"Portable inline editor proof: approved=%d selected=%d editor=%d modal=%d\n",
+                 int(approved),int(selectedRef(expected)),int(bool(editor)),int(QApplication::activeModalWidget()!=nullptr));
+#endif
+    if(!approved||editor||!selectedRef(expected)||QApplication::activeModalWidget())return;
+    draft=new PortableEditor(expected,isBarcode(rows.at(index())),object);
+    draft->setParent(detailStack);draft->hide();
+    setVaultEditor(draft);
+    auto body=reference(expected);body.append(proof.bytes);
+    request(MYPASS_PORTABLE_EDIT_FORM,std::move(body));
   }
 
   void requestSupplemental(quint8 kind,quint8 field,bool clipboard) {
@@ -1251,9 +2152,12 @@ class Window final : public QWidget {
     auto body=reference(rows.at(i).ref);body.append(char(kind));body.append(char(field));
     request(MYPASS_SUPPLEMENTAL_FIELD,std::move(body));
   }
+  static bool nativeCode(const Row &row) {
+    return row.kind==5 || (row.kind==1 && row.hasTotp);
+  }
   void requestCode(bool clipboard) {
     const int i=index();
-    if (i<0 || i>=rows.size() || rows.at(i).kind!=5 ||
+    if (i<0 || i>=rows.size() || !nativeCode(rows.at(i)) ||
         !selectedRef(rows.at(i).ref) || !isActiveWindow()) return;
     hideReveal();
     intent=clipboard ? ReadIntent::Copy : ReadIntent::View;
@@ -1277,10 +2181,12 @@ class Window final : public QWidget {
     copied(copy);
   }
   void controls() {
-    const bool authenticated = active && !busy && !failed;
-    const bool ready = authenticated && !recovering();
+    const bool browse=active && !failed && !recovering() && !stop && !draft && !native;
+    if(native)native->setEnabled(!busy&&!stop);
+    if(draft)draft->setEnabled(!busy&&!stop);
+    const bool ready=browse && !busy;
     const bool gate = !active && !recoveryOnly && !unsafe;
-    const bool trash = tabs.currentIndex() == 1;
+    const bool trash = inTrash;
     const int i = index();
     const bool selected = i >= 0 && i < rows.size() && !rows.at(i).conflict;
     browserBar->setVisible(active && bool(browserReply));
@@ -1288,26 +2194,27 @@ class Window final : public QWidget {
     gatePanel.setVisible(gate);
     vaultPanel.setVisible(active);
     heading->setVisible(active || recoveryOnly);
-    tabs.setVisible(active);
-    kinds.setVisible(active);
     const bool empty = rows.isEmpty();
-    emptyMark->setVisible(empty);
-    emptyTitle->setVisible(empty);
-    emptyTitle->setText(trash ? "Trash is empty" : "Add your first item");
-    if (empty) emptyMark->setPixmap(glyph(trash?"edit-delete":"dialog-password").pixmap(42));
-    navigation->setEnabled(ready);
-    detailPane->setVisible(active && i>=0 && i<rows.size());
-    entries->setVisible(!empty);
-    search.setVisible(!empty);
-    addLogin.setVisible(!trash);
-    add.setVisible(!trash);
-    otherTypes->setVisible(!trash);
-    otherTypes->setEnabled(ready && !trash);
-    centerSpace->changeSize(0,0,QSizePolicy::Minimum,empty?QSizePolicy::Expanding:QSizePolicy::Fixed);
-    bottomSpace->changeSize(0,0,QSizePolicy::Minimum,empty?QSizePolicy::Expanding:QSizePolicy::Fixed);
-    creationRow->setStretch(0, empty ? 1 : 0);
-    creationRow->setStretch(creationRow->count()-1, empty ? 1 : 0);
-    creationRow->parentWidget()->layout()->invalidate();
+    const bool noItems=active && !visibleItems && trash==(kinds.currentIndex()==trashType);
+    if (noItems) {
+      emptyTitle->setText(!search.text().isEmpty() ? "No matching items" :
+          trash ? (empty ? "Trash is empty" : "No recent items in Trash") :
+          kinds.currentIndex()==archiveType ? "Archive is empty" :
+          empty && kinds.currentIndex()==0 ? "Use + to add your first item" : "No items in this folder");
+      emptyTitle->setGeometry(tree.viewport()->rect());
+    }
+    emptyTitle->setVisible(noItems);
+    navigation->setEnabled(browse);
+    findButton->setVisible(active && !empty);
+    findButton->setEnabled(browse);
+    groupButton->setVisible(active && !empty);
+    groupButton->setEnabled(ready && !reviewing());
+    reviewAction->setEnabled(ready && !trash && !reviewing() && !browserReply);
+    reviewLabel.setVisible(active && reviewing());
+    doneReview.setVisible(active && reviewing());
+    doneReview.setEnabled(ready);
+    newButton->setVisible(active && kinds.currentIndex()!=trashType);
+    newButton->setEnabled(ready && !trash);
     const bool unlock = created || requiresUnlock;
     gateTitle.setText(vaultName.text());
     progress.setVisible(gate && busy);
@@ -1320,6 +2227,8 @@ class Window final : public QWidget {
     settings->setEnabled(ready);
     sync->setChecked(!configuredLink.account.isEmpty());
     sync->setEnabled(ready && (configuredLink.state==LinkState::Unlinked || canUnlinkConfigured()));
+    depositLogin.setVisible(gate && unlock && directory && !recovering() && directory->hasDepositKey());
+    depositLogin.setEnabled(!busy && !failed && !stop);
     enter.setVisible(gate);
     enter.setEnabled(gate && !busy && !failed);
     password.setEnabled(gate && !busy && !failed);
@@ -1327,9 +2236,8 @@ class Window final : public QWidget {
 
     lock.setVisible(active || recoveryOnly);
     lock.setEnabled((active || recoveryOnly) && !stop.load());
-    tabs.setEnabled(ready);
-    tree.setEnabled(ready);
-    search.setEnabled(ready);
+    tree.setEnabled(browse);
+    search.setEnabled(browse);
     add.setEnabled(ready && !trash);
     addLogin.setEnabled(ready && !trash);
     addCard.setEnabled(ready && !trash);
@@ -1337,25 +2245,34 @@ class Window final : public QWidget {
     addTotp.setEnabled(ready && !trash);
     const auto kind = selected ? rows.at(i).kind : 0;
     edit.setEnabled(ready && !trash && selected && kind && kind!=5);
-    view.setEnabled(ready && !trash && selected && kind && kind!=5);
     reveal.setEnabled(ready && !trash && selected && kind == 1);
     copy.setEnabled(reveal.isEnabled());
-    const bool authenticator=selected && kind==5 && !trash;
-    for(auto *b:{&showCode,&copyCode,&replaceSeed}) {
+    const bool authenticator=selected && !trash && nativeCode(rows.at(i));
+    for(auto *b:{&showCode,&copyCode}) {
       b->setVisible(authenticator); b->setEnabled(ready&&authenticator);
     }
-    edit.setVisible(selected && !authenticator && !trash);
-    view.setVisible(selected && !authenticator && !trash && (kind==2||kind>=6));
+    codeCaption.setVisible(authenticator && kind==1);
+    replaceSeed.setVisible(authenticator && kind==5);
+    replaceSeed.setEnabled(ready && authenticator && kind==5);
+    edit.setVisible(selected && kind!=5 && !trash);
+    portablePanel->setEnabled(browse && !trash && selected);
+    attachments->setEnabled(ready && !trash && selected);
     updateSupplemental(kind,selected,ready);
     copyUser->setEnabled(ready && kind==1 && !trash && !rows.at(i).username.isEmpty());
     for(auto *b:{&reveal,&copy}) b->setVisible(selected && kind == 1 && !trash);
+    archiveItem.setVisible(selected && !trash);
+    archiveItem.setEnabled(ready && !trash && selected);
+    const bool archived=selected && rows.at(i).archived;
+    symbol(archiveItem,archived?"archive-extract":"archive-insert",archived?"Unarchive":"Archive");
     move.setVisible(selected);
-    kinds.setEnabled(ready);
+    kinds.setEnabled(browse);
     symbol(move,trash?"edit-undo":"edit-delete",trash?"Restore":"Move to Trash");
-    move.setEnabled(ready && selected);
+    move.setEnabled(browse && selected && (!movingOp || !inTrash) && !browserReply);
     resolve.setVisible(recoveryOnly && recovering());
     resolve.setEnabled(recoveryOnly && !busy && !failed && recovering());
     armPendingSync();
+    if (ready && !editor && (pendingDetail || movingOp || refreshAfterMove || inTrash!=(kinds.currentIndex()==trashType)))
+      QTimer::singleShot(0,this,[this]{continueActions();});
     if (switchState) switchState(canSwitch());
     if (createAfterLock && canSwitch()) {
       createAfterLock = false;
@@ -1363,41 +2280,108 @@ class Window final : public QWidget {
     }
   }
   void filter(Id restore = {}) {
+    visibleItems=0;
     QTreeWidgetItem *restoreItem = nullptr;
 
-    for (int i = 0; i < tree.topLevelItemCount(); ++i) {
-      auto *it = tree.topLevelItem(i);
+    const auto query=search.text();
+    const auto cutoff=recentTrash && recentTrash->isChecked() ?
+        quint64(QDateTime::currentSecsSinceEpoch()-30*86400) : quint64(0);
+    for (QTreeWidgetItemIterator iter(&tree,QTreeWidgetItemIterator::NoChildren); *iter; ++iter) {
+      auto *it=*iter;
       const auto &r = rows.at(it->data(0, Qt::UserRole).toInt());
-      const auto query = search.text();
       const bool match = r.title.contains(query, Qt::CaseInsensitive) ||
                          r.username.contains(query, Qt::CaseInsensitive) ||
                          r.origin.contains(query, Qt::CaseInsensitive) ||
                          (r.kind == 0 && kindName(0).contains(query, Qt::CaseInsensitive));
-      it->setHidden(!match || (kinds.currentIndex() > 0 && categoryIndex(r.kind) != kinds.currentIndex()));
+      const int category=kinds.currentIndex();
+      const bool included=category==trashType ? (r.trashed && (r.conflict || r.deleted>=cutoff)) : !r.trashed && (category==archiveType ? r.archived :
+          !r.archived && (category==0 || (category==5 && r.hasTotp) || (category==filesType ? r.hasFiles :
+          category==barcodeType ? isBarcode(r) : categoryIndex(r.kind)==category)));
+      it->setHidden(!match || !included || (!hiddenMoves.isEmpty() && hiddenMoves.contains(reference(r.ref))));
+      if (!it->isHidden()) ++visibleItems;
       if (restore != Id{} && r.ref.id == restore && !r.conflict && !it->isHidden())
         restoreItem = it;
 
     }
+    if (grouped()) {
+      for (int i=0;i<tree.topLevelItemCount();++i) {
+        auto *group=tree.topLevelItem(i);
+        int count=0;
+        for (int n=0;n<group->childCount();++n) count+=!group->child(n)->isHidden();
+        group->setHidden(!count);
+        group->setData(0,smallthingz::SummaryDelegate::Subtitle,
+                       count==1 ? QStringLiteral("1 item") : QString::number(count)+" items");
+        if (count && !query.isEmpty()) group->setExpanded(true);
+      }
+    }
+    if (tree.currentItem() && tree.currentItem()->isHidden()) {
+      ++selectionEpoch;
+      if (rowMenu) rowMenu->close();
+    }
     if (restore != Id{}) {
       // No stale revision, reveal or read intent is carried into new rows.
       QSignalBlocker block(&tree);
-      tree.setCurrentItem(restoreItem);
+      if (tree.currentItem()!=restoreItem) tree.setCurrentItem(restoreItem);
     }
     if (active && !busy && !recovering()) {
       status.setText(currentStatus());
     }
     showDetail();
     controls();
+    iconRefresh.start();
+  }
+  void updateLoginIcons() {
+    if (!active || !fetchIcons->isChecked() || !tree.isVisible()) return;
+    const int bottom=tree.viewport()->height();
+    for (auto *item=tree.itemAt(1,0); item && tree.visualItemRect(item).top()<bottom; item=tree.itemBelow(item)) {
+      const int i=item->data(0,Qt::UserRole).toInt();
+      if (i<0 || i>=rows.size()) continue;
+      const auto &row=rows.at(i);
+      if (categoryIndex(row.kind)==1 && !row.trashed && !row.conflict && !row.archived)
+        mp::favicon(&tree,item,row.origin);
+    }
   }
   void showRows() {
-    tree.clear();
+    // Reuse unchanged revisions, including their cached icons and selection.
+    QSignalBlocker silent(&tree);
+    if (restoreSelection==Id{}) { tree.clearSelection(); tree.setCurrentItem(nullptr); }
+    constexpr int Revision=Qt::UserRole+2, GroupName=Qt::UserRole+3;
+    QHash<QByteArray,QTreeWidgetItem*> previous;
+    QMap<QString,QTreeWidgetItem*> oldGroups;
+    for (QTreeWidgetItemIterator it(&tree); *it; ++it) {
+      auto *item=*it;
+      if (item->childCount()) oldGroups.insert(item->data(0,GroupName).toString(),item);
+      else previous.insert(item->data(0,Revision).toByteArray(),item);
+    }
+    // Remove stale rows first. Deleting a first row must not move all survivors.
+    QSet<QByteArray> wanted;
+    for (const auto &row:std::as_const(rows)) {
+      const auto key=reference(row.ref);
+      if (!reviewing() || duplicateGroups.contains(key)) wanted.insert(key);
+    }
+    for (auto it=previous.begin();it!=previous.end();) {
+      if (wanted.contains(it.key())) { ++it; continue; }
+      delete it.value();
+      it=previous.erase(it);
+    }
+    QHash<QTreeWidgetItem*,int> offsets;
+    auto place=[](QTreeWidgetItem *parent,int pos,QTreeWidgetItem *item){
+      if (parent->child(pos)==item) return;
+      if (item->treeWidget()) {
+        auto *owner=item->parent() ? item->parent() : item->treeWidget()->invisibleRootItem();
+        owner->takeChild(owner->indexOfChild(item));
+      }
+      parent->insertChild(pos,item);
+    };
+    tree.setRootIsDecorated(grouped());
+    QMap<QString,QTreeWidgetItem *> groups;
     // Keep the existing username-first list for multiple logins at one
     // site. When title and username collide across sites, put the visible
     // distinguishing origin first. Build the collision set once per list.
     QHash<QPair<QString,QString>,QString> firstOrigins;
     QSet<QPair<QString,QString>> originFirst;
     for (const auto &r : rows) {
-      if (r.kind != 1 || r.conflict || r.username.isEmpty() || r.origin.isEmpty()) continue;
+      if (categoryIndex(r.kind)!=1 || r.conflict || r.username.isEmpty() || r.origin.isEmpty()) continue;
       const auto key = qMakePair(r.title.isEmpty() ? kindName(r.kind) : r.title, r.username);
       const auto previous = firstOrigins.constFind(key);
       if (previous == firstOrigins.cend()) firstOrigins.insert(key, r.origin);
@@ -1405,23 +2389,70 @@ class Window final : public QWidget {
     }
     for (int i = 0; i < rows.size(); ++i) {
       const auto &r = rows.at(i);
-      auto hex = reference(r.ref).left(16).toHex();
-      auto *item = new QTreeWidgetItem(
-          &tree, {r.title.isEmpty() ? kindName(r.kind) : r.title,
-                  r.conflict ? "Conflict" : kindName(r.kind), r.username});
-      item->setData(0, Qt::UserRole, i);
-      item->setIcon(0,glyph(typeSymbol(categoryIndex(r.kind))));
+      const auto ref=reference(r.ref);
+      const int duplicate=duplicateGroups.value(ref);
+      if (reviewing() && !duplicate) continue;
+      auto hex = ref.left(16).toHex();
+      auto *parent=tree.invisibleRootItem();
+      if (grouped()) {
+        const auto key=duplicate ? QString::number(duplicate).rightJustified(6,'0') : groupKey(r,grouping);
+        auto &group=groups[key];
+        if (!group) {
+          auto label=key.isEmpty() ? QStringLiteral("Ungrouped") : key;
+          if (duplicate) {
+            const auto host=groupKey(r,Group::Site);
+            label=QString("Group %1").arg(duplicate);
+            if (!host.isEmpty()) label+=" · "+host;
+          }
+          group=oldGroups.take(key);
+          if (group) group->setText(0,label);
+          else {
+          group=new QTreeWidgetItem(QStringList{label});
+          group->setData(0,GroupName,key);
+          group->setData(0,Qt::UserRole,-1);
+          group->setFlags(Qt::ItemIsEnabled);
+          group->setIcon(0,glyph("folder"));
+          }
+        }
+        parent=group;
+      }
+      auto *item=previous.take(ref);
+      const bool fresh=!item;
+      if (fresh) {
+        item=new QTreeWidgetItem;
+        item->setData(0,Revision,ref);
+        item->setData(0,Qt::UserRole+1,QString::fromLatin1(hex));
+        item->setText(0,r.title.isEmpty() ? kindName(r.kind) : r.title);
+        item->setText(2,r.username);
+        item->setIcon(0,glyph(typeSymbol(categoryIndex(r.kind))));
+      }
+      item->setText(1,r.conflict ? "Conflict" : kindName(r.kind));
+      item->setData(0,Qt::UserRole,i);
+      place(parent,offsets[parent]++,item);
       QString subtitle = r.conflict ? QString("Conflict") : !r.username.isEmpty() ? r.username :
                          !r.origin.isEmpty() ? r.origin : kindName(r.kind);
-      if (r.kind == 1 && !r.conflict && !r.username.isEmpty() && !r.origin.isEmpty()) {
+      if (categoryIndex(r.kind)==1 && !r.conflict && !r.username.isEmpty() && !r.origin.isEmpty()) {
         const auto key = qMakePair(item->text(0), r.username);
         subtitle = originFirst.contains(key) ? r.origin + QStringLiteral(" · ") + r.username
                                             : r.username + QStringLiteral(" · ") + r.origin;
       }
       item->setData(0, smallthingz::SummaryDelegate::Subtitle, subtitle);
       item->setData(0, Qt::AccessibleDescriptionRole, subtitle);
-      item->setData(0, Qt::UserRole + 1, QString::fromLatin1(hex));
     }
+    qDeleteAll(previous);
+    qDeleteAll(oldGroups);
+    if (!groups.isEmpty()) {
+      auto *other=groups.take(QString());
+      auto ordered=groups.values();
+      if (other) ordered.append(other);
+      int n=0;
+      for (auto *group:ordered) {
+        const bool fresh=!group->treeWidget();
+        place(tree.invisibleRootItem(),n++,group);
+        if (fresh) group->setExpanded(true);
+      }
+    }
+    silent.unblock();
     tree.header()->setSectionResizeMode(0, QHeaderView::Stretch);
     tree.header()->setVisible(false);
     tree.setColumnHidden(1,true);
@@ -1430,13 +2461,17 @@ class Window final : public QWidget {
     filter(std::exchange(restoreSelection, Id{}));
   }
   void reload(bool preserveSelection = true) {
+    refreshAfterMove=false;
     Id previous{};
     const auto i = index();
     if (preserveSelection && active && i >= 0 && i < rows.size() && !rows.at(i).conflict)
       previous = rows.at(i).ref.id;
-    clearRows();
+    hideReveal();
+    previewTotal=0;
+    refreshingList=true;
+    loadingRows.clear();
     restoreSelection = previous;
-    request(tabs.currentIndex() == 1 ? MYPASS_PREVIEW_PORTABLE_TRASH : MYPASS_PREVIEW_PORTABLE_LIVE,
+    request(inTrash ? MYPASS_PREVIEW_PORTABLE_TRASH : MYPASS_PREVIEW_PORTABLE_LIVE,
             previewOffset(0));
   }
   void seal() {
@@ -1451,6 +2486,13 @@ class Window final : public QWidget {
     finishPasskey(nullptr);
     finishNativeFill(nullptr);
     ++generation;
+    moves.clear();movingOp=dispatchedMoves=0;refreshAfterMove=false;
+    hiddenMoves.clear();moveWarning.clear();cleanupRequested=false;
+    refreshingList=false;
+    duplicateGroups.clear();
+    if (fetchIcons->isChecked()) mp::clearFavicons();
+    for (auto &r:loadingRows) for(auto *v:{&r.title,&r.username,&r.origin}) wipeText(*v);
+    loadingRows.clear();
     active = false;
     recoveryOnly = false;
     if (!cache.forget()) setResumeUnavailable(false);
@@ -1458,16 +2500,19 @@ class Window final : public QWidget {
     keep = false;
     idle.stop();
     syncWake.stop();
+    syncRetry.stop();
     pendingSync = false;
     staleItemRefresh = false;
+    importNotice.clear();
     linked.clear();
     syncWarning.clear();
     busy = true;
     controls();
-    if (editor)
-      editor->reject();
+    if(auto modal=qobject_cast<QDialog*>(editor.data()))modal->reject();
+    closeNative();closePortableEditor();
     clearRows();
-    search.clear();
+    findButton->setChecked(false);
+    search.setText({});
     password.setText({});
     confirmation.setText({});
     status.clear();
@@ -1508,515 +2553,494 @@ class Window final : public QWidget {
         },
         Qt::QueuedConnection);
   }
-  void editNote(bool fresh, QString title = {}, QString body = {},
-                Ref expected = {}) {
-    if (!active || recovering() || busy || (!fresh && !selectedRef(expected)))
-      return;
-    const int selected = index();
-    const auto epoch = generation;
-    QDialog dialog(this);
-    setVaultEditor(&dialog);
-    dialog.setWindowTitle(fresh ? "New secure note" : "Edit secure note");
-    QFormLayout layout(&dialog);
-    QLineEdit name(title);
-    name.setMaxLength(128);
-    name.setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
-    QPlainTextEdit text;
-    text.setUndoRedoEnabled(false);
-    text.setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
-    text.setPlainText(body);
-    QString displayedTitle = name.text(), displayedBody = editablePlainText(text);
-    layout.addRow("&Title", &name);
-    layout.addRow("&Body", &text);
-    QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
-    layout.addRow(&buttons);
-    smallthingz::compactForm(layout);
-    dialog.setMaximumWidth(qMax(640,dialog.fontMetrics().averageCharWidth()*78));
-    connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    QShortcut lockEditor(QKeySequence("Ctrl+L"), &dialog);
-    connect(&lockEditor, &QShortcut::activated, this, [this] { seal(); });
-    QTimer::singleShot(30000, &dialog, &QDialog::reject);
-    dialog.resize(420, 300);
-    bool ok = dialog.exec() == QDialog::Accepted;
-    setVaultEditor(nullptr);
-    auto nextTitle = unchangedField(name.text(), displayedTitle, title);
-    auto nextBody = unchangedField(editablePlainText(text), displayedBody, body);
-    wipeText(displayedTitle);
-    wipeText(displayedBody);
-    name.setText({});
-    text.clear();
-    if (!ok || !active || epoch != generation || selected != index() ||
-        (!fresh && !selectedRef(expected))) {
-      wipeText(nextTitle); wipeText(nextBody);
-      return;
+  struct NativeEditor : EditorPanel {
+    Ref ref;
+    int pending=0;
+    bool stale=false;
+    QLineEdit *title;
+    QLabel *revealed=nullptr;
+    QTimer hideTimer;
+    MaskOnDeactivate revealGuard;
+    NativeEditor(const QString &heading,Ref expected,const QString &titleName,const QString &initial={})
+        :EditorPanel(heading,"native"),ref(expected),revealGuard([this]{mask();}) {
+      title=line(titleName,initial);
+      hideTimer.setSingleShot(true);hideTimer.setInterval(5000);
+      connect(&hideTimer,&QTimer::timeout,this,[this]{mask();});
+      connect(qApp,&QGuiApplication::applicationStateChanged,this,[this](Qt::ApplicationState state){
+        if(state!=Qt::ApplicationActive)mask();
+      });
+      installEventFilter(&revealGuard);
     }
-    if (nextTitle.trimmed().isEmpty()) {
-      wipeText(nextTitle); wipeText(nextBody);
-      status.setText("A title is required.");
-      return;
+    QFormLayout *group(){
+      auto panel=new smallthingz::Panel(smallthingz::Surface::Content);content->addWidget(panel);
+      auto box=panel->box();box->setContentsMargins(12,10,12,10);
+      auto rows=new QFormLayout;box->addLayout(rows);
+      smallthingz::compactForm(*rows);rows->setContentsMargins(0,0,0,0);
+      rows->setRowWrapPolicy(QFormLayout::WrapAllRows);
+      rows->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+      rows->setVerticalSpacing(5);return rows;
     }
-    if (!fresh && title == nextTitle && body == nextBody) {
-      wipeText(nextTitle); wipeText(nextBody);
-      return;
+    static QLineEdit *line(const QString &name,const QString &text={},int limit=512,bool secret=false){
+      QLineEdit *input=secret?new SecretLineEdit(QString{}):new QLineEdit;
+      input->setObjectName(name);input->setMaxLength(limit+1);input->setText(text);
+      input->setInputMethodHints(input->inputMethodHints()|Qt::ImhSensitiveData|Qt::ImhNoPredictiveText);
+      input->setDragEnabled(false);return input;
     }
-    auto data = note(nextTitle, nextBody);
-    wipeText(nextTitle); wipeText(nextBody);
-    if (!fresh)
-      data.prepend(reference(expected));
-    request(fresh ? MYPASS_INSERT : MYPASS_REPLACE, std::move(data));
-  }
-  void editLogin(bool fresh, LoginData &original, Ref expected = {}) {
-    if (!active || recovering() || busy || failed || stop ||
-        tabs.currentIndex() != 0 || (!fresh && !selectedRef(expected)))
-      return;
-    const auto epoch = generation;
-    auto current = [&] {
-      return active && !busy && !recovering() && !failed && !stop &&
-             epoch == generation && tabs.currentIndex() == 0 &&
-             (fresh || selectedRef(expected));
-    };
-    QDialog dialog(this);
-    setVaultEditor(&dialog);
-    dialog.setWindowTitle(fresh ? "New login" : "Edit login");
-    dialog.setObjectName("loginEditor");
-    QFormLayout layout(&dialog);
-    QLineEdit title(original.title), origin(original.origin), user(original.username);
-    SecretLineEdit secret(original.password);
-    title.setObjectName("loginTitle");
-    origin.setObjectName("loginOrigin");
-    user.setObjectName("loginUsername");
-    secret.setObjectName("loginPassword");
-    title.setMaxLength(512);
-    origin.setMaxLength(2048);
-    user.setMaxLength(1024);
-    secret.setMaxLength(4096);
-    for (auto *field : {&title, &origin, &user}) {
-      field->setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
-      field->setDragEnabled(false);
+    static QPlainTextEdit *multiline(const QString &name,const QString &text,int lines=4){
+      auto input=new QPlainTextEdit;input->setObjectName(name);input->setUndoRedoEnabled(false);
+      input->setInputMethodHints(Qt::ImhSensitiveData|Qt::ImhNoPredictiveText);
+      input->setPlainText(text);input->setFixedHeight(input->fontMetrics().lineSpacing()*lines+14);
+      return input;
     }
-    origin.setPlaceholderText("example.com");
-    layout.addRow("&Title", &title);
-    layout.addRow("&Site / app", &origin);
-    layout.addRow("&Username", &user);
-    auto *passwordRow = new QHBoxLayout;
-    QPushButton reveal("Hold to reveal");
-    symbol(reveal,"view-reveal","Hold to reveal password");
-    reveal.setObjectName("loginReveal");
-    reveal.setAutoDefault(false);
-    reveal.setAutoRepeat(false);
-    passwordRow->addWidget(&secret, 1);
-    passwordRow->addWidget(&reveal);
-    layout.addRow("Password", passwordRow);
-    QSpinBox length; length.setRange(16,64); length.setValue(24);
-    QPushButton generate("Generate");
-    generate.setIcon(glyph("view-refresh"));
-    generate.setObjectName("generatePassword");
-    auto *generatorRow = new QHBoxLayout;
-    generatorRow->addWidget(&length); generatorRow->addWidget(&generate);
-    layout.addRow("Length", generatorRow);
-    connect(&generate, &QPushButton::clicked, &dialog, [&] {
-      static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-      QString generated; generated.reserve(length.value());
-      for (int i=0; i<length.value(); ++i)
-        generated.append(QLatin1Char(alphabet[QRandomGenerator::system()->generate() & 63]));
-      secret.setText(generated);
-      wipeText(generated);
-    });
-    // Never switch the editable field to Normal: on some native platforms
-    // selecting revealed text would claim the primary clipboard. The temporary
-    // plain label cannot select, drag, open links, or copy the password.
-    QLabel revealed;
-    revealed.setObjectName("loginRevealedPassword");
-    revealed.setTextFormat(Qt::PlainText);
-    revealed.setTextInteractionFlags(Qt::NoTextInteraction);
-    revealed.setOpenExternalLinks(false);
-    revealed.setWordWrap(true);
-    revealed.setMaximumWidth(450);
-    revealed.hide();
-    layout.addRow(&revealed);
-    QTimer hide;
-    hide.setSingleShot(true);
-    hide.setInterval(5000);
-    auto mask = [&] {
-      hide.stop();
-      revealed.clear();
-      revealed.hide();
-    };
-    MaskOnDeactivate revealGuard(mask);
-    dialog.installEventFilter(&revealGuard);
-    connect(&hide, &QTimer::timeout, &dialog, mask);
-    connect(&reveal, &QPushButton::released, &dialog, mask);
-    connect(&secret, &QLineEdit::textChanged, &dialog, [&](const QString &) { mask(); });
-    connect(&dialog, &QDialog::finished, &dialog, [&](int) { mask(); });
-    connect(&reveal, &QPushButton::pressed, &dialog, [&] {
-      if (current() && dialog.isActiveWindow()) {
-        revealed.setText(secret.text());
-        revealed.show();
-        hide.start();
+    void mask(){
+      hideTimer.stop();
+      if(revealed){auto text=revealed->text();revealed->clear();revealed->hide();wipeText(text);}
+    }
+    // Never expose a password or card secret in a selectable text widget.
+    QPushButton *revealButton(QLineEdit *field,const QString &name,const QString &labelName){
+      if(!revealed){
+        revealed=new QLabel;revealed->setObjectName(labelName);
+        revealed->setTextFormat(Qt::PlainText);revealed->setTextInteractionFlags(Qt::NoTextInteraction);
+        revealed->setOpenExternalLinks(false);revealed->setWordWrap(true);
+        revealed->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);revealed->hide();
       }
-    });
-    QLabel warning;
-    warning.setWordWrap(true);
-    warning.setTextFormat(Qt::PlainText);
-    layout.addRow(&warning);
-    QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
-    layout.addRow(&buttons);
-    smallthingz::compactForm(layout);
-    dialog.setMaximumWidth(qMax(640,dialog.fontMetrics().averageCharWidth()*78));
-    LoginData accepted, displayed;
-    displayed.title = title.text();
-    displayed.origin = origin.text();
-    displayed.username = user.text();
-    displayed.password = secret.text();
-    auto capture = [&] {
-      accepted.title = unchangedField(title.text(), displayed.title, original.title);
-      accepted.origin = unchangedField(origin.text(), displayed.origin, original.origin);
-      accepted.username = unchangedField(user.text(), displayed.username, original.username);
-      accepted.password = unchangedField(secret.text(), displayed.password, original.password);
-    };
-    connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-      mask();
-      if (!current()) { dialog.reject(); return; }
-      capture();
-      if (!accepted.valid()) {
-        warning.setText("Enter a title and password within the supported UTF-8 limits.");
-        for (auto *field : {&accepted.title, &accepted.origin, &accepted.username,
-                            &accepted.password})
-          wipeText(*field);
-        return;
-      }
-      dialog.accept();
-    });
-    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    QShortcut lockEditor(QKeySequence("Ctrl+L"), &dialog);
-    connect(&lockEditor, &QShortcut::activated, this, [this] { seal(); });
-    connect(qApp, &QGuiApplication::applicationStateChanged, &dialog,
-            [&](Qt::ApplicationState state) {
-              if (state != Qt::ApplicationActive)
-                mask();
-            });
-    QTimer::singleShot(30000, &dialog, &QDialog::reject);
-    dialog.resize(500, 260);
-    const bool ok = dialog.exec() == QDialog::Accepted;
-    mask();
-    for (auto *field : {&title, &origin, &user, static_cast<QLineEdit *>(&secret)})
-      field->setText({});
-    setVaultEditor(nullptr);
-    if (!ok || !current() || !accepted.valid() ||
-        (!fresh && accepted.same(original)))
-      return;
-    auto data = accepted.encoded();
-    if (!fresh)
-      data.prepend(reference(expected));
-    request(fresh ? MYPASS_INSERT : MYPASS_REPLACE, std::move(data));
-  }
-  void editSupplemental(bool fresh, SupplementalData &original, Ref expected = {}) {
-    if (!active || recovering() || busy || failed || stop ||
-        tabs.currentIndex() != 0 || (!fresh && !selectedRef(expected)))
-      return;
-    const auto epoch = generation;
-    auto current = [&] {
-      return active && !busy && !recovering() && !failed && !stop &&
-             epoch == generation && tabs.currentIndex() == 0 &&
-             (fresh || selectedRef(expected));
-    };
-    QDialog dialog(this);
-    setVaultEditor(&dialog);
-    const bool card = original.card();
-    dialog.setWindowTitle(card ? (fresh ? "New card" : "Edit card")
-                               : (fresh ? "New identity" : "Edit identity"));
-    dialog.setObjectName(card ? "cardEditor" : "identityEditor");
-    QFormLayout layout(&dialog);
-    QLineEdit title(original.title), holder(original.holder), name(original.name),
-              email(original.email), phone(original.phone);
-    // Existing protected fields are never prefilled, even into a masked editor.
-    SecretLineEdit number(QString{}), cvv(QString{});
-    QComboBox numberMode,cvvMode;
-    numberMode.setObjectName("cardNumberMode");cvvMode.setObjectName("cardCvvMode");
-    if(!fresh&&card) {
-      numberMode.addItem("Keep •••• "+original.lastFour,int(SupplementalSecretMode::Keep));
-      numberMode.addItem("Replace",int(SupplementalSecretMode::Replace));
-      cvvMode.addItem("Keep",int(SupplementalSecretMode::Keep));
-      cvvMode.addItem("Replace",int(SupplementalSecretMode::Replace));
-      cvvMode.addItem("Clear",int(SupplementalSecretMode::Clear));
-    }
-    auto numberChoice=[&]{return fresh?SupplementalSecretMode::Replace:SupplementalSecretMode(numberMode.currentData().toInt());};
-    auto cvvChoice=[&]{return fresh?(cvv.text().isEmpty()?SupplementalSecretMode::Clear:SupplementalSecretMode::Replace)
-        :SupplementalSecretMode(cvvMode.currentData().toInt());};
-    QPlainTextEdit address;
-    address.setUndoRedoEnabled(false);
-    address.setPlainText(original.address);
-    address.setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
-    title.setObjectName("supplementalTitle");
-    holder.setObjectName("cardHolder");
-    number.setObjectName("cardNumber");
-    cvv.setObjectName("cardCvv");
-    name.setObjectName("identityName");
-    email.setObjectName("identityEmail");
-    phone.setObjectName("identityPhone");
-    address.setObjectName("identityAddress");
-    for (auto *field : {&title, &holder, &name, &email, &phone}) {
-      field->setMaxLength(field == &phone ? 128 : 512);
-      field->setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
-      field->setDragEnabled(false);
-    }
-    number.setMaxLength(19);
-    cvv.setMaxLength(4);
-    QSpinBox month, year;
-    month.setObjectName("cardMonth");
-    year.setObjectName("cardYear");
-    month.setRange(1, 12);
-    year.setRange(1000, 9999);
-    month.setValue(original.month);
-    year.setValue(original.year);
-    QPushButton revealNumber("Hold to reveal"), revealCvv("Hold to reveal");
-    revealNumber.setObjectName("cardRevealNumber");
-    revealCvv.setObjectName("cardRevealCvv");
-    QLabel revealed;
-    revealed.setObjectName("cardRevealed");
-    revealed.setTextFormat(Qt::PlainText);
-    revealed.setTextInteractionFlags(Qt::NoTextInteraction);
-    revealed.setOpenExternalLinks(false);
-    revealed.hide();
-    QTimer hide;
-    hide.setSingleShot(true);
-    hide.setInterval(5000);
-    auto mask = [&] {
-      hide.stop();
-      revealed.clear();
-      revealed.hide();
-    };
-    MaskOnDeactivate revealGuard(mask);
-    dialog.installEventFilter(&revealGuard);
-    connect(&hide, &QTimer::timeout, &dialog, mask);
-    connect(&dialog, &QDialog::finished, &dialog, [&](int) { mask(); });
-    connect(qApp, &QGuiApplication::applicationStateChanged, &dialog,
-            [&](Qt::ApplicationState state) {
-              if (state != Qt::ApplicationActive)
-                mask();
-            });
-    auto secretRow = [&](const QString &label, SecretLineEdit &field, QPushButton &reveal,QComboBox &mode) {
-      auto *row = new QHBoxLayout;
-      if(!fresh)row->addWidget(&mode);
-      symbol(reveal,"view-reveal","Hold to reveal");
-      reveal.setAutoDefault(false);
-      reveal.setAutoRepeat(false);
-      row->addWidget(&field, 1);
-      row->addWidget(&reveal);
-      layout.addRow(label, row);
-      connect(&reveal, &QPushButton::released, &dialog, mask);
-      connect(&field, &QLineEdit::textChanged, &dialog, [&](const QString &) { mask(); });
-      auto *selected = &field;
-      auto *selector=&mode;auto *button=&reveal;
-      if(!fresh) {
-        selected->hide();button->hide();
-        connect(selector,&QComboBox::currentIndexChanged,&dialog,[&,selected,selector,button] {
-          mask();selected->clear();
-          const bool replacing=SupplementalSecretMode(selector->currentData().toInt())==SupplementalSecretMode::Replace;
-          selected->setVisible(replacing);button->setVisible(replacing);
-        });
-      }
-      connect(&reveal, &QPushButton::pressed, &dialog, [&, selected] {
+      auto button=new QPushButton;button->setObjectName(name);button->setAutoDefault(false);
+      symbol(*button,"view-reveal","Hold to reveal");button->setFixedSize(30,30);
+      connect(button,&QPushButton::pressed,this,[this,field]{
         mask();
-        if (current() && dialog.isActiveWindow() && selected->isVisible() && !selected->text().isEmpty()) {
-          revealed.setText(selected->text());
-          revealed.show();
-          hide.start();
+        if(isActiveWindow()&&isEnabled()&&field->isVisible()&&!field->text().isEmpty()){
+          revealed->setText(field->text());revealed->show();hideTimer.start();
         }
       });
-    };
-    layout.addRow("&Title", &title);
-    if (card) {
-      layout.addRow("&Cardholder", &holder);
-      secretRow("Card number", number, revealNumber,numberMode);
-      auto *expiry = new QHBoxLayout;
-      expiry->addWidget(&month);
-      expiry->addWidget(&year);
-      layout.addRow("Expiry month / year", expiry);
-      secretRow("Security code (optional)", cvv, revealCvv,cvvMode);
-      layout.addRow(&revealed);
-    } else {
-      layout.addRow("&Name", &name);
-      layout.addRow("&Email", &email);
-      layout.addRow("&Phone", &phone);
-      layout.addRow("&Address", &address);
+      connect(button,&QPushButton::released,this,[this]{mask();});
+      connect(field,&QLineEdit::textChanged,this,[this]{mask();});
+      return button;
     }
-    QLabel warning;
-    warning.setTextFormat(Qt::PlainText);
-    warning.setWordWrap(true);
-    layout.addRow(&warning);
-    QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
-    layout.addRow(&buttons);
-    smallthingz::compactForm(layout);
-    dialog.setMaximumWidth(qMax(640,dialog.fontMetrics().averageCharWidth()*78));
-    SupplementalData accepted(original.kind), displayed(original.kind);
-    SupplementalSecretMode acceptedNumber=SupplementalSecretMode::Keep,acceptedCvv=SupplementalSecretMode::Keep;
-    displayed.title = title.text();
-    if (card) {
-      displayed.holder = holder.text();
-      displayed.number = number.text();
-      displayed.cvv = cvv.text();
-    } else {
-      displayed.name = name.text();
-      displayed.email = email.text();
-      displayed.phone = phone.text();
-      displayed.address = editablePlainText(address);
-    }
-    connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+    virtual void clear(){
       mask();
-      if (!current()) { dialog.reject(); return; }
-      accepted.title = unchangedField(title.text(), displayed.title, original.title);
-      if (card) {
-        accepted.holder = unchangedField(holder.text(), displayed.holder, original.holder);
-        acceptedNumber=numberChoice();acceptedCvv=cvvChoice();
-        accepted.number=acceptedNumber==SupplementalSecretMode::Replace?number.text():QString{};
-        accepted.cvv=acceptedCvv==SupplementalSecretMode::Replace?cvv.text():QString{};
-        accepted.month = month.value();
-        accepted.year = year.value();
-      } else {
-        accepted.name = unchangedField(name.text(), displayed.name, original.name);
-        accepted.email = unchangedField(email.text(), displayed.email, original.email);
-        accepted.phone = unchangedField(phone.text(), displayed.phone, original.phone);
-        accepted.address = unchangedField(editablePlainText(address), displayed.address, original.address);
+      for(auto field:findChildren<QLineEdit*>()){
+        auto text=field->text();field->setText({});wipeText(text);
       }
-      if (!accepted.typedValid(fresh,acceptedNumber,acceptedCvv)) {
-        warning.setText(card ? "Enter a title and check the selected card fields."
-                             : "Enter a title and fields within supported UTF-8 limits.");
-        for (auto *field : {&accepted.title, &accepted.holder, &accepted.number, &accepted.cvv,
-                            &accepted.name, &accepted.email, &accepted.phone, &accepted.address})
-          wipeText(*field);
-        return;
-      }
-      dialog.accept();
-    });
-    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    QShortcut lockEditor(QKeySequence("Ctrl+L"), &dialog);
-    connect(&lockEditor, &QShortcut::activated, this, [this] { seal(); });
-    QTimer::singleShot(30000, &dialog, &QDialog::reject);
-    dialog.resize(520, card ? 310 : 350);
-    const bool ok = dialog.exec() == QDialog::Accepted;
-    mask();
-    for (auto *field : {&title, &holder, &name, &email, &phone,
-                        static_cast<QLineEdit *>(&number), static_cast<QLineEdit *>(&cvv)})
-      field->setText({});
-    address.clear();
-    setVaultEditor(nullptr);
-    if (!ok || !current() || !accepted.typedValid(fresh,acceptedNumber,acceptedCvv) ||
-        (!fresh && accepted.unchangedTyped(original,acceptedNumber,acceptedCvv)))
-      return;
-    auto data = accepted.typedEncoded(acceptedNumber,acceptedCvv);
-    if (!fresh)
-      data.prepend(reference(expected));
-    request(fresh ? MYPASS_INSERT_SUPPLEMENTAL : MYPASS_REPLACE_SUPPLEMENTAL, std::move(data));
+      for(auto field:findChildren<QPlainTextEdit*>())field->clear();
+    }
+  };
+  NativeEditor *native=nullptr;
+  bool canEditNative(bool fresh,Ref expected) const {
+    return active&&!editor&&!inTrash&&!busy&&!stop&&!failed&&!recovering()&&(fresh||selectedRef(expected));
   }
-  void editAuthenticator(bool fresh, Ref expected={}) {
-    if (!active || busy || recovering() || failed || stop || tabs.currentIndex()!=0 ||
-        (!fresh && !selectedRef(expected))) return;
-    const auto epoch=generation;
-    auto current=[&]{return active && !busy && !recovering() && !failed && !stop &&
-        generation==epoch && tabs.currentIndex()==0 && (fresh || selectedRef(expected));};
-    QDialog dialog(this); setVaultEditor(&dialog);
-    dialog.setObjectName("authenticatorEditor");
-    dialog.setWindowTitle(fresh ? "New authenticator" : "Replace authenticator");
-    QFormLayout layout(&dialog);
-    QLineEdit title,issuer,account;
-    title.setObjectName("totpTitle"); issuer.setObjectName("totpIssuer"); account.setObjectName("totpAccount");
-    for(auto *field:{&title,&issuer,&account}) {
-      field->setMaxLength(512); field->setDragEnabled(false);
-      field->setInputMethodHints(Qt::ImhSensitiveData|Qt::ImhNoPredictiveText);
-    }
-    if(!fresh) {
-      const auto &r=rows.at(index());
-      title.setText(r.title); issuer.setText(r.origin); account.setText(r.username);
-    }
-    SeedLineEdit seed;
-    seed.setObjectName("totpSeed");
-    seed.setAccessibleName("Authenticator secret key");
-    seed.setPlaceholderText("Uppercase Base32, without padding");
-    QComboBox algorithm,digits;
-    algorithm.setObjectName("totpAlgorithm"); digits.setObjectName("totpDigits");
-    algorithm.addItem("Choose algorithm",0); algorithm.addItem("SHA-1",1);
-    algorithm.addItem("SHA-256",2); algorithm.addItem("SHA-512",3);
-    digits.addItem("Choose digits",0); digits.addItem("6",6); digits.addItem("8",8);
-    QSpinBox period; period.setObjectName("totpPeriod"); period.setRange(0,300);
-    period.setSpecialValueText("Choose period"); period.setSuffix(" s");
-    if(fresh){algorithm.setCurrentIndex(1);digits.setCurrentIndex(1);period.setValue(30);}
-    QLabel help(fresh ? "You can’t reveal this key after saving."
-                      : "Replace the key and verify its settings.");
-    help.setTextFormat(Qt::PlainText);help.setWordWrap(true);
-    layout.addRow(&help);
-    layout.addRow("&Title",&title);layout.addRow("&Issuer (optional)",&issuer);
-    layout.addRow("&Account",&account);
-    auto *keyRow=new QHBoxLayout;QPushButton clearKey("Clear key");
-    clearKey.setObjectName("clearTotpSeed");clearKey.setAutoDefault(false);
-    keyRow->addWidget(&seed,1);keyRow->addWidget(&clearKey);
-    layout.addRow("Setup key",keyRow);
-    layout.addRow("&Algorithm",&algorithm);layout.addRow("&Digits",&digits);
-    layout.addRow("&Period",&period);
-    QLabel warning;warning.setTextFormat(Qt::PlainText);warning.setWordWrap(true);layout.addRow(&warning);
-    QDialogButtonBox buttons(QDialogButtonBox::Save|QDialogButtonBox::Cancel);
-    buttons.button(QDialogButtonBox::Save)->setText(fresh?"Save authenticator":"Replace authenticator");
-    layout.addRow(&buttons);
-    smallthingz::compactForm(layout);
-    dialog.setMaximumWidth(qMax(640,dialog.fontMetrics().averageCharWidth()*78));
-    Buffer accepted;bool accepting=false;
-    auto clearSeed=[&]{seed.clearInput();};
-    auto syncSave=[&]{
-      const bool blocked=seed.rejectedInput();
-      buttons.button(QDialogButtonBox::Save)->setEnabled(!blocked);
-      if(blocked)warning.setText("Input rejected. Clear the key and enter at most 205 uppercase Base32 characters.");
-      else warning.clear();
-    };
-    connect(&seed,&QLineEdit::inputRejected,&dialog,syncSave);
-    connect(&seed,&QLineEdit::textChanged,&dialog,[&]{syncSave();});
-    connect(&clearKey,&QPushButton::clicked,&dialog,[&]{clearSeed();syncSave();seed.setFocus();});
-    SeedDialogGuard guard([&](QEvent::Type type){
-      if(type!=QEvent::WindowDeactivate){clearSeed();return;}
-      QTimer::singleShot(0,&dialog,[&]{
-        auto *popup=QApplication::activePopupWidget();
-        if(!accepting&&dialog.isVisible()&&!dialog.isActiveWindow()&&
-           !(popup&&dialog.isAncestorOf(popup))){
-          clearSeed();dialog.reject();
-        }
-      });
-    });
-    dialog.installEventFilter(&guard);
-    connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{
-      if(!current()){dialog.reject();return;}
-      if(seed.rejectedInput()){syncSave();return;}
-      auto text=seed.text(); Buffer key;key.bytes=text.toUtf8();
-      if(!encodeTotp(accepted,title.text(),issuer.text(),account.text(),key.bytes,
-                     algorithm.currentData().toInt(),digits.currentData().toInt(),period.value(),
-                     fresh?nullptr:&expected)) {
-        wipeText(text);
-        warning.setText("Enter a title, account, canonical Base32 setup key and valid settings.");
-        return;
+  bool ownsNative(NativeEditor *form) const {
+    return form&&native==form&&editor==form&&active&&!busy&&!stop&&!failed&&!inTrash&&!recovering()&&
+           (form->ref.id==Id{}||selectedRef(form->ref));
+  }
+  void closeNative() {
+    if(!native)return;
+    auto form=std::exchange(native,nullptr);setVaultEditor(nullptr);
+    detailStack->removeWidget(form);form->hide();form->clear();form->deleteLater();
+  }
+  void cancelNative(NativeEditor *form) {
+    if(native!=form||busy)return;
+    const bool refresh=form->stale;
+    closeNative();
+    if(refresh)reload();else controls();
+  }
+  void showNative(NativeEditor *form) {
+    hideReveal();native=form;setVaultEditor(form);
+    form->content->addStretch();
+    detailStack->addWidget(form);window()->installEventFilter(&form->revealGuard);
+    connect(form->buttons,&QDialogButtonBox::rejected,form,[this,form]{cancelNative(form);});
+    auto escape=new QShortcut(QKeySequence(Qt::Key_Escape),form);
+    escape->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(escape,&QShortcut::activated,form,[this,form]{cancelNative(form);});
+    controls();form->title->setFocus();
+  }
+  void writeNative(NativeEditor *form,int op,QByteArray bytes) {
+    if(!ownsNative(form)){wipe(bytes);return;}
+    form->mask();form->warn({});form->pending=op;
+    request(op,std::move(bytes));
+  }
+  void newBarcode() { editNote(true,{},{},{},true); }
+  void editNote(bool fresh,QString title={},QString body={},Ref expected={},bool creatingBarcode=false) {
+    if(!canEditNative(fresh,expected))return;
+    const auto initialKind=!fresh&&title.startsWith("Barcode: ")?barcodeKind(body):QString{};
+    const bool code=creatingBarcode||!initialKind.isEmpty();
+    if(!initialKind.isEmpty()){title.remove(0,9);body.remove(0,initialKind.size()+1);}
+    struct NoteForm final : NativeEditor {
+      using NativeEditor::NativeEditor;
+      QString titleText,body,shown;
+      void clear() override {
+        NativeEditor::clear();wipeText(titleText);wipeText(body);wipeText(shown);
       }
-      seed.setText({});wipeText(text);wipe(key.bytes);
-      accepting=true;dialog.accept();
+    };
+    auto form=new NoteForm(code?(fresh?"New barcode":"Edit barcode"):(fresh?"New secure note":"Edit secure note"),
+                           expected,"noteTitle",title);
+    form->titleText=std::move(title);form->body=std::move(body);
+    auto text=NativeEditor::multiline("noteBody",form->body,code?5:10);
+    form->shown=editablePlainText(*text);
+    auto fields=form->group();fields->addRow(code?"&Name":"&Title",form->title);
+    fields->addRow(code?"&Value":"&Body",text);
+    auto formats=code?barcodeFormats(*form->buttons,initialKind):nullptr;
+    connect(form->buttons,&QDialogButtonBox::accepted,form,[this,form,text,formats,fresh,initialKind]{
+      if(!ownsNative(form))return;
+      auto name=form->title->text();
+      if(name.trimmed().isEmpty()||!SupplementalData::fits(name,formats?503:512)){
+        form->warn("Enter a valid title.");form->title->setFocus();wipeText(name);return;
+      }
+      auto body=unchangedField(editablePlainText(*text),form->shown,form->body);
+      const auto kind=formats?selectedBarcode(*formats,body):QString{};
+      if((formats&&!validBarcode(kind,body))||!SupplementalData::fits(body,65536)){
+        form->warn(formats?"Check the value or change the barcode format.":"The note exceeds 65,536 UTF-8 bytes.");
+        text->setFocus();wipeText(name);wipeText(body);return;
+      }
+      if(!fresh&&form->titleText==name&&form->body==body&&initialKind==kind){
+        wipeText(name);wipeText(body);cancelNative(form);return;
+      }
+      if(formats){name.prepend("Barcode: ");body.prepend(kind+"\n");}
+      auto bytes=note(name,body);wipeText(name);wipeText(body);
+      if(!fresh)bytes.prepend(reference(form->ref));
+      writeNative(form,fresh?MYPASS_INSERT:MYPASS_REPLACE,std::move(bytes));
     });
-    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
-    connect(qApp,&QGuiApplication::applicationStateChanged,&dialog,[&](Qt::ApplicationState state){
-      if(state!=Qt::ApplicationActive){clearSeed();dialog.reject();}
+    showNative(form);
+  }
+  // Only the append-only helper sees the new login. It cannot open the vault.
+  bool sendDeposit(const QByteArray &bytes) {
+    Id origin{};
+    PendingWrite pending;
+    if (stop || bytes.size() > 65536 || !directory->prepare(false, origin, pending) ||
+        origin == Id{} || origin != expectedOrigin || pending.id != Id{} ||
+        !directory->hasDepositKey()) return false;
+    QProcess child;
+    child.setStandardErrorFile(QProcess::nullDevice());
+    child.start(ownCommand(), {"sync", "deposit"});
+    if (!child.waitForStarted(3000) || stop || child.write(bytes) != bytes.size()) return false;
+    child.closeWriteChannel();
+    QDeadlineTimer deadline(10000);
+    while (child.state() != QProcess::NotRunning) {
+      if (stop || deadline.hasExpired() || child.bytesAvailable() > 3) {
+        child.kill();
+        child.waitForFinished();
+        return false;
+      }
+      child.waitForFinished(50);
+    }
+    return child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0 &&
+           child.readAllStandardOutput() == "OK\n" && directory->check(false);
+  }
+
+  void queueLogin(const LoginData &login) {
+    auto input = std::make_shared<Buffer>();
+    input->bytes = QJsonDocument(QJsonObject{
+        {"op", "deposit"}, {"path", QString::fromUtf8(path)}, {"title", login.title},
+        {"origin", login.origin}, {"username", login.username}, {"password", login.password}
+    }).toJson(QJsonDocument::Compact);
+    input->bytes.append('\n');
+    busy = true;
+    status.clear();
+    progress.setAccessibleName("Saving login");
+    controls();
+    QMetaObject::invokeMethod(worker, [this, input, epoch = generation] {
+      const bool saved = sendDeposit(input->bytes);
+      wipe(input->bytes);
+      QMetaObject::invokeMethod(this, [this, epoch, saved] {
+        if (epoch != generation) return;
+        busy = false;
+        progress.setAccessibleName("Opening vault");
+        controls();
+        status.setText(saved ? "Login saved. Unlock to add it to the vault."
+                             : "Could not confirm the save. Unlock and check before retrying.");
+        password.setFocus();
+      }, Qt::QueuedConnection);
+    }, Qt::QueuedConnection);
+  }
+
+  void editLogin(bool fresh,LoginData &original,Ref expected={},bool deposit=false) {
+    const auto epoch=generation;
+    auto mayDeposit=[this,epoch]{
+      return generation==epoch&&!busy&&!recovering()&&!failed&&!stop&&!active&&!unsafe&&
+             !recoveryOnly&&(created||requiresUnlock)&&directory&&directory->hasDepositKey();
+    };
+    if(deposit?(!fresh||editor||!mayDeposit()):!canEditNative(fresh,expected))return;
+    struct LoginForm final : NativeEditor {
+      using NativeEditor::NativeEditor;
+      LoginData old;
+      QString shownNotes;
+      void clear() override {
+        NativeEditor::clear();wipeText(shownNotes);
+        for(auto value:{&old.title,&old.username,&old.origin,&old.password,&old.notes,&old.setup})wipeText(*value);
+      }
+    };
+    auto form=new LoginForm(deposit?"Save a login while locked":fresh?"New login":"Edit login",
+                            expected,"loginTitle",original.title);
+    form->old=std::move(original);
+    auto fields=form->group();
+    if(deposit){
+      auto help=new QLabel("Unlock this vault later to add the saved login.");help->setWordWrap(true);
+      fields->addRow(help);
+    }
+    auto origin=NativeEditor::line("loginOrigin",form->old.origin,2048);
+    auto user=NativeEditor::line("loginUsername",form->old.username,1024);
+    auto secret=NativeEditor::line("loginPassword",form->old.password,4096,true);
+    origin->setPlaceholderText("example.com");
+    fields->addRow("&Title",form->title);fields->addRow("&Site / app",origin);
+    fields->addRow("&Username",user);
+    auto passwordRow=new QHBoxLayout;passwordRow->addWidget(secret,1);
+    passwordRow->addWidget(form->revealButton(secret,"loginReveal","loginRevealedPassword"));
+    fields->addRow("Password",passwordRow);fields->addRow(form->revealed);
+    auto length=new QSpinBox;length->setRange(16,64);length->setValue(24);
+    auto generate=new QPushButton("Generate");generate->setIcon(glyph("view-refresh"));
+    generate->setObjectName("generatePassword");generate->setAutoDefault(false);
+    auto generatorRow=new QHBoxLayout;generatorRow->addWidget(length);generatorRow->addWidget(generate);
+    fields->addRow("Length",generatorRow);
+    connect(generate,&QPushButton::clicked,form,[length,secret]{
+      static constexpr char alphabet[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+      QString generated;generated.reserve(length->value());
+      for(int i=0;i<length->value();++i)generated.append(QLatin1Char(alphabet[QRandomGenerator::system()->generate()&63]));
+      secret->setText(generated);wipeText(generated);
     });
-    QShortcut lockEditor(QKeySequence("Ctrl+L"),&dialog);
-    connect(&lockEditor,&QShortcut::activated,this,[this]{seal();});
-    QTimer::singleShot(30000,&dialog,&QDialog::reject);
-    dialog.resize(480,340);
-    const bool ok=dialog.exec()==QDialog::Accepted;
-    dialog.removeEventFilter(&guard);
-    clearSeed();setVaultEditor(nullptr);
-    if(!ok || !current() || accepted.bytes.isEmpty()) return;
-    request(fresh?MYPASS_INSERT_TOTP:MYPASS_REPLACE_TOTP,std::move(accepted.bytes));
+    QPlainTextEdit *notes=nullptr;
+    QComboBox *setupMode=nullptr;
+    QLineEdit *setup=nullptr;
+    QDialog *locked=nullptr;
+    if(deposit){
+      locked=new QDialog(this);locked->setObjectName("loginEditor");locked->setWindowTitle(form->windowTitle());
+      locked->setAttribute(Qt::WA_DeleteOnClose);
+      auto layout=new QVBoxLayout(locked);layout->addWidget(form);locked->resize(440,550);
+      setVaultEditor(locked);
+      locked->installEventFilter(&form->revealGuard);
+      connect(form->buttons,&QDialogButtonBox::rejected,locked,&QDialog::reject);
+      auto shortcut=new QShortcut(QKeySequence("Ctrl+L"),locked);
+      connect(shortcut,&QShortcut::activated,locked,&QDialog::reject);
+      connect(locked,&QDialog::finished,this,[this,form,locked]{
+        form->clear();if(editor==locked)setVaultEditor(nullptr);
+      });
+    }else{
+      auto extras=form->group();
+      setup=NativeEditor::line("loginTotp",{},8192,true);
+      setup->setPlaceholderText("Base32 key or otpauth://totp/ URI");
+      if(form->old.hasTotp){
+        setupMode=new QComboBox;setupMode->setObjectName("loginTotpMode");
+        setupMode->addItems({"Keep existing","Replace","Remove"});
+        extras->addRow("Authenticator",setupMode);extras->addRow(setup);setup->hide();
+        connect(setupMode,&QComboBox::currentIndexChanged,form,[setup](int mode){
+          setup->setVisible(mode==1);if(mode!=1)setup->setText({});
+        });
+      }else extras->addRow("Authenticator",setup);
+      notes=NativeEditor::multiline("loginNotes",form->old.notes);
+      form->shownNotes=editablePlainText(*notes);extras->addRow("&Notes",notes);
+    }
+    connect(form->buttons,&QDialogButtonBox::accepted,form,[this,form,locked,mayDeposit,origin,user,secret,setupMode,setup,notes,fresh]{
+      form->mask();
+      if(locked?(!mayDeposit()||editor!=locked):!ownsNative(form))return;
+      LoginData accepted;
+      accepted.title=form->title->text();accepted.origin=origin->text();
+      accepted.username=user->text();accepted.password=secret->text();
+      if(!locked){
+        accepted.notes=unchangedField(editablePlainText(*notes),form->shownNotes,form->old.notes);
+        accepted.writeNotes=accepted.notes!=form->old.notes;
+        accepted.setup=setup->text();
+        accepted.writeSetup=setupMode?setupMode->currentIndex()!=0:!accepted.setup.isEmpty();
+        if(setupMode&&setupMode->currentIndex()==1&&accepted.setup.trimmed().isEmpty()){
+          form->warn("Enter a replacement setup key or choose Keep existing.");setup->setFocus();return;
+        }
+      }
+      if(!accepted.valid()){
+        form->warn("Enter a title and password and check the field lengths.");return;
+      }
+      if(locked){locked->accept();queueLogin(accepted);return;}
+      if(!fresh&&accepted.same(form->old)){cancelNative(form);return;}
+      auto data=accepted.encoded();
+      if(!fresh)data.prepend(reference(form->ref));
+      writeNative(form,fresh?MYPASS_INSERT:MYPASS_REPLACE,std::move(data));
+    });
+    if(locked){locked->open();form->title->setFocus();}
+    else showNative(form);
+  }
+  void editSupplemental(bool fresh,SupplementalData &original,Ref expected={}) {
+    if(!canEditNative(fresh,expected))return;
+    const bool card=original.card();
+    struct SupplementalForm final : NativeEditor {
+      using NativeEditor::NativeEditor;
+      SupplementalData old{SupplementalKind::Card};
+      QString shownAddress;
+      void clear() override {
+        NativeEditor::clear();wipeText(shownAddress);
+        for(auto value:{&old.title,&old.holder,&old.number,&old.cvv,&old.name,&old.email,&old.phone,&old.address,&old.lastFour})wipeText(*value);
+      }
+    };
+    auto form=new SupplementalForm(card?(fresh?"New card":"Edit card"):(fresh?"New identity":"Edit identity"),
+                                   expected,"supplementalTitle",original.title);
+    form->old=std::move(original);
+    auto fields=form->group();fields->addRow("&Title",form->title);
+    if(card){
+      auto holder=NativeEditor::line("cardHolder",form->old.holder);
+      fields->addRow("&Cardholder",holder);
+      auto secrets=form->group();
+      auto secretRow=[form,secrets,fresh](bool number){
+        const QString name=number?"cardNumber":"cardCvv";
+        auto field=NativeEditor::line(name,{},number?19:4,true);
+        auto button=form->revealButton(field,number?"cardRevealNumber":"cardRevealCvv","cardRevealed");
+        const QString label=number?"Card number":"Security code (optional)";
+        auto row=new QHBoxLayout;row->addWidget(field,1);row->addWidget(button);
+        QComboBox *mode=nullptr;
+        if(fresh)secrets->addRow(label,row);
+        else{
+          mode=new QComboBox;mode->setObjectName(name+"Mode");
+          mode->addItem(number?"Keep •••• "+form->old.lastFour:QString("Keep"),int(SupplementalSecretMode::Keep));
+          mode->addItem("Replace",int(SupplementalSecretMode::Replace));
+          if(!number)mode->addItem("Clear",int(SupplementalSecretMode::Clear));
+          secrets->addRow(label,mode);secrets->addRow(row);
+          field->hide();button->hide();
+          connect(mode,&QComboBox::currentIndexChanged,form,[form,field,button,mode]{
+            form->mask();field->setText({});
+            const bool replace=mode->currentData().toInt()==int(SupplementalSecretMode::Replace);
+            field->setVisible(replace);button->setVisible(replace);
+          });
+        }
+        return std::make_pair(field,mode);
+      };
+      const auto number=secretRow(true);
+      auto month=new QSpinBox;month->setObjectName("cardMonth");month->setRange(1,12);month->setValue(form->old.month);
+      auto year=new QSpinBox;year->setObjectName("cardYear");year->setRange(1000,9999);year->setValue(form->old.year);
+      auto expiry=new QHBoxLayout;expiry->addWidget(month);expiry->addWidget(year);secrets->addRow("Expiry month / year",expiry);
+      const auto cvv=secretRow(false);
+      secrets->addRow(form->revealed);
+      connect(form->buttons,&QDialogButtonBox::accepted,form,[this,form,fresh,number,cvv,holder,month,year]{
+        form->mask();if(!ownsNative(form))return;
+        SupplementalData data(form->old.kind);data.title=form->title->text();data.holder=holder->text();
+        const auto n=fresh?SupplementalSecretMode::Replace:SupplementalSecretMode(number.second->currentData().toInt());
+        const auto c=fresh?(cvv.first->text().isEmpty()?SupplementalSecretMode::Clear:SupplementalSecretMode::Replace)
+                          :SupplementalSecretMode(cvv.second->currentData().toInt());
+        if(n==SupplementalSecretMode::Replace)data.number=number.first->text();
+        if(c==SupplementalSecretMode::Replace)data.cvv=cvv.first->text();
+        data.month=month->value();data.year=year->value();
+        saveSupplemental(form,fresh,form->old,data,n,c);
+      });
+    }else{
+      auto name=NativeEditor::line("identityName",form->old.name);
+      auto email=NativeEditor::line("identityEmail",form->old.email);
+      auto phone=NativeEditor::line("identityPhone",form->old.phone,128);
+      auto address=NativeEditor::multiline("identityAddress",form->old.address);
+      form->shownAddress=editablePlainText(*address);
+      fields->addRow("&Name",name);fields->addRow("&Email",email);fields->addRow("&Phone",phone);fields->addRow("&Address",address);
+      connect(form->buttons,&QDialogButtonBox::accepted,form,[this,form,fresh,name,email,phone,address]{
+        if(!ownsNative(form))return;
+        SupplementalData data(form->old.kind);
+        data.title=form->title->text();data.name=name->text();data.email=email->text();data.phone=phone->text();
+        data.address=unchangedField(editablePlainText(*address),form->shownAddress,form->old.address);
+        saveSupplemental(form,fresh,form->old,data,SupplementalSecretMode::Keep,SupplementalSecretMode::Keep);
+      });
+    }
+    showNative(form);
+  }
+  void saveSupplemental(NativeEditor *form,bool fresh,const SupplementalData &original,const SupplementalData &data,
+                        SupplementalSecretMode n,SupplementalSecretMode c) {
+    if(!data.typedValid(fresh,n,c)){
+      form->warn(data.card()?"Enter a title and check the selected card fields."
+                            :"Enter a title and fields within supported UTF-8 limits.");
+      return;
+    }
+    if(!fresh&&data.unchangedTyped(original,n,c)){cancelNative(form);return;}
+    auto bytes=data.typedEncoded(n,c);
+    if(!fresh)bytes.prepend(reference(form->ref));
+    writeNative(form,fresh?MYPASS_INSERT_SUPPLEMENTAL:MYPASS_REPLACE_SUPPLEMENTAL,std::move(bytes));
+  }
+  void editAuthenticator(bool fresh,Ref expected={},int alg=1,int count=6,int seconds=30) {
+    if(!canEditNative(fresh,expected))return;
+    auto form=new NativeEditor(fresh?"New authenticator":"Edit authenticator",expected,"totpTitle");
+    auto fields=form->group();
+    auto issuer=NativeEditor::line("totpIssuer"),account=NativeEditor::line("totpAccount");
+    if(!fresh){
+      const auto &r=rows.at(index());
+      form->title->setText(r.title);issuer->setText(r.origin);account->setText(r.username);
+    }
+    auto help=new QLabel(fresh?"You can’t reveal this key after saving.":"Leave the setup key blank to keep the current key.");
+    help->setTextFormat(Qt::PlainText);help->setWordWrap(true);
+    fields->addRow(help);fields->addRow("&Title",form->title);fields->addRow("&Issuer (optional)",issuer);
+    fields->addRow("&Account",account);
+    auto setup=form->group();
+    auto seed=new SeedLineEdit;seed->setObjectName("totpSeed");seed->setAccessibleName("Authenticator secret key");
+    seed->setPlaceholderText("Uppercase Base32, without padding");
+    auto clearKey=new QPushButton("Clear key");clearKey->setObjectName("clearTotpSeed");clearKey->setAutoDefault(false);
+    if(!fresh){
+      auto replace=new QCheckBox("Replace setup key");replace->setObjectName("replaceSetupKey");
+      setup->addRow(replace);
+      seed->setEnabled(false);clearKey->setEnabled(false);
+      connect(replace,&QCheckBox::toggled,form,[seed,clearKey](bool enabled){
+        if(!enabled)clearKey->click();
+        seed->setEnabled(enabled);clearKey->setEnabled(enabled);
+        if(enabled)seed->setFocus();
+      });
+    }
+    auto keyRow=new QHBoxLayout;keyRow->addWidget(seed,1);keyRow->addWidget(clearKey);setup->addRow("Setup key",keyRow);
+    auto algorithm=new QComboBox;algorithm->setObjectName("totpAlgorithm");
+    algorithm->addItem("Choose algorithm",0);algorithm->addItem("SHA-1",1);
+    algorithm->addItem("SHA-256",2);algorithm->addItem("SHA-512",3);
+    auto digits=new QComboBox;digits->setObjectName("totpDigits");
+    digits->addItem("Choose digits",0);digits->addItem("6",6);digits->addItem("8",8);
+    auto period=new QSpinBox;period->setObjectName("totpPeriod");period->setRange(0,300);
+    period->setSpecialValueText("Choose period");period->setSuffix(" s");
+    algorithm->setCurrentIndex(algorithm->findData(alg));
+    digits->setCurrentIndex(digits->findData(count));period->setValue(seconds);
+    setup->addRow("&Algorithm",algorithm);setup->addRow("&Digits",digits);setup->addRow("&Period",period);
+    auto syncSave=[form,seed]{
+      const bool blocked=seed->rejectedInput();
+      form->buttons->button(QDialogButtonBox::Save)->setEnabled(!blocked);
+      form->warn(blocked?"Input rejected. Clear the key and enter at most 205 uppercase Base32 characters.":"");
+    };
+    connect(seed,&QLineEdit::inputRejected,form,syncSave);
+    connect(seed,&QLineEdit::textChanged,form,syncSave);
+    connect(clearKey,&QPushButton::clicked,form,[seed,syncSave]{seed->clearInput();syncSave();seed->setFocus();});
+    connect(form->buttons,&QDialogButtonBox::accepted,form,[this,form,fresh,issuer,account,seed,algorithm,digits,period,syncSave,alg,count,seconds]{
+      if(!ownsNative(form))return;
+      if(seed->rejectedInput()){syncSave();return;}
+      auto text=seed->text();Buffer key,accepted;key.bytes=text.toUtf8();wipeText(text);
+      if(!encodeTotp(accepted,form->title->text(),issuer->text(),account->text(),key.bytes,
+                     algorithm->currentData().toInt(),digits->currentData().toInt(),period->value(),
+                     fresh?nullptr:&form->ref)){
+        form->warn(fresh?"Enter a title, account, canonical Base32 setup key and valid settings.":
+                          "Check the title, account and settings. A new key must be uppercase Base32.");return;
+      }
+      if(!fresh && key.bytes.isEmpty()){
+        const auto &original=rows.at(index());
+        if(original.title==form->title->text() && original.origin==issuer->text() &&
+           original.username==account->text() && algorithm->currentData().toInt()==alg &&
+           digits->currentData().toInt()==count && period->value()==seconds)return cancelNative(form);
+      }
+      if(!fresh && !key.bytes.isEmpty() && !seed->isEnabled())return;
+      const int op=fresh?MYPASS_INSERT_TOTP:(key.bytes.isEmpty()?MYPASS_EDIT_TOTP_METADATA:MYPASS_REPLACE_TOTP);
+      writeNative(form,op,std::move(accepted.bytes));
+    });
+    showNative(form);
+  }
+  bool cleanupRequested=false;
+  static bool startupCleanup() {
+    static bool pending=QCoreApplication::arguments().mid(1)==QStringList{"clean-duplicates"};
+    return std::exchange(pending,false);
   }
   void receive(int op, Answer &a) {
+    // A retry may see a different vault. Consume consent on the first exchange receipt.
+    const bool cleanup=op==MYPASS_EXCHANGE && std::exchange(cleanupRequested,false);
+    if (cleanup && (a.status<0 || linked.isEmpty())) {
+      moveWarning="Cleanup did not run. Check sync and start cleanup again.";
+      std::fprintf(stderr,"MYPASS_CLEANUP_WAITING_FOR_LINK\n");
+    }
+    if (op==MYPASS_CLEAN_DUPLICATES && a.status<0) {
+      std::fprintf(stderr,"MYPASS_CLEANUP_FAILED %d\n",a.status);
+      cleanupRequested=false;
+      if (a.status==MYPASS_TOO_LARGE || a.status==MYPASS_INVALID || a.status==MYPASS_CANCELED ||
+          a.status==MYPASS_STALE_ITEM || a.status==MYPASS_UNAVAILABLE || a.status==MYPASS_TOO_LATE) {
+        busy=false;
+        moveWarning="Cleanup could not finish. Review duplicate logins.";
+        return reload();
+      }
+    }
 #ifdef MYPASS_TEST_HARNESS
-    if(op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED||op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT)
+    if(op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED||op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_PASSKEY_CREATE)
       std::fprintf(stderr,"Portable native actor receipt: op=%d status=%d activeWindow=%d active=%d\n",op,a.status,int(isActiveWindow()),int(active));
 #endif
-    if (op == MYPASS_EXCHANGE && a.status == MYPASS_UNAVAILABLE) {
-      syncWarning = "Sync pending. Check MySync and unlock again.";
+    if (op == MYPASS_EXCHANGE && (a.status == MYPASS_UNAVAILABLE ||
+        a.status == MYPASS_CANCELED || a.status == MYPASS_TOO_LATE || a.status == MYPASS_BUSY)) {
+      syncWarning = "Sync pending.";
+      if (active && !linked.isEmpty() && !syncRetry.isActive()) syncRetry.start(15000);
       busy = false;
       return reload();
     }
@@ -2031,6 +3055,56 @@ class Window final : public QWidget {
       wipe(a.payload.bytes);busy=false;hideReveal();controls();
       status.setText("Code expired. Show or copy a new code.");return;
     }
+    if (movingOp==op && dispatchedMoves && a.status<0) {
+      dispatchedMoves=0;
+      const int committed=movingTotal-moves.size();
+      if (committed) scheduleExchange();
+      if (a.definitelyNotCommitted && !recovering()) {
+        const auto saved=listPosition();
+        for (const auto &ref:std::as_const(moves)) hiddenMoves.remove(reference(ref));
+        moves.clear();movingOp=0;
+        filter();
+        restorePosition(saved);
+        if (committed) moveWarning=(inTrash ?
+            QString("Restored %1 of %2 items. The rest remain in Trash.") :
+            QString("Moved %1 of %2 items to Trash. The rest were not changed.")).arg(committed).arg(movingTotal);
+        if (a.status==MYPASS_TOO_LARGE || a.status==MYPASS_INVALID || a.status==MYPASS_CANCELED ||
+            a.status==MYPASS_UNAVAILABLE || a.status==MYPASS_MISSING || a.status==MYPASS_CLOCK) {
+          wipe(a.payload.bytes);
+          if (!committed) moveWarning="Could not move the selected items. The list has been refreshed.";
+          busy=false;
+          return reload();
+        }
+      } else {
+        moves.clear();movingOp=0;
+      }
+    }
+    if(native&&native->pending==op){
+      if(a.status==MYPASS_COMMITTED)closeNative();
+      else if(a.definitelyNotCommitted&&!recovering()&&
+              (a.status==MYPASS_INVALID||a.status==MYPASS_STALE_ITEM||a.status==MYPASS_CANCELED||
+               a.status==MYPASS_TOO_LARGE||a.status==MYPASS_CLOCK||a.status==MYPASS_UNAVAILABLE)){
+        wipe(a.payload.bytes);busy=false;native->pending=0;
+        native->stale=a.status==MYPASS_STALE_ITEM;
+        native->warn(native->stale?"This item changed. Cancel to reload the latest version.":
+                     a.status==MYPASS_TOO_LARGE?"The entry is too large to save.":
+                     a.status==MYPASS_CLOCK?"Check the device clock and retry.":
+                     "Could not save. Check the fields and try again.");
+        controls();return;
+      }
+    }
+    if(draft&&(op==MYPASS_PORTABLE_EDIT_FORM||op==MYPASS_PORTABLE_EDIT_BATCH)&&!recovering()&&
+       (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_INVALID||
+        a.status==MYPASS_MISSING||a.status==MYPASS_TOO_LARGE||a.status==MYPASS_CLOCK||
+        a.status==MYPASS_STALE_ITEM||a.status==MYPASS_CANCELED||a.status==MYPASS_TOO_LATE)){
+      wipe(a.payload.bytes);busy=false;
+      portableEditError(a.status==MYPASS_AUTHENTICATION?"Verification failed. Try again.":
+                        a.status==MYPASS_STALE_ITEM?"Approval expired or the entry changed. Retry Save to verify.":
+                        a.status==MYPASS_TOO_LARGE?"The changes are too large to save.":
+                        a.status==MYPASS_INVALID?"Check the field values and authenticator setup key.":
+                        "Could not apply this edit. Try again.");
+      return;
+    }
     if (a.status == MYPASS_STALE_ITEM && a.definitelyNotCommitted &&
         itemTargetOperation(op) && active && !recovering()) {
       wipe(a.payload.bytes);
@@ -2041,23 +3115,33 @@ class Window final : public QWidget {
       staleItemRefresh = true;
       return reload(false);
     }
-    if((op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP)&&
-       (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_TOO_LATE)){
-      wipe(a.payload.bytes);busy=false;controls();hideReveal();
-      if(portableValue)portableValue->setText(a.status==MYPASS_AUTHENTICATION?"Verification failed":"Unavailable");
+    if (op==MYPASS_DUPLICATES && (a.status==MYPASS_UNAVAILABLE || a.status==MYPASS_TOO_LARGE ||
+        a.status==MYPASS_CANCELED || a.status==MYPASS_TOO_LATE)) {
+      wipe(a.payload.bytes);busy=false;controls();
+      status.setText("Could not check for duplicates. Try again.");return;
+    }
+    if ((op==MYPASS_ATTACHMENTS || op==MYPASS_READ_ATTACHMENT || op==MYPASS_ATTACH || op==MYPASS_ARCHIVE) &&
+        (a.status==MYPASS_UNAVAILABLE || a.status==MYPASS_MISSING || a.status==MYPASS_INVALID ||
+         a.status==MYPASS_TOO_LARGE || a.status==MYPASS_AUTHENTICATION || a.status==MYPASS_CLOCK ||
+         a.status==MYPASS_CANCELED)) {
+      wipe(a.payload.bytes);wipeText(savePath);saveSize=-1;busy=false;controls();
+      status.setText(op==MYPASS_ARCHIVE ? "Could not change the archive status." :
+                     a.status==MYPASS_TOO_LARGE ? "The attachment exceeds the file or vault size limit." :
+                     "The attachment is unavailable. No files were changed.");
       return;
     }
-    if((op==MYPASS_PORTABLE_EDIT_PREPARE||op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO)&&
-       (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_INVALID||
-       a.status==MYPASS_MISSING||a.status==MYPASS_TOO_LARGE||a.status==MYPASS_CLOCK||a.status==MYPASS_CANCELED)){
-      wipe(a.payload.bytes);busy=false;portableEditSelector={};controls();
-      status.setText(a.status==MYPASS_AUTHENTICATION?"Verification failed":"Edit not applied");
-      if(portableValue)portableValue->setText(status.text());return;
+    if((op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||op==MYPASS_PORTABLE_PREVIEW)&&
+       (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_TOO_LATE||
+        a.status==MYPASS_TOO_LARGE||a.status==MYPASS_MISSING)){
+      wipe(a.payload.bytes);busy=false;controls();hideReveal();
+      status.setText(a.status==MYPASS_AUTHENTICATION?"Verification failed":"Field unavailable");
+      return;
     }
-    if((op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT)&&
+    if((op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_PASSKEY_CREATE)&&
        (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_MISSING||
-        a.status==MYPASS_STALE_ITEM||a.status==MYPASS_CANCELED||a.status==MYPASS_TOO_LATE||a.status==MYPASS_INVALID)){
-      wipe(a.payload.bytes);busy=false;finishPasskey(nullptr,a.status==MYPASS_UNAVAILABLE);controls();return;
+        a.status==MYPASS_STALE_ITEM||a.status==MYPASS_CANCELED||a.status==MYPASS_TOO_LATE||a.status==MYPASS_INVALID||
+        a.status==MYPASS_IMPORT_CONFLICT||a.status==MYPASS_TOO_LARGE||a.status==MYPASS_BUSY)){
+      wipe(a.payload.bytes);busy=false;finishPasskey(nullptr,a.status==MYPASS_UNAVAILABLE&&op!=MYPASS_DESKTOP_PASSKEY_CREATE);controls();return;
     }
     if((op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED)&&
        (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_MISSING||a.status==MYPASS_STALE_ITEM||a.status==MYPASS_CANCELED||a.status==MYPASS_TOO_LATE||a.status==MYPASS_INVALID)){
@@ -2076,15 +3160,16 @@ class Window final : public QWidget {
       retire(true, a.status == MYPASS_MISSING);
       return;
     }
-    const bool expiringSuccess = op == MYPASS_CREATE || op == MYPASS_UNLOCK ||
+    const bool expiringSuccess = op==MYPASS_TOTP_OPTIONS || op==MYPASS_LOGIN_NOTES || op==MYPASS_DUPLICATES || op==MYPASS_ATTACHMENTS || op==MYPASS_READ_ATTACHMENT ||
+                                 op == MYPASS_CREATE || op == MYPASS_UNLOCK ||
                                  op == MYPASS_LIVE || op == MYPASS_TRASH ||
                                  op == MYPASS_PREVIEW_LIVE || op == MYPASS_PREVIEW_TRASH ||
                                  op == MYPASS_READ_LOCAL || op == MYPASS_RECONCILE ||
                                  op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
                                  op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH ||
                                  op==MYPASS_PREVIEW_PORTABLE_LIVE||op==MYPASS_PREVIEW_PORTABLE_TRASH||
-                                 op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_EDIT_PREPARE||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
-                                 op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED;
+                                 op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_EDIT_FORM||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
+                                 op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_PASSKEY_CREATE||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED;
     if (expiringSuccess && mypass_local_v2_now_ms() >= a.deadline) {
       wipe(a.payload.bytes);
       if (op == MYPASS_CREATE)
@@ -2095,8 +3180,36 @@ class Window final : public QWidget {
     busy = false;
     const auto &b = a.payload.bytes;
     switch (op) {
+    case MYPASS_DELETE:
+    case MYPASS_TRASH_BATCH:
+    case MYPASS_RESTORE:
+      if (movingOp==op && dispatchedMoves) {
+        moves.remove(0,dispatchedMoves);
+        dispatchedMoves=0;
+        if (moves.isEmpty()) movingOp=0;
+        refreshAfterMove=true;
+        scheduleExchange();
+        return continueActions();
+      }
+      break;
+    case MYPASS_CLEAN_DUPLICATES: {
+      const auto count=[&](int i){return qFromLittleEndian<quint32>(b.constData()+4*i);};
+      const auto moved=count(0),restored=count(1),ambiguous=count(2),groups=count(3);
+      std::fprintf(stderr,"MYPASS_CLEANUP %u %u %u %u\n",moved,restored,ambiguous,groups);
+      moveWarning=QString("Moved %1 to Trash, restored %2. %3 groups need review.").arg(moved).arg(restored).arg(ambiguous);
+      if (moved || restored) scheduleExchange();
+      return reload();
+    }
     case MYPASS_EXCHANGE:
-      if(active&&!linked.isEmpty()&&directory){request(MYPASS_EXCHANGE_PORTABLE);return;}
+      if (cleanup && !linked.isEmpty()) {
+        request(MYPASS_CLEAN_DUPLICATES);
+        return;
+      }
+      if (a.sameSnapshot) {
+        controls();
+        status.setText(currentStatus());
+        return;
+      }
       break;
     case MYPASS_EXCHANGE_PORTABLE:
       wipe(a.payload.bytes);break;
@@ -2105,8 +3218,12 @@ class Window final : public QWidget {
       requiresUnlock = true;
       refreshIdle(bootMs());
       {
-        QSignalBlocker block(&tabs);
-        tabs.setCurrentIndex(0);
+        QSignalBlocker block(&kinds), sidebar(navigation);
+        const auto saved=QSettings("ItsMeSamey","MyPass").value("section/"+stayKey()).toString();
+        const int section=op==MYPASS_CREATE ? 0 : qMax(0,kinds.findText(saved,Qt::MatchExactly));
+        inTrash=section==trashType;
+        kinds.setCurrentIndex(section);
+        navigation->setCurrentRow(section);
       }
       if (recovering()) {
         recoveryOnly = true;
@@ -2116,6 +3233,16 @@ class Window final : public QWidget {
       }
       active = created = true;
       if (authenticatedVault && a.verifiedOrigin != Id{}) authenticatedVault(a.verifiedOrigin);
+      if (op==MYPASS_UNLOCK && startupCleanup()) {
+        if (!linked.isEmpty()) cleanupRequested=true;
+        else if (configuredLink.state==LinkState::Unlinked) {
+          request(MYPASS_CLEAN_DUPLICATES);
+          return;
+        } else {
+          moveWarning="Check the sync link before cleanup.";
+          std::fprintf(stderr,"MYPASS_CLEANUP_WAITING_FOR_LINK\n");
+        }
+      }
       if (!linked.isEmpty()) {
         watchProvider();
         scheduleExchange();
@@ -2129,19 +3256,44 @@ class Window final : public QWidget {
     case MYPASS_PREVIEW_PORTABLE_LIVE:
     case MYPASS_PREVIEW_PORTABLE_TRASH:
       if (!parsePreview(b, op == MYPASS_PREVIEW_TRASH || op == MYPASS_PREVIEW_TOTP_TRASH||op==MYPASS_PREVIEW_PORTABLE_TRASH,
-                        quint32(rows.size()), previewTotal, rows,
+                        quint32(loadingRows.size()), previewTotal, loadingRows,
                         op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH,
                         op==MYPASS_PREVIEW_PORTABLE_LIVE||op==MYPASS_PREVIEW_PORTABLE_TRASH)) {
         retire(true);
         return;
       }
-      if (rows.size() < previewTotal) {
-        request(op, previewOffset(quint32(rows.size())));
+      if (loadingRows.size() < previewTotal) {
+        request(op, previewOffset(quint32(loadingRows.size())));
         return;
       }
-      showRows();
+      {
+        const auto saved=listPosition();
+        refreshingList=false;
+        const auto previous=restoreSelection;
+        // Keep only masked login cards for the exact same immutable revision.
+        const bool keepLogin=!inTrash && previous!=Id{} && previous==inlineRef.id &&
+            std::any_of(loadingRows.cbegin(),loadingRows.cend(),[this](const Row &r) {
+              return r.kind==6 && !r.trashed && !r.conflict && r.ref.id==inlineRef.id &&
+                     r.ref.revision==inlineRef.revision;
+            });
+        clearRows(keepLogin,true);
+        rows.swap(loadingRows);
+        // A confirmed move can be queued while an earlier page refresh is in flight.
+        hiddenMoves.clear();
+        for (const auto &ref:std::as_const(moves)) hiddenMoves.insert(reference(ref));
+        restoreSelection=previous;
+        const bool finished=reviewing() && !pruneDuplicates();
+        showRows();
+        if (finished) status.setText("No more matches in this review.");
+        else restorePosition(saved);
+      }
+      if (qEnvironmentVariableIntValue("MYPASS_OFFER_RETRY")==1 && hasBitwardenCopy()) {
+        qunsetenv("MYPASS_OFFER_RETRY");
+        QTimer::singleShot(0,this,[this]{retryBitwarden();});
+      }
       if (std::exchange(staleItemRefresh,false))
         status.setText(withRetirementWarning("Entry changed. Open it again.",sessionWarning));
+      if (!moveWarning.isEmpty()) status.setText(withRetirementWarning(std::exchange(moveWarning,QString{}),sessionWarning));
       return;
     case MYPASS_DESKTOP_FILL_DISCOVER:{controls();chooseNativeFill(b);wipe(a.payload.bytes);return;}
     case MYPASS_DESKTOP_FILL_SELECTED:{
@@ -2152,34 +3304,63 @@ class Window final : public QWidget {
     case MYPASS_DESKTOP_PASSKEY_DISCOVER:{
       controls();choosePasskey(b);wipe(a.payload.bytes);return;
     }
+    case MYPASS_DESKTOP_PASSKEY_CREATE:
     case MYPASS_DESKTOP_PASSKEY_ASSERT:{
       controls();
       const auto obj=QJsonDocument::fromJson(b).object();
-      if(passkeyRequest&&passkeyReply&&isActiveWindow()&&validPasskeyAssertion(*passkeyRequest,obj))
+      if(passkeyRequest&&passkeyReply&&isActiveWindow()&&validPasskeyResult(*passkeyRequest,obj))
         finishPasskey(&b);
       else finishPasskey(nullptr);
-      wipe(a.payload.bytes);return;
+      wipe(a.payload.bytes);
+      if(op==MYPASS_DESKTOP_PASSKEY_CREATE){scheduleExchange();reload();}
+      return;
     }
+    case MYPASS_LOGIN_NOTES: {
+      const Ref expected{a.readItem,a.readRevision};
+      if (selectedRef(expected) && rows.at(index()).kind==1 && rows.at(index()).hasNotes &&
+          b.size()<=65536 && b.isValidUtf8()) {
+        inlineRef=expected;
+        loginNotes.setText(QString::fromUtf8(b));
+        loginNotes.setVisible(!b.isEmpty());
+      }
+      wipe(a.payload.bytes);
+      controls();
+      return;
+    }
+    case MYPASS_DUPLICATES:
+      controls();
+      if (!inTrash && kinds.currentIndex()!=trashType) reviewDuplicates(b);
+      wipe(a.payload.bytes);return;
+    case MYPASS_ATTACHMENTS:{
+      const Ref expected{a.readItem,a.readRevision};
+      if (selectedRef(expected) && inlineRef.id==expected.id && inlineRef.revision==expected.revision)
+        showAttachments(b,expected);
+      wipe(a.payload.bytes);controls();return;
+    }
+    case MYPASS_READ_ATTACHMENT:
+      saveAttachment(a);wipe(a.payload.bytes);controls();return;
     case MYPASS_PORTABLE_PREVIEW:{
       const Ref expected{a.readItem,a.readRevision};controls();
       if(selectedRef(expected))openPortable(b,expected);
       wipe(a.payload.bytes);return;
     }
-    case MYPASS_PORTABLE_EDIT_PREPARE:{
-      const Ref expected{a.readItem,a.readRevision};controls();editPortableSelected(b,expected);wipe(a.payload.bytes);return;
+    case MYPASS_PORTABLE_EDIT_FORM:{
+      const Ref expected{a.readItem,a.readRevision};
+      receivePortableForm(b,expected);wipe(a.payload.bytes);return;
     }
-    case MYPASS_PORTABLE_EDIT_COMMIT:
-    case MYPASS_PORTABLE_UNDO:
-      if(a.status==MYPASS_COMMITTED&&!linked.isEmpty())return exchange();
+    case MYPASS_PORTABLE_EDIT_BATCH:
+      closePortableEditor();
+      if(a.status==MYPASS_COMMITTED) scheduleExchange();
       return reload();
     case MYPASS_PORTABLE_FIELD:
     case MYPASS_PORTABLE_TOTP:{
       const Ref expected{a.readItem,a.readRevision};controls();
-      if(!portableDialog||!portableValue||!portableDialog->isActiveWindow()||!selectedRef(expected)||
-         portableRef.id!=expected.id||portableRef.revision!=expected.revision||portableEpoch!=revealEpoch||
+      if(!portableValue||!isActiveWindow()||!selectedRef(expected)||!portablePanel->isVisible()||
+         inlineRef.id!=expected.id||inlineRef.revision!=expected.revision||portableEpoch!=revealEpoch||
          portableKind!=a.portableKind||(portableKind!=8&&portableIndex!=a.portableIndex)){
         wipe(a.payload.bytes);return;
       }
+      if (portableCopy) portableValue.clear();
       if(op==MYPASS_PORTABLE_TOTP){
         TotpCode code;
         if(!code.decode(b)){wipe(a.payload.bytes);return;}
@@ -2200,6 +3381,17 @@ class Window final : public QWidget {
       }
       return;
     }
+    case MYPASS_TOTP_OPTIONS: {
+      const Ref expected{a.readItem,a.readRevision};
+      controls();
+      if(codeIntentEpoch!=revealEpoch || !selectedRef(expected) || !isActiveWindow() ||
+         intent!=ReadIntent::Edit || rows.at(index()).kind!=5)return;
+      if(b.size()!=6)return retire(true);
+      const int alg=quint8(b[0]),digits=quint8(b[1]);
+      const auto period=qFromLittleEndian<quint32>(b.constData()+2);
+      if(alg<1||alg>3||(digits!=6&&digits!=8)||period<1||period>300)return retire(true);
+      return editAuthenticator(false,expected,alg,digits,int(period));
+    }
     case MYPASS_TOTP_CODE: {
       const Ref expected{a.readItem,a.readRevision};
       TotpCode code;
@@ -2207,7 +3399,7 @@ class Window final : public QWidget {
       wipe(a.payload.bytes);
       controls();
       if(!decoded){retire(true);return;}
-      if(codeIntentEpoch!=revealEpoch||!selectedRef(expected)||!isActiveWindow()||rows.at(index()).kind!=5){
+      if(codeIntentEpoch!=revealEpoch||!selectedRef(expected)||!isActiveWindow()||!nativeCode(rows.at(index()))){
         hideReveal();return;
       }
       code.window.wallAtCopy=a.totpWallAtCopy; code.window.bootAtCopy=a.totpBootAtCopy;
@@ -2221,7 +3413,8 @@ class Window final : public QWidget {
         else status.setText("Code expired. Show or copy a new code.");
       }else if(intent==ReadIntent::View){
         codeWindow=code.window;
-        revealed.setText(code.digits);revealed.show();updateCodeTime();
+        auto &digits=rows.at(index()).kind==1 ? linkedCode : revealed;
+        digits.setText(code.digits);digits.show();updateCodeTime();
       }
       return;
     }
@@ -2301,14 +3494,8 @@ class Window final : public QWidget {
         const auto object = doc.object();
         if (parse.error == QJsonParseError::NoError && object.size() == 1) {
           const auto value = object.value("login").toObject();
-          if (value.size() == 4 && value.value("title").isString() &&
-              value.value("origin").isString() && value.value("username").isString() &&
-              value.value("password").isString()) {
-            login.title = value.value("title").toString();
-            login.origin = value.value("origin").toString();
-            login.username = value.value("username").toString();
-            login.password = value.value("password").toString();
-            isLogin = login.valid();
+          if (login.decode(value)) {
+            isLogin = true;
           } else {
             const auto note = object.value("secure_note").toObject();
             if (note.size() == 2 && note.value("title").isString() &&
@@ -2335,7 +3522,13 @@ class Window final : public QWidget {
           QTimer::singleShot(5000, this, [this, tag] { if (revealLease == tag) hideReveal(); });
         } else if (intent == ReadIntent::View) {
           if (isLogin) detailInfo.setText("Login\n\nUsername: " + login.username + "\nWebsite: " + login.origin + "\nPassword: ••••••••");
-          else if (isNote) detailInfo.setText("Secure note\n\n" + body);
+          else if (isNote && rows.at(index()).kind==2) {
+            inlineRef=expected;
+            detailInfo.setText(body.isEmpty()?QStringLiteral("Empty note"):body);
+            detailInfo.show();
+            displayBarcode(body);
+            request(MYPASS_ATTACHMENTS,reference(expected));
+          }
         }
       } else if (isLogin)
         editLogin(false, login, expected);
@@ -2364,9 +3557,11 @@ class Window final : public QWidget {
     default:
       break;
     }
-    if (!linked.isEmpty() && (op == MYPASS_INSERT || op == MYPASS_REPLACE ||
-        op == MYPASS_DELETE || op == MYPASS_RESTORE || op == MYPASS_RECONCILE))
-      return exchange();
+    if (!linked.isEmpty() && (op==MYPASS_ATTACH || op==MYPASS_ARCHIVE || op == MYPASS_INSERT || op == MYPASS_REPLACE ||
+        op == MYPASS_INSERT_TOTP || op == MYPASS_REPLACE_TOTP || op == MYPASS_EDIT_TOTP_METADATA ||
+        op == MYPASS_INSERT_SUPPLEMENTAL || op == MYPASS_REPLACE_SUPPLEMENTAL ||
+        op == MYPASS_DELETE || op == MYPASS_TRASH_BATCH || op == MYPASS_RESTORE || op == MYPASS_RECONCILE))
+      scheduleExchange();
     reload();
   }
   // Runtime files are hints only. The account and every frame are checked anew.
@@ -2387,15 +3582,18 @@ class Window final : public QWidget {
   // a timer must never poll a busy actor or an open dialog.
   void armPendingSync(bool restart = false) {
     const bool ready = pendingSync && active && !stop && !failed &&
-                       !linked.isEmpty() && !recovering() && !busy && !editor;
+                       !linked.isEmpty() && !recovering() && !busy && !editor &&
+                       !pendingDetail && !movingOp && !refreshAfterMove;
     if (!ready) {
       if (syncWake.isActive()) syncWake.stop();
       return;
     }
     if (restart || !syncWake.isActive()) syncWake.start(250);
   }
-  void setVaultEditor(QDialog *next) {
+  void setVaultEditor(QWidget *next) {
     editor = next;
+    if (!next && (pendingDetail || movingOp || refreshAfterMove))
+      QTimer::singleShot(0,this,[this]{continueActions();});
     armPendingSync();
   }
   void scheduleExchange() {
@@ -2408,6 +3606,7 @@ class Window final : public QWidget {
     if (busy || editor) return scheduleExchange();
     pendingSync = false;
     syncWake.stop();
+    syncRetry.stop();
     hideReveal();
     request(MYPASS_EXCHANGE);
   }
@@ -2453,16 +3652,24 @@ class Window final : public QWidget {
     QTimer::singleShot(8000,probe,[probe]{probe->kill();});
     probe->start(ownCommand(),{"sync","--discover"}, QIODevice::ReadOnly);
   }
-  // Run on the vault worker. Retirement waits for the helper to exit.
+  // The synchronous MySync identity check runs only on the vault worker.
   bool identifyAccount(QString &account) {
     Id origin{};
     PendingWrite pending;
     if (stop || !directory->prepare(false, origin, pending) ||
         expectedOrigin == Id{} || origin != expectedOrigin || pending.id != Id{})
       return false;
+#if defined(MYPASS_MYSYNC_API) && !defined(MYPASS_TEST_HARNESS)
+    mysync_identity identity{};
+    if (mysync_v1_abi_version()!=1 || mysync_v1_vault_identity(&identity)!=MYSYNC_OK || stop)
+      return false;
+    const QByteArray output(reinterpret_cast<const char *>(identity.account),sizeof identity.account);
+    const QByteArray device(reinterpret_cast<const char *>(identity.device),sizeof identity.device);
+    if (QByteArray::fromHex(device).toHex()!=device) return false;
+#else
     QProcess child;
     child.setStandardErrorFile(QProcess::nullDevice());
-    child.start(helperDir + "/centeral-passwords", {"--identity"}, QIODevice::ReadOnly);
+    child.start(helperDir + "/mysync", {"kv", "--identity"}, QIODevice::ReadOnly);
     if (!child.waitForStarted(3000) || stop) return false;
     QDeadlineTimer deadline(5000);
     while (child.state() != QProcess::NotRunning) {
@@ -2478,9 +3685,71 @@ class Window final : public QWidget {
     auto output = child.readAllStandardOutput();
     if (output.size() != 65 || !output.endsWith('\n')) return false;
     output.chop(1);
+#endif
     if (QByteArray::fromHex(output).toHex() != output) return false;
     account = QString::fromLatin1(output);
     return true;
+  }
+  bool hasBitwardenCopy() const {
+    if (!directory) return false;
+    const QFileInfo file(QFile::decodeName(path+".bitwarden-import"));
+    return file.isFile() && !file.isSymLink();
+  }
+  void retryBitwarden() {
+    if (!active || busy || editor || failed || recovering() || stop || !hasBitwardenCopy()) return;
+    if (configuredLink.state!=LinkState::Unlinked &&
+        (configuredLink.state!=LinkState::Linked || linked.isEmpty() || linked!=configuredLink.account)) {
+      status.setText("Unlock again to verify the sync link before importing.");
+      return;
+    }
+    hideReveal();
+    const auto epoch=generation;
+    auto box=new QMessageBox(QMessageBox::Question,"Retry Bitwarden import",
+        "Add supported new items from the encrypted Bitwarden copy on this device? "
+        "Existing entries will be kept.",QMessageBox::Yes|QMessageBox::Cancel,this);
+    box->setDefaultButton(QMessageBox::Cancel);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    setVaultEditor(box);
+    connect(box,&QDialog::finished,this,[this,epoch](int answer){
+      setVaultEditor(nullptr);
+      if (answer!=QMessageBox::Yes || epoch!=generation || !active || busy || stop ||
+          failed || recovering() || !hasBitwardenCopy()) return;
+      busy=true;
+      controls();
+      status.setText("Checking the encrypted Bitwarden copy…");
+      QMetaObject::invokeMethod(worker,[this,epoch,account=linked,link=configuredLink] {
+        if (stop) return;
+        const auto now=directory->observeLink(expectedOrigin);
+        const bool valid=directory->check(false) && now.state==link.state && now.account==account &&
+                         now.device==link.device && now.inode==link.inode;
+        if (stop) return;
+        const auto result=valid ? core.retryImport(account,&stop)
+                                : QStringLiteral("Vault or sync link changed. Unlock again before importing.");
+        QMetaObject::invokeMethod(this,[this,epoch,result] {
+          if (epoch!=generation || stop || !active) return;
+          busy=false;
+          importNotice=result;
+          reload();
+          scheduleExchange();
+          QTimer::singleShot(15000,this,[this,epoch,result] {
+            if (epoch!=generation || importNotice!=result) return;
+            const bool visible=status.text()==currentStatus();
+            importNotice.clear();
+            if (visible) status.setText(currentStatus());
+          });
+        },Qt::QueuedConnection);
+      },Qt::QueuedConnection);
+    });
+    box->open();
+  }
+  // Worker only. Recheck the exact marker if a registry update briefly owns the root.
+  LinkObservation observeAvailableLink(Id origin) {
+    auto state=directory->observeLink(origin);
+    for (int i=0; i<4 && !stop && state.state==LinkState::Unavailable; ++i) {
+      QThread::msleep(10);
+      state=directory->observeLink(origin);
+    }
+    return state;
   }
   void changeSync(bool enable) {
     if (!directory || !active || busy || stop || recovering()) return;
@@ -2509,19 +3778,19 @@ class Window final : public QWidget {
     busy=true; controls();
     QMetaObject::invokeMethod(worker,[this,origin,ownerEpoch] {
       QString account;
-      // Recheck local marker before launching even an identity helper.
-      const auto observed=directory->observeLink(origin);
+      // Recheck the local marker before contacting MySync.
+      const auto observed=observeAvailableLink(origin);
       const bool ok=observed.state==LinkState::Unlinked && identifyAccount(account);
       QMetaObject::invokeMethod(this,[this,origin,ownerEpoch,ok,account,observed] {
         if (ownerEpoch!=generation) return;
         busy=false;
         applyLink(observed,{}); controls();
         if (!ok) {
-          status.setText(linkWarning.isEmpty()?QStringLiteral("Open MySync and try again."):currentStatus());
+          status.setText(linkWarning.isEmpty()?QStringLiteral("MySync is unavailable. Try again."):currentStatus());
           return;
         }
         auto box=new QMessageBox(QMessageBox::Question,"Sync with MySync",
-            "Lock and link logins and Trash to this account?\n"+account,QMessageBox::Cancel|QMessageBox::Yes,this);
+            "Lock and sync this vault, including Trash, with this MySync account?\n"+account,QMessageBox::Cancel|QMessageBox::Yes,this);
         box->setAttribute(Qt::WA_DeleteOnClose);
         box->setDefaultButton(QMessageBox::Cancel);
         setVaultEditor(box);
@@ -2568,11 +3837,12 @@ class Window final : public QWidget {
     auto input = std::make_shared<Buffer>();
     input->bytes = std::move(data);
     auto epoch = generation;
+    const auto selection=selectionEpoch;
     const PendingWrite prior{uncertainOp, uncertain, target};
     const QByteArray requestedLink=linked, bootstrapAccount=incoming;
     QMetaObject::invokeMethod(
         worker,
-        [this, input, op, epoch, prior, requestedLink, bootstrapAccount] {
+        [this, input, op, epoch, prior, requestedLink, bootstrapAccount, selection] {
           auto result = std::make_shared<Answer>();
           PendingWrite pending = prior;
           LinkAttempt linkAttempt;
@@ -2602,7 +3872,7 @@ class Window final : public QWidget {
           if (op != MYPASS_UNLOCK && op != MYPASS_CREATE) wipe(input->bytes);
           QMetaObject::invokeMethod(
               this,
-              [this, result, op, epoch, pending, input, linkAttempt] {
+              [this, result, op, epoch, pending, input, linkAttempt, selection] {
                 if (generation != epoch) {
                   // Only the single job being retired can contribute a receipt.
                   if (stop && generation == epoch + 1) {
@@ -2635,7 +3905,14 @@ class Window final : public QWidget {
                   } else sessionWarning.clear();
                 }
                 wipe(input->bytes);
-                receive(op, *result);
+                if (selection!=selectionEpoch && itemTargetOperation(op) &&
+                    result->durable==Id{} && result->status==MYPASS_OK) {
+                  wipe(result->payload.bytes);
+                  if (op==MYPASS_READ_LOCAL && intent==ReadIntent::Browser) finishBrowser(nullptr);
+                  if(op==MYPASS_PORTABLE_EDIT_FORM)closePortableEditor();
+                  busy=false;controls();
+                } else receive(op, *result);
+                continueActions();
               },
               Qt::QueuedConnection);
         },
@@ -2697,7 +3974,7 @@ class Window final : public QWidget {
     Answer result;
     if (op==MYPASS_UNLOCK && directory) {
       linkAttempt.checked=true;
-      linkAttempt.observed=directory->observeLink(expectedOrigin);
+      linkAttempt.observed=observeAvailableLink(expectedOrigin);
       linkAttempt.effective.clear();
       if (linkAttempt.observed.state==LinkState::Linked && !stop) {
         const auto account=linkAttempt.observed.account;
@@ -2711,25 +3988,32 @@ class Window final : public QWidget {
       result.status=MYPASS_UNAVAILABLE;
       linkAttempt.checked=true;
       linkAttempt.effective.clear();
-      linkAttempt.observed=directory->observeLink(expectedOrigin);
+      linkAttempt.observed=observeAvailableLink(expectedOrigin);
       auto matches=[&] { return linkAttempt.observed.state==LinkState::Linked &&
           !requestedLink.isEmpty() && linkAttempt.observed.account==requestedLink; };
       if (matches() && !stop) {
         QString account;
         const bool identity=identifyAccount(account) && account.toLatin1()==requestedLink;
-        // The identity helper ran outside the root metadata lock. Recheck
+        // Identity was checked outside the root metadata lock. Recheck
         // the same unique link immediately before the actual exchange.
         linkAttempt.observed=directory->observeLink(expectedOrigin);
         if (matches() && !stop) {
           linkAttempt.effective=requestedLink;
           if (identity) {
+            // Publications atomically replace the document. Hold the old inode
+            // across exchange to prevent reuse. This is only a repaint hint.
+            local::Fd before(::open(path.constData(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
             result=core.call(op,requestedLink,&stop);
+            struct stat prior{},current{};
+            result.sameSnapshot=before.get()>=0 && !::fstat(before.get(),&prior) &&
+                !::lstat(path.constData(),&current) && S_ISREG(current.st_mode) &&
+                prior.st_dev==current.st_dev && prior.st_ino==current.st_ino;
             linkAttempt.observed=directory->observeLink(expectedOrigin);
             if (!matches()) linkAttempt.effective.clear();
           }
         }
       }
-    } else result = core.call(op,data,&stop);
+    } else result = core.call(op,data,&stop,op==MYPASS_DESKTOP_PASSKEY_CREATE?&cancelRegistration:nullptr);
     core.beforeWrite = {};
     if (op == MYPASS_CREATE && result.durable != Id{})
       expectedOrigin = result.durable;
@@ -2746,7 +4030,7 @@ class Window final : public QWidget {
           expectedOrigin = {};
         return result;
       }
-      const bool noChange=(op==MYPASS_PORTABLE_EDIT_COMMIT||op==MYPASS_PORTABLE_UNDO)&&
+      const bool noChange=op==MYPASS_PORTABLE_EDIT_BATCH&&
           result.status==MYPASS_OK&&result.payload.bytes.isEmpty();
       if ((!noChange&&result.status != MYPASS_COMMITTED) ||
           (op != MYPASS_CREATE && !directory->confirmed(reserved))) {
@@ -2808,7 +4092,7 @@ public:
     if (requiresUnlock && !unsafe) configuredLink={LinkState::Unavailable,{}};
     setup();
     QTimer::singleShot(0,this,[this]{
-      if (requiresUnlock && !unsafe && expectedOrigin != Id{} && !busy && password.text().isEmpty()) {
+      if (requiresUnlock && !unsafe && expectedOrigin != Id{} && !busy && !editor && password.text().isEmpty()) {
         cache.bind(expectedOrigin);
         Buffer saved;
         if (resume->isChecked() && cache.restore(saved.bytes)) {
@@ -2830,6 +4114,7 @@ public:
   }
   void finishPasskey(const QByteArray *assertion,bool unavailable=false) {
     if(!passkeyReply)return;
+    if(passkeyRequest&&passkeyRequest->create)cancelRegistration=true;
     auto reply=std::exchange(passkeyReply,{});
     passkeyRequest.reset();
     if(passkeyDialog){auto dialog=passkeyDialog;passkeyDialog.clear();dialog->reject();}
@@ -2842,18 +4127,24 @@ public:
     reply(result);
   }
   bool offerNativeFill(const BrowserFillRequest &data,std::function<void(const QByteArray*)> reply){
-    if(!canOfferBrowser()||tabs.currentIndex()!=0)return false;
+    if(!canOfferBrowser())return false;
     nativeFillRequest=data;nativeFillReply=std::move(reply);hideReveal();
     request(MYPASS_DESKTOP_FILL_DISCOVER,data.coreJson());return true;
   }
   bool offerPasskey(const BrowserPasskeyRequest &requestData,std::function<void(const QByteArray*,bool)> reply) {
-    if(!canOfferBrowser()||tabs.currentIndex()!=0)return false;
+    if(!canOfferBrowser())return false;
     passkeyRequest=requestData;passkeyReply=std::move(reply);hideReveal();
-    request(MYPASS_DESKTOP_PASSKEY_DISCOVER,requestData.coreJson());
+    if(requestData.create){
+      QTimer::singleShot(0,this,[this,id=requestData.id]{
+        if(!passkeyRequest||!passkeyRequest->create||passkeyRequest->id!=id)return;
+        if(!active||busy||stop||editor||recovering()){finishPasskey(nullptr);return;}
+        choosePasskey("[]");
+      });
+    }else request(MYPASS_DESKTOP_PASSKEY_DISCOVER,requestData.coreJson());
     return true;
   }
   bool offerBrowser(const QString &origin, std::function<void(const LoginData *)> reply) {
-    if (!canOfferBrowser() || !browserOrigin(origin) || tabs.currentIndex()!=0) return false;
+    if (!canOfferBrowser() || !browserOrigin(origin) || inTrash) return false;
     requestedSite=origin;
     browserReply=std::move(reply);
     browserSite.setText(origin);
@@ -2865,14 +4156,17 @@ public:
     // Only a unique eligible account can be preselected. With multiple
     // app/site logins the user must choose the exact row before Fill.
     QTreeWidgetItem *only=nullptr;
-    for (int n=0; n<tree.topLevelItemCount(); ++n) {
-      auto item=tree.topLevelItem(n);
+    for (QTreeWidgetItemIterator iter(&tree,QTreeWidgetItemIterator::NoChildren); *iter; ++iter) {
+      auto item=*iter;
       const auto &r=rows.at(item->data(0,Qt::UserRole).toInt());
       if (item->isHidden() || !browserEligible(r,origin)) continue;
       if (only) { only=nullptr; break; }
       only=item;
     }
-    if (only) tree.setCurrentItem(only);
+    if (only) {
+      if (only->parent()) only->parent()->setExpanded(true);
+      tree.setCurrentItem(only);
+    }
     controls();
     return true;
   }
@@ -2880,7 +4174,7 @@ public:
   void setVaultName(const QString &name) { vaultName.setText(name); controls(); }
   bool isCreating() const { return !requiresUnlock && !created && !unsafe && !recovering(); }
   bool canSwitch() const {
-    return !active && !busy && !failed && !recoveryOnly;
+    return !active && !busy && !editor && !failed && !recoveryOnly;
   }
   void deactivate() {
     password.setText({});
@@ -2890,7 +4184,9 @@ public:
 
 private:
   void setup() {
-    setWindowTitle("MyPass");
+    setWindowTitle("My Pass");
+    syncRetry.setSingleShot(true);
+    connect(&syncRetry, &QTimer::timeout, this, [this] { scheduleExchange(); });
     syncWake.setSingleShot(true);
     connect(&syncWake, &QTimer::timeout, this, [this] { if (pendingSync) exchange(); });
     connect(&changes, &QFileSystemWatcher::directoryChanged, this, [this] { watchProvider(); });
@@ -2903,7 +4199,7 @@ private:
     idle.setTimerType(Qt::PreciseTimer);
     qApp->installEventFilter(this);
     connect(&idle, &QTimer::timeout, this, [this] { seal(); });
-    resize(760, 480);
+    resize(1060, 680);
     worker->moveToThread(&thread);
     connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
     thread.start();
@@ -2912,20 +4208,110 @@ private:
     root->setContentsMargins(0,0,0,0);
 
     heading = new smallthingz::Panel(smallthingz::Surface::Side,nullptr,QBoxLayout::LeftToRight);
-    auto bar = heading->box();
-    bar->setContentsMargins(14,8,14,8);
-    bar->setSpacing(10);
-    vaultName.setText("MyPass");
-    auto nameFont = font(); nameFont.setBold(true);
-    nameFont.setPointSizeF(nameFont.pointSizeF()*1.4);
+    heading->box()->setContentsMargins(0,0,0,0);
+    heading->box()->setSpacing(0);
+    auto launcher=QApplication::windowIcon();
+    if (launcher.isNull()) launcher=QIcon::fromTheme("org.smallthingz.MyPass",
+        QIcon(QCoreApplication::applicationDirPath()+"/../share/icons/hicolor/scalable/apps/org.smallthingz.MyPass.svg"));
+    if (launcher.isNull()) launcher=glyph("vault");
+    brandHeader=new smallthingz::Panel(smallthingz::Surface::Side,nullptr,QBoxLayout::LeftToRight);
+    brandHeader->setObjectName("brandHeader");
+    brandHeader->box()->setContentsMargins(8,8,8,8);
+    brandHeader->box()->setSpacing(8);
+    auto brand=new QLabel;
+    brand->setPixmap(launcher.pixmap(28));
+    brand->setAccessibleName("My Pass");
+    brandHeader->box()->addWidget(brand);
+    brandTitle=new QLabel("My Pass");
+    auto nameFont=font();nameFont.setBold(true);
+    nameFont.setPointSizeF(nameFont.pointSizeF()*1.25);
+    brandTitle->setFont(nameFont);
+    brandHeader->box()->addWidget(brandTitle,1);
+    heading->box()->addWidget(brandHeader);
+    auto listing=new smallthingz::Panel(smallthingz::Surface::Content,nullptr,QBoxLayout::LeftToRight);
+    listing->setObjectName("listHeader");
+    auto bar=listing->box();
+    bar->setContentsMargins(12,8,6,8);
+    bar->setSpacing(4);
+    backToList=new smallthingz::IconButton("Back to list","go-previous",QStyle::SP_ArrowBack);
+    backToList->setObjectName("backToList");
+    bar->addWidget(backToList);
+    connect(backToList,&QToolButton::clicked,this,[this]{
+      hideReveal();
+      compactDetail=false;
+      adapt();
+      tree.setFocus();
+    });
+    listTitle=new QLabel;
+    listTitle->setFont(nameFont);
+    listTitle->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    bar->addWidget(listTitle,1);
+    kinds.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    kinds.setMinimumWidth(96);
+    bar->addWidget(&kinds,1);
+    search.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    search.setMinimumWidth(86);
+    bar->addWidget(&search,1);
+    heading->box()->addWidget(listing,1);
+    detailHeader=new DetailHeader;
+    detailHeader->setObjectName("detailHeader");
+    detailHeader->box()->setContentsMargins(14,8,10,8);
+    detailHeader->box()->setSpacing(6);
+    vaultName.setText("Personal vault");
     vaultName.setFont(nameFont);
-    vaultName.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
-    auto brand = new QLabel;
-    brand->setPixmap(glyph("vault").pixmap(24));
-    bar->addWidget(brand);
-    bar->addWidget(&vaultName,1);
-    bar->addWidget(&tabs);
-    bar->addWidget(&kinds);
+    vaultName.setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Preferred);
+    detailHeader->box()->addWidget(&vaultName);
+    detailHeader->box()->addStretch();
+    heading->box()->addWidget(detailHeader);
+    findButton=new smallthingz::IconButton("Search vault","edit-find",QStyle::SP_FileDialogContentsView);
+    findButton->setObjectName("toggleSearch");
+    findButton->setCheckable(true);
+    findButton->setToolTip("Search vault (Ctrl+F)");
+    bar->addWidget(findButton);
+    groupButton=new smallthingz::IconButton("Group by","view-group",QStyle::SP_FileDialogListView);
+    groupButton->setObjectName("groupVault");
+    auto groups=new QMenu(groupButton);
+    auto modes=new QActionGroup(groups);
+    for (const auto mode:{Group::None,Group::Site,Group::Domain,Group::Username}) {
+      const QString label=mode==Group::None ? "No grouping" : mode==Group::Site ? "Site" :
+                          mode==Group::Domain ? "Domain" : "Username";
+      auto action=groups->addAction(label);
+      action->setCheckable(true);
+      action->setChecked(mode==grouping);
+      modes->addAction(action);
+      connect(action,&QAction::triggered,this,[this,mode,label]{
+        if (!active || busy || stop || recovering() || failed || grouping==mode) return;
+        const auto i=index();
+        if (i>=0 && !rows.at(i).conflict) restoreSelection=rows.at(i).ref.id;
+        grouping=mode;
+        groupButton->setToolTip(mode==Group::None ? QStringLiteral("Group by") : "Group by "+label);
+        showRows();
+      });
+    }
+    reviewAction=new QAction("Review duplicate logins",this);
+    reviewAction->setObjectName("reviewDuplicates");
+    reviewAction->setToolTip("Find logins with the same host, username and password, ignoring URL paths.");
+    connect(reviewAction,&QAction::triggered,this,[this]{
+      if (!active || busy || inTrash || reviewing() || editor || stop || failed || browserReply || recovering()) return;
+      hideReveal();
+      request(MYPASS_DUPLICATES);
+    });
+    smallthingz::compact(*groups);
+    groupButton->setMenu(groups);
+    groupButton->setPopupMode(QToolButton::InstantPopup);
+    bar->addWidget(groupButton);
+    newButton=new smallthingz::IconButton("New item","list-add",QStyle::SP_FileDialogNewFolder);
+    newButton->setObjectName("newItem");
+    auto create=new QMenu(newButton);
+    create->addAction("New login",&addLogin,&QPushButton::click);
+    create->addAction("New secure note",&add,&QPushButton::click);
+    create->addAction("New barcode",this,&Window::newBarcode);
+    for (auto *button:{&addCard,&addIdentity,&addTotp})
+      create->addAction(button->text(),button,&QPushButton::click);
+    smallthingz::compact(*create);
+    newButton->setMenu(create);
+    newButton->setPopupMode(QToolButton::InstantPopup);
+    bar->addWidget(newButton);
     symbol(lock,"system-lock-screen","Lock vault");
     lock.setFixedWidth(32);
     lock.setToolTip("Lock vault (Ctrl+L)");
@@ -2941,6 +4327,60 @@ private:
     sync = vaultMenu->addAction("Sync with MySync");
     sync->setCheckable(true);
     sync->setObjectName("syncPasswords");
+    fetchIcons=vaultMenu->addAction("Fetch site icons");
+    fetchIcons->setObjectName("fetchSiteIcons");
+    fetchIcons->setCheckable(true);
+    fetchIcons->setToolTip("Contacts visible login sites directly over HTTPS. Icons are cached for seven days.");
+    vaultMenu->setToolTipsVisible(true);
+    const auto iconKey="icons/"+stayKey();
+    fetchIcons->setChecked(QSettings("ItsMeSamey","MyPass").value(iconKey,true).toBool());
+    connect(fetchIcons,&QAction::triggered,this,[this,iconKey](bool on){
+      QSettings("ItsMeSamey","MyPass").setValue(iconKey,on);
+      if (on) return iconRefresh.start();
+      mp::clearFavicons();
+      for (QTreeWidgetItemIterator it(&tree,QTreeWidgetItemIterator::NoChildren); *it; ++it) {
+        const int i=(*it)->data(0,Qt::UserRole).toInt();
+        if (i>=0 && i<rows.size() && categoryIndex(rows.at(i).kind)==1)
+          (*it)->setIcon(0,glyph(typeSymbol(1)));
+      }
+    });
+    iconRefresh.setSingleShot(true);
+    iconRefresh.setInterval(70);
+    connect(&iconRefresh,&QTimer::timeout,this,&Window::updateLoginIcons);
+    connect(tree.verticalScrollBar(),&QScrollBar::valueChanged,this,[this]{iconRefresh.start();});
+    connect(&tree,&QTreeWidget::itemExpanded,this,[this]{iconRefresh.start();});
+    connect(&tree,&QTreeWidget::itemCollapsed,this,[this]{iconRefresh.start();});
+    recentTrash=vaultMenu->addAction("Hide Trash items older than 30 days");
+    recentTrash->setCheckable(true);
+    recentTrash->setToolTip("Only affects this device. Turn off to see all deleted items.");
+    const auto recentKey="recentTrash/"+stayKey();
+    recentTrash->setChecked(QSettings("ItsMeSamey","MyPass").value(recentKey,false).toBool());
+    connect(recentTrash,&QAction::triggered,this,[this,recentKey](bool on){
+      QSettings("ItsMeSamey","MyPass").setValue(recentKey,on);
+      if (inTrash) filter();
+    });
+    vaultMenu->addAction(reviewAction);
+    auto clean=vaultMenu->addAction("Clean up duplicate logins");
+    connect(clean,&QAction::triggered,this,[this]{
+      if (!active || busy || stop || editor || recovering() || movingOp || browserReply) return;
+      const auto owner=generation;
+      QMessageBox box(QMessageBox::Question,"Clean up duplicate logins",
+          "Check this whole vault, including Trash? Filters do not limit cleanup. For the same site, username and password, move redundant logins to Trash and restore copies with extra details. Keep conflicting copies.",
+          QMessageBox::Yes|QMessageBox::Cancel,this);
+      box.setDefaultButton(QMessageBox::Cancel);
+      setVaultEditor(&box);
+      const int answer=box.exec();
+      setVaultEditor(nullptr);
+      if (answer!=QMessageBox::Yes || owner!=generation || busy || stop || !active) return;
+      if (!linked.isEmpty()) {cleanupRequested=true;exchange();}
+      else if (configuredLink.state==LinkState::Unlinked) request(MYPASS_CLEAN_DUPLICATES);
+      else status.setText("Check the sync link before cleanup.");
+    });
+    auto retry=vaultMenu->addAction("Retry Bitwarden import");
+    retry->setObjectName("retryBitwardenImport");
+    retry->setVisible(hasBitwardenCopy());
+    connect(vaultMenu,&QMenu::aboutToShow,this,[this,retry]{ retry->setVisible(hasBitwardenCopy()); });
+    connect(retry,&QAction::triggered,this,[this]{ retryBitwarden(); });
     vaultMenu->addSeparator();
     auto createVault = vaultMenu->addAction("Create another vault");
     createVault->setObjectName("anotherVault");
@@ -2979,14 +4419,11 @@ private:
     smallthingz::compact(*vaultMenu);
     settings->setMenu(vaultMenu);
     settings->setPopupMode(QToolButton::InstantPopup);
-    bar->addWidget(settings);
-    bar->addWidget(&lock);
+    detailHeader->box()->addWidget(settings);
+    detailHeader->box()->addWidget(&lock);
     heading->setObjectName("vaultHeader");
     root->addWidget(heading);
-    tabs.addTab(glyph("view-grid"),"All items");
-    tabs.addTab(glyph("edit-delete"),"Trash");
-    tabs.setShape(QTabBar::RoundedNorth);
-    kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities", "Authenticators", "SSH keys", "Bank accounts", "Driver licences", "Passports"});
+    kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities", "Authenticator", "Files", "Barcodes", "Archive", "Trash"});
     kinds.setObjectName("types");
     tree.setHeaderLabels({"Item", "Type", "Username"});
     tree.setRootIsDecorated(false);
@@ -2994,6 +4431,11 @@ private:
     tree.setMouseTracking(true);
     tree.setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     tree.setSelectionBehavior(QAbstractItemView::SelectRows);
+    tree.setSelectionMode(QAbstractItemView::ExtendedSelection);
+    tree.setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    tree.setDragEnabled(false);
+    tree.setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(&tree,&QWidget::customContextMenuRequested,this,&Window::rowActions);
     tree.setUniformRowHeights(true);
     tree.setAccessibleName("Vault entries");
     search.setObjectName("searchVault");
@@ -3026,9 +4468,9 @@ private:
     addIdentity.setObjectName("newIdentity");
     addTotp.setObjectName("newAuthenticator");
     move.setObjectName("move");
+    archiveItem.setObjectName("archive");
     edit.setObjectName("edit");
     resolve.setObjectName("resolve");
-    smallthingz::useFlatTabs(&tabs);
     smallthingz::useSlimBars(tree, "vault");
     auto gate = gatePanel.box();
     gate->setContentsMargins(16,12,16,12);
@@ -3045,8 +4487,8 @@ private:
     for (QWidget *control : QList<QWidget *>{&enter,&password,&confirmation,&lock,&search,&kinds})
       control->setMinimumHeight(unit+16);
     auto mark=new QLabel;
-    mark->setPixmap(glyph("vault").pixmap(56));
-    auto appName=new QLabel("MyPass");
+    mark->setPixmap(launcher.pixmap(56));
+    auto appName=new QLabel("My Pass");
     auto brandFont=font();brandFont.setBold(true);brandFont.setPointSizeF(font().pointSizeF()*1.85);
     appName->setFont(brandFont);
     gate->addStretch();
@@ -3074,6 +4516,15 @@ private:
     formLayout->addWidget(&password);
     formLayout->addWidget(&confirmation);
     formLayout->addWidget(&enter);
+    depositLogin.setObjectName("depositLogin");
+    depositLogin.setFlat(true);
+    depositLogin.setIcon(glyph("list-add"));
+    formLayout->addWidget(&depositLogin);
+    connect(&depositLogin, &QPushButton::clicked, this, [this] {
+      password.setText({});
+      LoginData login;
+      editLogin(true, login, {}, true);
+    });
     gate->addWidget(form, 0, Qt::AlignHCenter);
     gate->addStretch();
     root->addWidget(&gatePanel, 1);
@@ -3105,8 +4556,12 @@ private:
     layout->addWidget(sidebar);
     layout->addWidget(page,1);
     rail=sidebar;
-    auto listLayout = page->box();
-    listLayout->setContentsMargins(16,12,16,12);
+    auto pageLayout = page->box();
+    pageLayout->setContentsMargins(16,12,16,12);
+    listPane=new QWidget;
+    listPane->setObjectName("listPane");
+    auto listLayout=new QVBoxLayout(listPane);
+    listLayout->setContentsMargins(0,0,0,0);
     listLayout->setSpacing(10);
     auto offer = new smallthingz::Panel(smallthingz::Surface::Side,nullptr,QBoxLayout::LeftToRight);
     browserBar=offer;
@@ -3122,44 +4577,29 @@ private:
     auto cancel = new QPushButton("Cancel");
     cancel->setObjectName("cancelBrowser");
     offer->box()->addWidget(cancel);
-    listLayout->addWidget(offer);
+    pageLayout->addWidget(offer);
     connect(cancel,&QPushButton::clicked,this,[this]{ finishBrowser(nullptr); });
     connect(&fillLogin,&QPushButton::clicked,this,[this]{
       if (isActiveWindow() && !QApplication::activeModalWidget() && fillable())
         readSelected(ReadIntent::Browser);
     });
     kinds.setAccessibleName("Filter by item type");
-    centerSpace = new QSpacerItem(0,0);
-    listLayout->addItem(centerSpace);
-    emptyMark=new QLabel;
-    emptyTitle=new QLabel;
-    emptyTitle->setFont(titleFont);
-    listLayout->addWidget(emptyMark,0,Qt::AlignCenter);
-    listLayout->addWidget(emptyTitle,0,Qt::AlignCenter);
-    auto actions = creationRow = new QHBoxLayout;
-    actions->addStretch();
-    actions->addWidget(&search,1);
-    addLogin.setText("New login");
-    addLogin.setFixedWidth(qMax(116,addLogin.fontMetrics().horizontalAdvance(addLogin.text())+40));
-    addLogin.setMinimumHeight(unit+16);
-    addLogin.setShortcut(QKeySequence::New);
-    addLogin.setToolTip("New login (Ctrl+N)");
-    addLogin.setProperty("smallthingzPrimary",true);
-    actions->addWidget(&addLogin);
-    symbol(add,"document-new","New secure note");
-    add.setFixedSize(32,unit+16);
-    actions->addWidget(&add);
-    otherTypes=new smallthingz::IconButton("More item types","list-add",QStyle::SP_FileIcon);
-    auto menu=new QMenu(otherTypes);
-    for(auto *b:{&addCard,&addIdentity,&addTotp}) {
-      b->setParent(&vaultPanel);
-      b->hide();
-      menu->addAction(b->text(),b,&QPushButton::click);
+    auto actions = new QHBoxLayout;
+    reviewLabel.setText("Matching host, username and password. URL paths may differ.");
+    reviewLabel.setWordWrap(true);
+    actions->addWidget(&reviewLabel,1);
+    doneReview.setObjectName("finishDuplicateReview");
+    actions->addWidget(&doneReview);
+    connect(&doneReview,&QPushButton::clicked,this,[this]{
+      if (!active || busy || !reviewing()) return;
+      duplicateGroups.clear();
+      showRows();
+    });
+    for (auto *button:{&addLogin,&add,&addCard,&addIdentity,&addTotp}) {
+      button->setParent(&vaultPanel);
+      button->hide();
     }
-    otherTypes->setMenu(menu);
-    otherTypes->setPopupMode(QToolButton::InstantPopup);
-    actions->addWidget(otherTypes);
-    actions->addStretch();
+    connect(new QShortcut(QKeySequence::New,this),&QShortcut::activated,&addLogin,&QPushButton::click);
     listLayout->addLayout(actions);
     entries = new QSplitter;
     entries->setChildrenCollapsible(false);
@@ -3172,9 +4612,9 @@ private:
     auto head=new QHBoxLayout;
     head->addWidget(detailMark);
     head->addWidget(&detailTitle,1);
-    head->addWidget(&edit);head->addWidget(&replaceSeed);head->addWidget(&move);
+    head->addWidget(&edit);head->addWidget(&replaceSeed);head->addWidget(&archiveItem);head->addWidget(&move);
     detailLayout->addLayout(head);
-    for (auto *label : {&detailTitle,&detailInfo,&revealed,&codeTime,&loginUser,&loginSite}) {
+    for (auto *label : {&detailTitle,&detailInfo,&revealed,&codeTime,&loginUser,&loginSite,&linkedCode,&loginNotes}) {
       label->setTextFormat(Qt::PlainText); label->setWordWrap(true);
       label->setTextInteractionFlags(Qt::NoTextInteraction);
       label->setMinimumWidth(0);
@@ -3182,7 +4622,7 @@ private:
     detailTitle.setFont(titleFont);
     detailInfo.setObjectName("detailInformation");
     revealed.setObjectName("detailRevealedPassword");
-    view.setObjectName("details"); reveal.setObjectName("revealPassword");
+    reveal.setObjectName("revealPassword");
     copy.setObjectName("copyPassword");
     showCode.setObjectName("showTotpCode");copyCode.setObjectName("copyTotpCode");
     replaceSeed.setObjectName("replaceTotpSeed");codeTime.setObjectName("totpCodeExpiry");
@@ -3194,8 +4634,8 @@ private:
     symbol(copy,"edit-copy","Copy password");
     symbol(showCode,"view-reveal","Show one-time code");
     symbol(copyCode,"edit-copy","Copy one-time code");
-    symbol(replaceSeed,"document-edit","Replace authenticator");
-    for(auto *b:{&edit,&move,&copy,&reveal,&copyCode,&showCode,&replaceSeed})
+    symbol(replaceSeed,"document-edit","Edit authenticator");
+    for(auto *b:{&edit,&archiveItem,&move,&copy,&reveal,&copyCode,&showCode,&replaceSeed})
       b->setFixedSize(30,30);
     loginFields=new QWidget;
     auto fields=new QVBoxLayout(loginFields);
@@ -3233,6 +4673,11 @@ private:
     secret->addWidget(&copy);
     field("Website",loginSite);
     detailLayout->addWidget(loginFields);
+    portablePanel=new QWidget;
+    portablePanel->setObjectName("portableDetails");
+    auto importedFields=new QVBoxLayout(portablePanel);
+    importedFields->setContentsMargins(0,4,0,4);importedFields->setSpacing(6);
+    portablePanel->hide();detailLayout->addWidget(portablePanel);
     supplementalPanel=new QWidget;
     auto extraFields=new QVBoxLayout(supplementalPanel);
     extraFields->setContentsMargins(0,4,0,4);extraFields->setSpacing(4);
@@ -3258,14 +4703,42 @@ private:
     }
     supplementalPanel->hide();detailLayout->addWidget(supplementalPanel);
     detailLayout->addWidget(&detailInfo);
+    barcode.setObjectName("noteBarcode");
+    barcode.setAlignment(Qt::AlignCenter);
+    barcode.setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    barcode.hide();
+    detailLayout->addWidget(&barcode);
+    attachments=new QWidget;
+    auto files=new QVBoxLayout(attachments);
+    files->setContentsMargins(0,6,0,0);
+    auto attach=new QPushButton(glyph("mail-attachment"),"Attach file…");
+    attach->setObjectName("attachFile");
+    attach->setToolTip("Add a file or photo up to 1 MiB");
+    files->addWidget(attach,0,Qt::AlignLeft);
+    attachmentRows=new QVBoxLayout;
+    files->addLayout(attachmentRows);
+    attachments->hide();detailLayout->addWidget(attachments);
+    connect(attach,&QPushButton::clicked,this,[this]{
+      if (index()>=0) chooseAttachment(rows.at(index()).ref);
+    });
     codeSlot = detailLayout;
     detailLayout->addWidget(&revealed);
     revealed.setFont(titleFont);
+    linkedCode.setObjectName("linkedTotpCode");
+    linkedCode.setAccessibleName("One-time code");
+    linkedCode.setFont(titleFont);
+    linkedCode.hide();
+    detailLayout->addWidget(&linkedCode);
     detailLayout->addWidget(&codeTime);
     auto tools=new QHBoxLayout;
-    for(auto *b:{&view,&showCode,&copyCode}) tools->addWidget(b);
+    tools->addWidget(&codeCaption);
+    for(auto *b:{&showCode,&copyCode}) tools->addWidget(b);
     tools->addStretch();
     detailLayout->addLayout(tools);
+    loginNotes.setObjectName("loginNotesDetail");
+    loginNotes.setAccessibleName("Notes");
+    loginNotes.hide();
+    detailLayout->addWidget(&loginNotes);
     detailLayout->addStretch();
     detailPane = new QScrollArea;
     detailPane->setWidgetResizable(true);
@@ -3276,15 +4749,31 @@ private:
     detailPane->setWidget(detail);
     tree.setFrameShape(QFrame::NoFrame);
     tree.viewport()->setAutoFillBackground(false);
-    entries->addWidget(&tree);
-    entries->addWidget(detailPane);
+    detailStack=new QStackedWidget;
+    detailStack->setObjectName("detailColumn");
+    auto placeholder=new smallthingz::Panel(smallthingz::Surface::Side);
+    auto hint=new QLabel("Select an item to view its details");
+    hint->setAlignment(Qt::AlignCenter);
+    hint->setWordWrap(true);
+    placeholder->box()->addWidget(hint,1);
+    detailStack->addWidget(placeholder);
+    detailStack->addWidget(detailPane);
+    entries->addWidget(listPane);
+    entries->addWidget(detailStack);
     entries->setSizes({360,350});
     entries->setStretchFactor(0,1);
     entries->setStretchFactor(1,2);
-    listLayout->addWidget(entries,1);
-    bottomSpace = new QSpacerItem(0,0);
-    listLayout->addItem(bottomSpace);
+    pageLayout->addWidget(entries,1);
+    listLayout->addWidget(&tree,1);
+    emptyTitle=new QLabel(tree.viewport());
+    emptyTitle->setObjectName("emptyVaultList");
+    emptyTitle->setAttribute(Qt::WA_TransparentForMouseEvents);
+    emptyTitle->setWordWrap(true);
+    emptyTitle->setAlignment(Qt::AlignCenter);
     // Keep the toolbar, navigation and details on the same column grid.
+    // The splitter must allow resizing below the breakpoint that hides it.
+    vaultPanel.setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
+    heading->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     vaultPanel.setObjectName("vaultBody");
     root->addWidget(&vaultPanel,1);
     root->addWidget(&resolve);
@@ -3319,17 +4808,48 @@ private:
       }
     });
     connect(&confirmation, &QLineEdit::returnPressed, &enter, &QPushButton::click);
-    connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) { if (state != Qt::ApplicationActive) hideReveal(); });
+    connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) { if (state != Qt::ApplicationActive) {
+      hideReveal();
+      if(passkeyRequest&&passkeyRequest->create)finishPasskey(nullptr);
+    } });
     connect(&lock, &QPushButton::clicked, this, [this] { seal(); });
-    connect(&tabs, &QTabBar::currentChanged, this, [this] {
-      restoreSelection = {};
-      finishBrowser(nullptr);
-      if (active && !busy && !recovering())
-        reload(false);
+    connect(&kinds,&QComboBox::currentIndexChanged,this,[this](int category){
+      if (active && !recovering() && !browserReply && category>=0)
+        QSettings("ItsMeSamey","MyPass").setValue("section/"+stayKey(),kinds.itemText(category));
+      compactDetail=false;
+      const bool trash=category==trashType;
+      if (reviewing() && category!=1) {
+        duplicateGroups.clear();
+        showRows();
+        if (trash) continueActions();
+        return;
+      }
+      if (trash==inTrash) return filter();
+      if (!active || recovering()) return;
+      filter();
+      continueActions();
     });
-    connect(&tree, &QTreeWidget::currentItemChanged, this,
-            [this] { showDetail(); controls(); });
-    connect(&kinds, &QComboBox::currentIndexChanged, this, [this] { filter(); });
+    connect(&tree,&QTreeWidget::currentItemChanged,this,[this]{
+      ++selectionEpoch;
+      pendingDetail=false;
+      if (refreshingList) {
+        const int i=index();
+        restoreSelection=i>=0 && !rows.at(i).conflict ? rows.at(i).ref.id : Id{};
+      }
+      showDetail();
+      controls();
+    });
+    auto openCompact=[this](QTreeWidgetItem *item,int){
+      if (threeColumns() || item!=tree.currentItem() || item->childCount() ||
+          tree.selectedItems().size()!=1 || QApplication::keyboardModifiers()!=Qt::NoModifier) return;
+      compactDetail=true;
+      adapt();
+    };
+    connect(&tree,&QTreeWidget::itemClicked,this,openCompact);
+    connect(&tree,&QTreeWidget::itemActivated,this,openCompact);
+    connect(&tree,&QTreeWidget::itemSelectionChanged,this,[this]{
+      if (rowMenu) rowMenu->close();
+    });
     connect(&search, &QLineEdit::textChanged, this, [this] { filter(); });
     connect(&add, &QPushButton::clicked, this, [this] { editNote(true); });
     connect(&addLogin, &QPushButton::clicked, this, [this] {
@@ -3349,17 +4869,34 @@ private:
     connect(&copyCode,&QPushButton::clicked,this,[this]{requestCode(true);});
     connect(&replaceSeed,&QPushButton::clicked,this,[this]{
       const int i=index();if(i>=0&&i<rows.size()&&rows.at(i).kind==5)
-        editAuthenticator(false,rows.at(i).ref);
+        readSelected(ReadIntent::Edit);
     });
     connect(&edit, &QPushButton::clicked, this, [this] { readSelected(ReadIntent::Edit); });
-    connect(&view, &QPushButton::clicked, this, [this] { readSelected(ReadIntent::View); });
     connect(&reveal, &QPushButton::clicked, this, [this] { readSelected(ReadIntent::Reveal); });
     connect(&copy, &QPushButton::clicked, this, [this] { readSelected(ReadIntent::Copy); });
-    connect(&tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *, int) { readSelected(ReadIntent::View); });
-    connect(&move, &QPushButton::clicked, this, [this] {
-      if (index() >= 0)
-        request(tabs.currentIndex() ? MYPASS_RESTORE : MYPASS_DELETE,
-                reference(rows.at(index()).ref));
+    connect(&tree,&QTreeWidget::itemDoubleClicked,this,[this](QTreeWidgetItem *item,int){
+      const int i=index();
+      if (item==tree.currentItem() && i>=0 && rows.at(i).kind>=3 && rows.at(i).kind<=5)
+        readSelected(ReadIntent::View);
+    });
+    connect(&tree,&QTreeWidget::itemCollapsed,this,[this](QTreeWidgetItem *item){
+      if (tree.currentItem() && tree.currentItem()->parent()==item) tree.setCurrentItem(nullptr);
+    });
+    connect(&archiveItem,&QPushButton::clicked,this,[this]{
+      const int i=index();
+      if (i<0 || !selectedRef(rows.at(i).ref)) return;
+      hideReveal();
+      auto body=reference(rows.at(i).ref);
+      body.append(char(!rows.at(i).archived));
+      request(MYPASS_ARCHIVE,std::move(body));
+    });
+    connect(&move,&QPushButton::clicked,this,&Window::moveSelection);
+    auto remove=new QShortcut(QKeySequence(Qt::Key_Delete),&tree);
+    remove->setContext(Qt::WidgetShortcut);
+    remove->setAutoRepeat(false);
+    connect(remove,&QShortcut::activated,this,[this]{
+      if (tree.hasFocus() && !inTrash && !QApplication::activeModalWidget() &&
+          !QApplication::activePopupWidget()) moveSelection();
     });
     connect(&resolve, &QPushButton::clicked, this, [this] {
       if (!recoveryOnly || !recovering())
@@ -3370,10 +4907,26 @@ private:
     auto shortcut = new QShortcut(QKeySequence("Ctrl+L"), this);
     shortcut->setContext(Qt::WindowShortcut);
     connect(shortcut, &QShortcut::activated, this, [this] { seal(); });
+    connect(findButton,&QToolButton::toggled,this,[this](bool on){
+      compactDetail=false;
+      adapt();
+      if (on) search.setFocus();
+      else {
+        search.setText({});
+        if (active && !busy) tree.setFocus();
+      }
+    });
+    auto closeSearch=new QShortcut(QKeySequence(Qt::Key_Escape),&search);
+    closeSearch->setContext(Qt::WidgetShortcut);
+    connect(closeSearch,&QShortcut::activated,this,[this]{ findButton->setChecked(false); });
     auto find = new QShortcut(QKeySequence::Find, this);
     connect(find, &QShortcut::activated, this, [this] {
-      if (active)
-        search.setFocus();
+      if (!active || busy || editor || rows.isEmpty() || recovering() || failed || stop) return;
+      compactDetail=false;
+      findButton->setChecked(true);
+      adapt();
+      search.setFocus();
+      search.selectAll();
     });
     controls();
     password.setFocus();
@@ -3381,6 +4934,13 @@ private:
 
 public:
 #ifdef MYPASS_TEST_HARNESS
+  bool fixtureFailedCleanup() {
+    cleanupRequested=true;
+    Answer failedSync;
+    failedSync.status=MYPASS_UNAVAILABLE;
+    receive(MYPASS_EXCHANGE,failedSync);
+    return !cleanupRequested;
+  }
   bool fixtureIdle() {
     lockAt = bootMs() + 60000;
     QEvent foreground(QEvent::WindowActivate);
@@ -3401,7 +4961,7 @@ public:
   void fixtureReceiveTotp(bool clipboard, const TotpWindow &window, QByteArray digits,
                           bool admissionExpired=false) {
     const Ref selected=fixtureSelected();
-    if (!selectedRef(selected) || rows.at(index()).kind!=5) return;
+    if (!selectedRef(selected) || !nativeCode(rows.at(index()))) return;
     hideReveal();
     intent=clipboard ? ReadIntent::Copy : ReadIntent::View;
     codeIntentEpoch=revealEpoch;
@@ -3436,6 +4996,9 @@ public:
   bool settled() const { return !busy; }
   QString message() const { return status.text(); }
   ~Window() override {
+    qApp->removeEventFilter(this);
+    if(native)native->clear();
+    if(draft)draft->clear();
     stop = true;
     ++generation;
     QMetaObject::invokeMethod(

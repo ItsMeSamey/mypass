@@ -1,11 +1,11 @@
-//! Explicit native editing of one selected imported field. Original source
+//! Explicit native editing of selected imported fields. Original source
 //! identity, private passkey/SSH material and unrelated fields never leave
 //! the encrypted history. A caller cannot submit a whole imported record.
 use crate::{portable_import::{Field,PortableEntry,PortableSupplement,PreviousPassword,Uri},portable_local,Error,Result,Secret};
 use serde::{Deserialize,Serialize};
 use zeroize::{Zeroize,ZeroizeOnDrop,Zeroizing};
 
-#[derive(Clone,Debug,PartialEq,Eq,Deserialize,Serialize)]
+#[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord,Deserialize,Serialize)]
 #[serde(tag="type",rename_all="snake_case",deny_unknown_fields)]
 pub(crate) enum Selector {
     Title,
@@ -104,22 +104,41 @@ struct Prepared<'a>{grant:String,view:EditView<'a>}
 /// password proof is verified only for original reprompt entries, and never
 /// stored in this grant. A failed/mismatched attempt consumes it.
 pub(crate) struct Grant {
-    id:crate::Id, item:crate::history::ItemRef, selector:Selector,
+    id:crate::Id, item:crate::history::ItemRef, selector:Option<Selector>,
     snapshot:std::sync::Arc<Vec<u8>>, at:u64,
 }
 impl Grant {
     pub(crate) fn prepare(engine:&crate::engine::Engine,path:&std::path::Path,
         item:crate::history::ItemRef,selector:Selector,proof:Option<&[u8]>)->Result<(Self,Secret)>{
+        Self::prepare_scoped(engine,path,item,Some(selector),proof)
+    }
+    pub(crate) fn prepare_form(engine:&crate::engine::Engine,path:&std::path::Path,
+        item:crate::history::ItemRef,proof:Option<&[u8]>)->Result<(Self,Secret)>{
+        Self::prepare_scoped(engine,path,item,None,proof)
+    }
+    fn prepare_scoped(engine:&crate::engine::Engine,path:&std::path::Path,
+        item:crate::history::ItemRef,selector:Option<Selector>,proof:Option<&[u8]>)->Result<(Self,Secret)>{
         let Some(crate::Item::Portable{entry})=engine.history().current_head(item,crate::history::View::Live) else{return Err(Error::StaleItem);};
         if entry.reprompt {let password=proof.filter(|p|(1..=1024).contains(&p.len())).ok_or(Error::Authentication)?;engine.verify_local_password(path,password)?;}
         else if proof.is_some(){return Err(Error::Invalid);}
         let snapshot=engine.snapshot();let _guard=crate::storage::current(path,&snapshot)?;
-        let id=crate::token()?;let body=preview(entry,&selector,id)?;
+        let id=crate::token()?;let body=match &selector {
+            Some(field)=>preview(entry,field,id)?,
+            None=>form(entry,id)?,
+        };
         Ok((Self{id,item,selector,snapshot,at:crate::wire::now()},body))
     }
     pub(crate) fn admit(self,engine:&crate::engine::Engine,item:crate::history::ItemRef,
         id:crate::Id,selector:&Selector)->Result<()>{
-        if self.id!=id||self.item!=item||&self.selector!=selector||
+        self.admit_scoped(engine,item,id,Some(selector))
+    }
+    pub(crate) fn admit_form(self,engine:&crate::engine::Engine,item:crate::history::ItemRef,
+        id:crate::Id)->Result<()>{
+        self.admit_scoped(engine,item,id,None)
+    }
+    fn admit_scoped(self,engine:&crate::engine::Engine,item:crate::history::ItemRef,
+        id:crate::Id,selector:Option<&Selector>)->Result<()>{
+        if self.id!=id||self.item!=item||self.selector.as_ref()!=selector||
            !std::sync::Arc::ptr_eq(&self.snapshot,&engine.snapshot())||
            crate::wire::now().saturating_sub(self.at)>120_000{return Err(Error::StaleItem);}
         Ok(())
@@ -127,6 +146,23 @@ impl Grant {
 }
 pub(crate) fn preview(entry:&PortableEntry,selector:&Selector,grant:crate::Id)->Result<Secret>{
     let value=Prepared{grant:data_encoding::BASE64URL_NOPAD.encode(&grant),view:selected(entry,selector)?};
+    encode_view(value)
+}
+
+// Only the approved public values and protected-field presence flags reach
+// the form. In particular there is no generic PortableEntry round trip.
+fn form(entry:&PortableEntry,grant:crate::Id)->Result<Secret>{
+    #[derive(Serialize)]
+    struct Row<'a>{selector:Selector,label:&'a str,view:EditView<'a>}
+    #[derive(Serialize)]
+    struct Form<'a>{grant:String,editors:Vec<Row<'a>>}
+    let editors=editors(entry).into_iter().map(|Editor{selector,label}|{
+        Ok(Row{view:selected(entry,&selector)?,selector,label})
+    }).collect::<Result<Vec<_>>>()?;
+    encode_view(Form{grant:data_encoding::BASE64URL_NOPAD.encode(&grant),editors})
+}
+
+fn encode_view(value:impl Serialize)->Result<Secret>{
     let size=crate::history::serialized_size(&value)?;if size>crate::wire::MAX_REQUEST{return Err(Error::TooLarge);}
     let mut bytes=Zeroizing::new(Vec::new());bytes.try_reserve_exact(size).map_err(|_|Error::Resource)?;
     serde_json::to_writer(&mut *bytes,&value).map_err(|_|Error::Invalid)?;if bytes.len()!=size{return Err(Error::Invalid);}Ok(bytes)
@@ -167,6 +203,32 @@ fn supplement(entry:&mut PortableEntry,index:usize,value:&Option<String>)->Resul
     }
 }
 pub(crate) fn apply(entry:&mut PortableEntry,edit:&Edit)->Result<()>{
+    apply_field(entry,edit)?;
+    entry.validate()
+}
+
+// Edits address the original revision. Additions and updates precede
+// removals, and removals go in reverse index order to avoid shifting rows.
+pub(crate) fn batch(entry:&PortableEntry,edits:&[Edit])->Result<Option<PortableEntry>>{
+    use std::collections::BTreeSet;
+    if edits.is_empty(){return Err(Error::Invalid);}
+    let mut allowed=editors(entry).into_iter().map(|e|e.selector).collect::<BTreeSet<_>>();
+    let mut next=entry.clone();
+    let mut removals=Vec::new();
+    for edit in edits{
+        if !allowed.remove(&edit.selector()){return Err(Error::Invalid);}
+        match edit{
+            Edit::Custom{index,remove:true,..} | Edit::Website{index,uri:None,..}=>removals.push((*index,edit)),
+            _=>apply_field(&mut next,edit)?,
+        }
+    }
+    removals.sort_unstable_by_key(|(index,_)|std::cmp::Reverse(*index));
+    for (_,edit) in removals{apply_field(&mut next,edit)?;}
+    next.validate()?;
+    Ok((&next!=entry).then_some(next))
+}
+
+fn apply_field(entry:&mut PortableEntry,edit:&Edit)->Result<()>{
     // The exact same selector must have been admitted by the actor. Recheck
     // semantic field ownership on the current data before mutating it.
     selected(entry,&edit.selector())?;
@@ -210,9 +272,7 @@ pub(crate) fn apply(entry:&mut PortableEntry,edit:&Edit)->Result<()>{
         Edit::Favorite{value}=>entry.favorite=*value,
         _=>return Err(Error::Unavailable),
     }
-    // Full validation includes original source URI policy, typed private key
-    // representation and exact item size before any storage publication.
-    entry.validate()
+    Ok(())
 }
 
 /// The immutable original fields are also enforced on authenticated peer

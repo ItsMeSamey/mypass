@@ -127,6 +127,10 @@ class VaultShell final : public QWidget {
       if (closing || authenticated == Id{} ||
           (origin != Id{} && origin != authenticated)) return;
       origin = authenticated;
+      // Re-selecting the same authenticated vault takes the registry's exclusive
+      // lock just as the sync worker needs a shared lock.
+      const auto *known=choice(slot);
+      if (catalog.selected==slot && known && known->origin==origin) return;
       invoke({"select", QString::fromLatin1(slot), QString::fromLatin1(hexId(origin))}, true);
     };
     current->addVaultActions(&options);
@@ -203,14 +207,14 @@ class VaultShell final : public QWidget {
       }
     }
     const bool recovery = catalog.unavailable || personalUnavailable;
-    welcome.setText(catalog.vaults.isEmpty() ? (recovery ? "Vault unavailable" : "Welcome to MyPass")
+    welcome.setText(catalog.vaults.isEmpty() ? (recovery ? "Vault unavailable" : "Welcome to My Pass")
                                             : "Choose a vault");
     intro.setText(catalog.vaults.isEmpty() ? (recovery ? QString() : QStringLiteral("Store passwords in an encrypted vault."))
                                          : QStringLiteral("Select a local vault."));
   }
 public:
   explicit VaultShell() {
-    setWindowTitle("MyPass");
+    setWindowTitle("My Pass");
     layout = new QVBoxLayout(this);
     layout->setContentsMargins(0,0,0,0);
     layout->setSpacing(0);
@@ -289,7 +293,7 @@ public:
       selector.setCurrentIndex(selector.findData(slot));
       choosing = false; controls();
     });
-    welcome.setText("MyPass");
+    welcome.setText("My Pass");
     intro.clear();
     controls();
     invoke({"list"});

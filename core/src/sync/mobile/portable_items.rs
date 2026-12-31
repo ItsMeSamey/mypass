@@ -1,4 +1,4 @@
-//! Native Android vault list and one selected imported field. Provider-only
+//! Native Android vault list, field access and atomic selected-entry editing. Provider-only
 //! sessions cannot enter this command family. No full record/key/seed leaves it.
 use super::local_items::{self, PageGate, PAGE_ROWS};
 use super::*;
@@ -33,6 +33,16 @@ enum Action {
         #[serde(default, deserialize_with = "local_items::parse_cursor")]
         proof: Option<String>,
     },
+    EditForm {
+        id: String,
+        #[serde(default,deserialize_with="local_items::parse_cursor")]
+        proof: Option<String>,
+    },
+    EditBatch {
+        id: String,
+        grant: String,
+        edits: Vec<crate::portable_edit::Edit>,
+    },
     EditPrepare {
         id:String,
         #[zeroize(skip)]
@@ -59,9 +69,15 @@ enum Action {
 }
 #[derive(Serialize)]
 struct Row<'a> {
+    #[serde(rename="hasFiles")]
+    has_files: bool,
+    #[serde(rename="hasTotp")]
+    has_totp: bool,
     id: String,
     category: &'static str,
     title: &'a str,
+    user: &'a str,
+    origin: String,
     deleted: bool,
     conflict: bool,
 }
@@ -77,6 +93,7 @@ fn page(history: &History, offset: u32, cursor: String) -> Result<Page<'_>> {
     if offset as usize > LIMIT {
         return Err(Error::Invalid);
     }
+    let files=history.attachment_parents();
     let mut total = 0usize;
     let mut rows = Vec::with_capacity(PAGE_ROWS);
     for view in [View::Live, View::Trash] {
@@ -85,7 +102,13 @@ fn page(history: &History, offset: u32, cursor: String) -> Result<Page<'_>> {
                 continue;
             };
             if total >= offset as usize && rows.len() < PAGE_ROWS {
+                let (user,origin)=crate::portable_web_login::list_identity(entry);
+                // The 128-row JSON page also accommodates worst-case escaped titles.
+                let user=if user.len()<=200{user}else{""};
                 rows.push(Row {
+                    has_files: files.contains(&summary.item.id),
+                    has_totp: entry.login.as_ref().is_some_and(|l|l.totp.as_ref().is_some_and(|s|!s.is_empty())),
+                    user,origin,
                     id: HEXLOWER.encode(&[summary.item.id, summary.item.revision].concat()),
                     category: portable_local::category(entry),
                     title: &entry.title,
@@ -193,7 +216,7 @@ pub(super) fn execute(
     linked:Option<&str>,
     out: &mut impl Write,
 ) -> Result<()> {
-    if !matches!(&request.0,Action::EditCommit{..}){*grant=None;}
+    if !matches!(&request.0,Action::EditCommit{..}|Action::EditBatch{..}){*grant=None;}
     if let Action::List { offset, cursor } = &request.0 {
         return list(engine, path, pages, *offset, cursor.as_deref(), out);
     }
@@ -215,14 +238,14 @@ pub(super) fn execute(
                 drop(guard);
                 return marker(engine, path, out, "stale_portable");
             };
-            let data = match portable_local::preview(entry) {
+            let data = match portable_local::preview(entry,!*trash) {
                 Ok(value) => value,
                 Err(e) => {
                     drop(guard);
                     return refused(engine, path, out, e);
                 }
             };
-            // Preview is already bounded JSON with no field values. Keep the
+            // The selected detail excludes hidden and protected values. Keep the
             // storage guard through serialization, not through blocking pipe IO.
             if data.len() > crate::wire::MAX_REQUEST - 2 {
                 drop(guard);
@@ -327,6 +350,29 @@ pub(super) fn execute(
             }])?;
             drop(guard);
             local_items::output(out, frame)
+        }
+        Action::EditForm{id,proof}=>{
+            let item=nonzero_reference(id)?;
+            match crate::portable_edit::Grant::prepare_form(engine,path,item,proof.as_deref().map(str::as_bytes)){
+                Ok((authorized,data)) if data.len()<=crate::wire::MAX_REQUEST-2=>{
+                    *grant=Some(authorized);
+                    portable_reply(out,&data,true)
+                }
+                Ok(_)=>refused(engine,path,out,Error::TooLarge),
+                Err(Error::StaleItem)=>marker(engine,path,out,"stale_portable"),
+                Err(e)=>refused(engine,path,out,e),
+            }
+        }
+        Action::EditBatch{id,grant:token_value,edits}=>{
+            let item=nonzero_reference(id)?;
+            let Some(authorized)=grant.take()else{return marker(engine,path,out,"stale_portable");};
+            let id:Id=portable_id(token_value,16,16)?.try_into().map_err(|_|Error::Invalid)?;
+            if authorized.admit_form(engine,item,id).is_err(){return marker(engine,path,out,"stale_portable");}
+            match engine.edit_form(path,token()?,item,edits,linked,||Ok(())){
+                Ok(receipt)=>local_items::protected_send(engine,path,out,&[json!({"changed":receipt.is_some()})]),
+                Err(Error::StaleItem)=>marker(engine,path,out,"stale_portable"),
+                Err(e)=>refused(engine,path,out,e),
+            }
         }
         Action::EditPrepare{id,selector,proof}=>{
             let item=nonzero_reference(id)?;
@@ -448,6 +494,82 @@ mod tests {
         json!([{"error":reason}])
     }
     #[test]
+    fn edit_form_is_atomic_revision_bound_and_preserves_hidden_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edit");
+        let password = b"synthetic target password";
+        let mut engine = Engine::create(&path, password, token().unwrap(), || Ok(())).unwrap();
+        let mut source = entry(1, 1);
+        source["fields"] = json!([{"type":1,"name":"Hidden","value":"hidden-marker"}]);
+        source["login"]["uris"] = json!([
+            {"uri":"https://one.invalid","match":3},
+            {"uri":"https://two.invalid","match":3},
+            {"uri":"https://three.invalid","match":3}
+        ]);
+        let plan = crate::portable_import::prepare_cli(&serde_json::to_vec(&[source]).unwrap(), [7;32]).unwrap();
+        engine.import_portable(&path, &plan, || Ok(())).unwrap();
+        let mut pages = Pages::default();
+        let list = call(&mut engine, &path, &mut pages, json!({"list":{"offset":0}}));
+        let id = &list[0]["rows"][0]["id"];
+        let original = engine.snapshot();
+        let mut grant = None;
+        let mut invoke = |engine:&mut Engine, action:serde_json::Value| {
+            let mut cmd = command(payload(action)).unwrap();
+            let mut out = Vec::new();
+            execute(cmd.portable_local.as_mut().unwrap(), &mut pages, &mut grant, engine, &path, None, &mut out).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap()
+        };
+        let form = json!({"edit_form":{"id":id,"proof":"synthetic target password"}});
+        assert_eq!(invoke(&mut engine, json!({"edit_form":{"id":id}})), marker("authentication"));
+        let prepared = invoke(&mut engine, form.clone());
+        let text = prepared.to_string();
+        for private in ["PRIVATE_PASSWORD_MARKER","JBSWY","hidden-marker"] {
+            assert!(!text.contains(private));
+        }
+        assert!(text.contains("PRIVATE_NOTE_MARKER"));
+        let token = &prepared["grant"];
+        let rejected = json!({"edit_batch":{"id":id,"grant":token,"edits":[
+            {"type":"title","value":"should never be saved"},
+            {"type":"totp","value":"bad-code"}
+        ]}});
+        assert_eq!(invoke(&mut engine, rejected.clone()), marker("invalid"));
+        assert_eq!(invoke(&mut engine, rejected), marker("stale_portable"));
+        assert!(std::sync::Arc::ptr_eq(&original,&engine.snapshot()));
+        let prepared = invoke(&mut engine, form.clone());
+        let token = &prepared["grant"];
+        let duplicate = json!({"edit_batch":{"id":id,"grant":token,"edits":[
+            {"type":"title","value":"A"},{"type":"title","value":"B"}
+        ]}});
+        assert_eq!(invoke(&mut engine, duplicate), marker("invalid"));
+        assert!(std::sync::Arc::ptr_eq(&original,&engine.snapshot()));
+        let prepared = invoke(&mut engine, form.clone());
+        let token = &prepared["grant"];
+        let valid = json!({"edit_batch":{"id":id,"grant":token,"edits":[
+            {"type":"field","kind":2,"index":0,"value":"new user"},
+            {"type":"website","index":0,"uri":null,"match_mode":null},
+            {"type":"website","index":1,"uri":null,"match_mode":null},
+            {"type":"website","index":2,"uri":"https://updated.invalid","match_mode":3},
+            {"type":"website","index":3,"uri":"https://new.invalid","match_mode":1},
+            {"type":"totp","value":"otpauth://totp/Fixture?secret=JBSWY3DPEHPK3PXP"}
+        ]}});
+        assert_eq!(invoke(&mut engine, valid), json!([{"changed":true}]));
+        assert_eq!(invoke(&mut engine, form), marker("stale_portable"));
+        let reopened = Engine::unlock(&path, password, None).unwrap();
+        assert_eq!(reopened.history().count(), 2);
+        let items = reopened.history().preview_heads(View::Live);
+        let Item::Portable{entry}=items[0].1 else{panic!()};
+        let login=entry.login.as_ref().unwrap();
+        assert_eq!(login.username.as_deref(), Some("new user"));
+        assert_eq!(login.urls.len(), 2);
+        assert_eq!(login.urls[0].uri.as_deref(), Some("https://updated.invalid"));
+        assert_eq!(login.urls[1].uri.as_deref(), Some("https://new.invalid"));
+        assert_eq!(login.password.as_deref(), Some("PRIVATE_PASSWORD_MARKER"));
+        assert_eq!(entry.notes.as_deref(), Some("PRIVATE_NOTE_MARKER"));
+        assert_eq!(entry.fields[0].value.as_deref(), Some("hidden-marker"));
+        assert_eq!(portable_local::totp(entry, true).unwrap().0.len(), 25);
+    }
+
+    #[test]
     fn imported_list_selected_field_reprompt_and_trash_receipts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("synthetic-vault");
@@ -475,6 +597,8 @@ mod tests {
         let list = call(&mut engine, &path, &mut pages, json!({"list":{"offset":0}}));
         let rows = list[0]["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().find(|r|r["title"]=="fixture 1").unwrap()["user"],"");
+        assert_eq!(rows.iter().find(|r|r["title"]=="fixture 2").unwrap()["user"],"synthetic-user");
         assert!(!list.to_string().contains("PRIVATE_"));
         assert!(!list.to_string().contains("legacy fixture"));
         let id = rows.iter().find(|r| r["title"] == "fixture 1").unwrap()["id"]

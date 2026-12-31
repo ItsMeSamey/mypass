@@ -1,17 +1,17 @@
 # Maintainer: ItsMeSamey
 pkgname=itsmesamey.mypass
 pkgver=0.1.0
-pkgrel=16
+pkgrel=40
 pkgdesc='Local personal password manager with encrypted Rust vault and Qt desktop'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
 license=('MIT')
-depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'openssl' 'hicolor-icon-theme')
+depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'openssl' 'hicolor-icon-theme' 'zint' 'libmysync' 'mysync-client-vault=1')
 makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf')
-_ui_pin=b1b5baad32e3705fd5522aef8252b404fb2320b3
+_ui_pin=b70dfc474b8cca1abb09a919369a6d102a83270f
 # Immutable public UI source; verify the official archive before building.
 source=("smallthingz-ui-${_ui_pin}.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/${_ui_pin}")
-sha256sums=('fb5106122b091e9ed4156d831d20d78e52784082473c600d241f1b2a2a5538bb')
+sha256sums=('d3e30ddb7a6908bcc8decad7c46cba2e650e5f780e5965b64dcdbd28be0ae720')
 # Strip non-runtime symbols while preserving dynamic ABI and unwind metadata.
 options=('!debug' '!lto' 'strip')
 
@@ -27,8 +27,8 @@ build(){
     export MAKEFLAGS=-j1
     # Resolve the exact locked public graph once, before any compilation.
     cargo metadata --manifest-path core/Cargo.toml --locked --offline --filter-platform x86_64-unknown-linux-gnu --format-version=1 >"$srcdir/mypass-metadata.json" || return 1
-    cargo rustc --features centeral --manifest-path core/Cargo.toml --release --lib --crate-type cdylib --locked --offline -- -C link-arg=-Wl,-soname,libmypass_core.so || return 1
-    local lib="$CARGO_TARGET_DIR/release/libmypass_core.so" digest
+    cargo rustc --features mysync-api --manifest-path core/Cargo.toml --release --lib --crate-type staticlib --locked --offline || return 1
+    local lib="$CARGO_TARGET_DIR/release/libmypass_core.a" digest
     digest=$(sha256sum "$lib"|cut -d ' ' -f1) || return 1
     [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
     cmake -S desktop/qt -B "$srcdir/qt" -G 'Unix Makefiles' -DCMAKE_BUILD_TYPE=Release \
@@ -37,7 +37,7 @@ build(){
       -DMYPASS_CORE_INCLUDE="$startdir/core/bindings" -DMYPASS_CORE_LIBRARY="$lib" -DMYPASS_CORE_SHA256="$digest" \
       -DUI_INCLUDE="$srcdir/ui-$_ui_pin/qt/include" \
       -DMYPASS_TEST_REGISTRY="$srcdir/qt/bin/mypass" \
-      -DBUILD_TESTING=ON -DMYPASS_PEER_APPROVED=ON -DMYPASS_QT_SYNTHETIC_ONLY=OFF || return 1
+      -DMYPASS_MYSYNC_API=ON -DBUILD_TESTING=ON -DMYPASS_PEER_APPROVED=ON -DMYPASS_QT_SYNTHETIC_ONLY=OFF || return 1
     cmake --build "$srcdir/qt" --parallel 1 || return 1
     # Collect licenses from the actual locked normal/build dependency graph.
     python3 -I -B packaging/rust-notices.py "$srcdir/mypass-metadata.json" "${CARGO_HOME:-$HOME/.cargo}" "$(rustc --print sysroot)" "$srcdir/mypass-notices" || return 1
@@ -63,7 +63,7 @@ check(){
     # The TOTP release touches the local actor, persistent history, wire framing
     # and locator. Exercise the actual lib + integration + daemon tests in one
     # release-profile invocation, reusing the same dependency target.
-    cargo test --features centeral --manifest-path "$startdir/core/Cargo.toml" --release --lib --test local --locked --offline -- --test-threads=1 || return 1
+    cargo test --features mysync-api --manifest-path "$startdir/core/Cargo.toml" --release --lib --test local --locked --offline -- --test-threads=1 || return 1
     XDG_RUNTIME_DIR="$registry_fixture/runtime" XDG_DATA_HOME="$registry_fixture/data" \
       python3 -I -B "$startdir/packaging/test-registry.py" "$srcdir/qt/bin/mypass" "$registry_fixture" || return 1
     python3 -I -B "$startdir/browser/tests/unified-native-host.py" "$srcdir/qt/bin/mypass" || return 1
@@ -83,7 +83,7 @@ package(){
         install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE" || return 1
         install -Dm644 "$startdir/core/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/Core-MIT.txt" || return 1
     fi
-    install -Dm644 "$srcdir/ui-$_ui_pin/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/Shared-UI-MIT.txt" || return 1
+    install -Dm644 "$srcdir/ui-$_ui_pin/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/Shared-UI-Apache-2.0.txt" || return 1
     install -Dm644 "$srcdir/ui-$_ui_pin/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/Shared-UI-MyTed-MIT.txt" || return 1
     install -Dm644 "$srcdir/ui-$_ui_pin/qt/applications/myvid/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/MyVid-MIT.txt" || return 1
     [[ -s "$srcdir/mypass-notices/RUST-STDLIB-COPYRIGHT.html.gz" && -d "$srcdir/mypass-notices/rust-crates" ]] || return 1

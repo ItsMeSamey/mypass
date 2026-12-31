@@ -85,7 +85,11 @@ fn generate(item: &Item, seconds: u64) -> Result<(Secret, Window)> {
 }
 
 pub(crate) fn current(item: &Item) -> Result<(Secret, Window)> {
-    generate(item, wall_seconds(SystemTime::now())?)
+    let now = wall_seconds(SystemTime::now())?;
+    if let Item::Login { totp: Some(raw), .. } = item {
+        return generate(&crate::portable_local::setup(raw)?, now);
+    }
+    generate(item, now)
 }
 
 #[cfg(test)]

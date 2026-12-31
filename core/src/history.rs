@@ -6,6 +6,13 @@
 //! TOTP snapshots from authenticated storage are validated and retained.
 //! Generic local disclosure and mutation still reject TOTP; dedicated code
 //! operations may access only an exact, live, unconflicted revision.
+#[cfg(feature="centeral")]
+mod converge;
+pub(crate) mod attachments;
+mod archive;
+mod duplicates;
+pub(crate) use duplicates::CleanupPlan;
+mod trash;
 use crate::crypto::{random, MAX_BODY};
 use crate::model::Record;
 use crate::{Error, Id, Item, Result};
@@ -67,11 +74,14 @@ struct Revision {
     revision: Id,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     parent: Option<Id>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    also: Vec<Id>,
     conflict: bool,
     record: Record,
 }
 
 impl Revision {
+    fn parents(&self)->impl Iterator<Item=Id> + '_ { self.parent.into_iter().chain(self.also.iter().copied()) }
     fn reference(&self) -> ItemRef {
         ItemRef { id: self.record.id, revision: self.revision }
     }
@@ -92,7 +102,7 @@ impl Revision {
     }
 
     fn same(&self, other: &Self) -> bool {
-        self.receipt() == other.receipt() && self.parent == other.parent
+        self.receipt() == other.receipt() && self.parent == other.parent && self.also == other.also
             && self.record.deleted == other.record.deleted && self.record.item == other.record.item
     }
 }
@@ -162,7 +172,7 @@ pub(crate) fn serialized_size<T: Serialize>(value: &T) -> Result<usize> {
 // Separate local access from storage validation. Never compare user-supplied
 // TOTP content to a stored snapshot, even when replaying an old request.
 fn require_local_access(item: &Item) -> Result<()> {
-    if matches!(item, Item::Totp { .. } | Item::Portable { .. }) {
+    if matches!(item, Item::Totp { .. } | Item::Portable { .. } | Item::Attachment { .. } | Item::Archive { .. }) {
         return Err(Error::Unavailable);
     }
     Ok(())
@@ -190,6 +200,20 @@ impl History {
     pub(crate) fn identical(&self, other: &Self) -> bool {
         self.count() == other.count() &&
             self.revisions.iter().zip(&other.revisions).all(|(a,b)| a.same(b))
+    }
+
+    // Only for authenticated, individually validated incoming snapshots.
+    // Revisions may be ordered differently on independently merged devices.
+    // Require every field and ancestry link to agree, not just the IDs.
+    #[cfg(feature="centeral")]
+    pub(crate) fn contains_snapshot(&self, incoming: &Self) -> bool {
+        if incoming.count() > self.count() { return false; }
+        if self.revisions.iter().zip(&incoming.revisions).all(|(a,b)| a.same(b)) {
+            return true;
+        }
+        let local: HashMap<_,_> = self.revisions.iter().map(|r| (r.revision,r)).collect();
+        incoming.revisions.iter().all(|row|
+            local.get(&row.revision).is_some_and(|prior| prior.same(row)))
     }
 
     pub(crate) fn count(&self) -> usize { self.revisions.len() }
@@ -252,10 +276,10 @@ impl History {
                     return Err(Error::Conflict)
                 }
                 let mut tomb=record.clone(); tomb.deleted=Some(at);
-                pending.push(Revision{request,revision:root,parent:None,conflict:false,record});
-                pending.push(Revision{request:dq,revision:dr,parent:Some(root),conflict:false,record:tomb});
+                pending.push(Revision{also:vec![],request,revision:root,parent:None,conflict:false,record});
+                pending.push(Revision{also:vec![],request:dq,revision:dr,parent:Some(root),conflict:false,record:tomb});
             } else {
-                pending.push(Revision{request,revision:root,parent:None,conflict:false,record});
+                pending.push(Revision{also:vec![],request,revision:root,parent:None,conflict:false,record});
             }
             inserted += 1;
             if self.revisions.len() + pending.len() > LIMIT { return Err(Error::TooLarge); }
@@ -299,11 +323,11 @@ impl History {
                 copy.deleted = Some(time);
                 copy
             });
-            revisions.push(Revision {
+            revisions.push(Revision { also:vec![],
                 request: fresh()?, revision: root, parent: None, conflict: false, record: live,
             });
             if let Some(record) = tombstone {
-                revisions.push(Revision {
+                revisions.push(Revision { also:vec![],
                     request: fresh()?, revision: fresh()?, parent: Some(root), conflict: false, record,
                 });
             }
@@ -321,11 +345,12 @@ impl History {
     fn check_size(&self) -> Result<()> {
         let mut remaining = Budget(MAX_BODY - ENVELOPE);
         serde_json::to_writer(&mut remaining, self).map_err(|_| Error::TooLarge)?;
-        let parents: HashSet<Id> = self.revisions.iter().filter_map(|r| r.parent).collect();
+        let parents: HashSet<Id> = self.revisions.iter().flat_map(Revision::parents).collect();
         let deleted: HashSet<Id> = self.revisions.iter()
             .filter(|r| r.record.deleted.is_some()).map(|r| r.revision).collect();
         let mut slots = LIMIT.checked_sub(self.count()).ok_or(Error::TooLarge)?;
         for head in self.revisions.iter().filter(|r| !parents.contains(&r.revision)) {
+            if head.record.item.hidden(){continue;}
             let credits = if head.record.deleted.is_some() { 1 }
                 else if head.parent.is_some_and(|p| deleted.contains(&p)) { 0 }
                 else { 2 };
@@ -345,6 +370,8 @@ impl History {
         if self.revisions.len() > LIMIT {
             return Err(Error::TooLarge);
         }
+        let mut notes=HashSet::new();
+        let mut visible=HashSet::new();
         let mut known: HashMap<Id, &Record> = HashMap::new();
         let mut requests = HashSet::new();
         let mut parents = HashSet::new();
@@ -357,6 +384,23 @@ impl History {
                 || !requests.insert(rev.request) || row.item.validate().is_err()
             {
                 return Err(Error::Authentication);
+            }
+            if !row.item.hidden() {visible.insert(row.id);}
+            if let Item::Archive{parent,sequence,..}=&row.item {
+                if rev.parent.is_some() || !visible.contains(parent) || *sequence>LIMIT as u64 {return Err(Error::Authentication);}
+            }
+            if attachments::is_note(&row.item) {notes.insert(row.id);}
+            if let Item::Attachment{parent,..}=&row.item {
+                if rev.parent.is_some() || !notes.contains(parent) {return Err(Error::Authentication);}
+            }
+            if !rev.also.is_empty() {
+                if rev.parent.is_none() || rev.also.windows(2).any(|w|w[0]>=w[1]) {return Err(Error::Authentication);}
+                for extra in &rev.also {
+                    if Some(*extra)==rev.parent || known.get(extra).is_none_or(|p|p.id!=row.id) {
+                        return Err(Error::Authentication);
+                    }
+                    parents.insert(*extra);
+                }
             }
             match rev.parent {
                 None => {
@@ -379,12 +423,13 @@ impl History {
                 }
                 Some(id) => {
                     let prior = known.get(&id).ok_or(Error::Authentication)?;
-                    if prior.id != row.id || (prior.deleted.is_some() && row.deleted.is_some())
+                    if prior.id != row.id || (prior.deleted.is_some() && row.deleted.is_some() && (rev.also.is_empty() || prior.deleted!=row.deleted))
                         || ((prior.deleted.is_some() || row.deleted.is_some()) && prior.item != row.item)
                     {
                         return Err(Error::Authentication);
                     }
                     match (&prior.item,&row.item) {
+                        (Item::Attachment{..}|Item::Archive{..},_)=>return Err(Error::Authentication),
                         (Item::Portable{entry:a},Item::Portable{entry:b}) if
                             crate::portable_edit::same_lineage(a,b)=>{},
                         (Item::Portable{..},_)|(_,Item::Portable{..})=>return Err(Error::Authentication),
@@ -419,7 +464,7 @@ impl History {
         let selected = self.find(item).ok()?;
         if selected.record.deleted.is_some() != (view == View::Trash) { return None; }
         let parents: HashSet<_> = self.revisions.iter().filter(|r| r.record.id == item.id)
-            .filter_map(|r| r.parent).collect();
+            .flat_map(Revision::parents).collect();
         let mut heads = self.revisions.iter().filter(|r| r.record.id == item.id && !parents.contains(&r.revision));
         if heads.next()?.reference() != item || heads.next().is_some() { return None; }
         Some(&selected.record.item)
@@ -427,7 +472,7 @@ impl History {
 
     pub(crate) fn reveal(&self, item: ItemRef) -> Result<&Item> {
         let rev = self.find(item)?;
-        if rev.record.deleted.is_some() || self.revisions.iter().any(|r| r.parent == Some(item.revision)) {
+        if rev.record.deleted.is_some() || self.revisions.iter().any(|r| r.parents().any(|id|id==item.revision)) {
             return Err(Error::Missing);
         }
         require_local_access(&rev.record.item)?;
@@ -437,13 +482,13 @@ impl History {
     // No arbitrary historical seed, tombstone, or unresolved sibling disclosure.
     pub(crate) fn totp_item(&self, item: ItemRef) -> Result<&Item> {
         let rev = self.find(item)?;
-        if rev.record.deleted.is_some() || self.revisions.iter().any(|r| r.parent == Some(item.revision)) {
+        if rev.record.deleted.is_some() || self.revisions.iter().any(|r| r.parents().any(|id|id==item.revision)) {
             return Err(Error::Missing);
         }
         if !matches!(&rev.record.item, Item::Totp { .. }) {
             return Err(Error::Unavailable);
         }
-        let parents: HashSet<_> = self.revisions.iter().filter_map(|r| r.parent).collect();
+        let parents: HashSet<_> = self.revisions.iter().flat_map(Revision::parents).collect();
         if self.revisions.iter().any(|r| r.record.id == item.id && r.revision != item.revision &&
             !parents.contains(&r.revision)) {
             return Err(Error::Conflict);
@@ -452,11 +497,11 @@ impl History {
     }
 
     pub(crate) fn preview_heads(&self, view: View) -> Vec<(Summary, &Item)> {
-        let parents: HashSet<_> = self.revisions.iter().filter_map(|r| r.parent).collect();
+        let parents: HashSet<_> = self.revisions.iter().flat_map(Revision::parents).collect();
         let mut counts = HashMap::new();
         let mut out = Vec::new();
         for r in &self.revisions {
-            if !parents.contains(&r.revision) {
+            if !parents.contains(&r.revision) && !r.record.item.hidden() {
                 *counts.entry(r.record.id).or_insert(0usize) += 1;
                 if r.record.deleted.is_some() == (view == View::Trash) {
                     out.push((Summary { item: r.reference(), deleted: r.record.deleted, conflict: false }, &r.record.item));
@@ -504,7 +549,7 @@ impl History {
         if !crate::portable_edit::same_lineage(prior,&next){return Err(Error::Authentication);}
         let revision=fresh()?;
         if self.revisions.iter().any(|r|r.revision==revision){return Err(Error::Random);}
-        let row=Revision{request,revision,parent:Some(base.revision),conflict:false,
+        let row=Revision{also:vec![],request,revision,parent:Some(base.revision),conflict:false,
             record:Record{id:base.id,deleted:None,item:Item::Portable{entry:next}}};
         let receipt=row.receipt();self.revisions.push(row);
         if let Err(e)=self.check_size(){self.revisions.pop();return Err(e);}
@@ -525,28 +570,44 @@ impl History {
         self.apply_inner(request,change,true)
     }
 
-    fn apply_inner(&mut self, request: Id, change: Change, totp: bool) -> Result<Receipt> {
+    fn apply_inner(&mut self, request: Id, mut change: Change, typed: bool) -> Result<Receipt> {
         if request == ZERO {
             return Err(Error::Invalid);
         }
         if let Change::Insert(item) | Change::Replace(_, item) = &change {
-            if !totp { require_local_access(item)?; }
+            if !typed { require_local_access(item)?; }
         }
         let base = match &change {
             Change::Insert(_) => None,
             Change::Replace(r, _) | Change::Delete(r) | Change::Restore(r) => Some(*r),
         };
         let replay = self.revisions.iter().find(|r| r.request == request);
+        // A missing optional input means preserve the current value. Only an
+        // explicit empty string removes one. Never compare submitted seeds on replay.
+        if let Change::Replace(_,Item::Login {notes,totp,..}) | Change::Insert(Item::Login {notes,totp,..}) = &mut change {
+            if let Some(base)=base {
+                if let Item::Login{notes:prior_notes,totp:prior_totp,..}=&self.find(base)?.record.item {
+                    if notes.is_none(){notes.clone_from(prior_notes);}
+                    if totp.is_none(){totp.clone_from(prior_totp);}
+                }
+            }
+            if replay.is_some() && (totp.is_some() || matches!(replay.map(|r|&r.record.item),Some(Item::Login{totp:Some(_),..}))) {
+                return Err(Error::Conflict);
+            }
+            if notes.as_deref()==Some(""){*notes=None;}
+            if totp.as_deref()==Some(""){*totp=None;}
+        }
         if let Some(r) = replay {
             // Seed-bearing mutations never compare submitted secrets against
             // existing stored ones. The authenticated caller reconciles an
             // uncertain write by lookup of its durable receipt, not re-submit.
-            if totp || !r.matches(&change) { return Err(Error::Conflict); }
+            if typed || !r.matches(&change) { return Err(Error::Conflict); }
         }
         let prior = if let Some(b) = base {
             let r = self.find(b)?;
+            if r.record.item.hidden() {return Err(Error::Unavailable);}
             if matches!(&change, Change::Replace(_, _)) {
-                if totp {
+                if typed {
                     if !matches!(&r.record.item, Item::Totp {..}) { return Err(Error::Unavailable); }
                     if replay.is_none() { self.totp_item(b)?; }
                 } else {
@@ -593,10 +654,10 @@ impl History {
             Change::Restore(_) => (prior.ok_or(Error::Missing)?.record.item.clone(), None),
         };
         // Any existing head other than the specified base survives this append.
-        let parents: HashSet<_> = self.revisions.iter().filter_map(|r| r.parent).collect();
+        let parents: HashSet<_> = self.revisions.iter().flat_map(Revision::parents).collect();
         let conflict = self.revisions.iter().any(|r| r.record.id == id
             && Some(r.reference()) != base && !parents.contains(&r.revision));
-        let next = Revision {
+        let next = Revision { also:vec![],
             request, revision, parent: base.map(|b| b.revision), conflict,
             record: Record { id, deleted, item },
         };
@@ -655,6 +716,24 @@ mod tests {
 
     fn reopen(h: &History) -> History {
         serde_json::from_slice(&serde_json::to_vec(h).unwrap()).unwrap()
+    }
+
+    #[cfg(feature="centeral")]
+    #[test]
+    fn known_snapshot_requires_matching_contents_not_order_or_count() {
+        let (mut local, _) = initial();
+        let prefix = local.clone();
+        local.apply([2;16],Change::Insert(note("second"))).unwrap();
+        assert!(local.contains_snapshot(&prefix));
+        assert!(!prefix.contains_snapshot(&local));
+        let mut remote = local.clone();
+        remote.revisions.reverse();
+        remote.validate().unwrap();
+        assert!(local.contains_snapshot(&remote));
+        remote.revisions[0].record.item = note("changed");
+        remote.validate().unwrap();
+        assert!(!local.contains_snapshot(&remote));
+        assert_eq!(local.merge(&remote),Err(Error::Conflict));
     }
 
     #[test]

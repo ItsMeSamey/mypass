@@ -49,3 +49,7 @@ button.done svg path { d: path("M4 12l5 5L20 6") }
 #fill:hover { background: var(--line) }
 #fill[hidden] { display: none }
 #site { flex: 1; font-weight: 450; text-align: left; overflow-wrap: anywhere }
+#passkeys { width: 100%; justify-content: space-between; padding: 6px 12px; margin-bottom: 12px; background: var(--panel) }
+#passkeys:hover { background: var(--line) }
+#passkeyState { color: var(--muted); font-weight: 500 }
+#passkeys[aria-pressed=true] #passkeyState { color: var(--ink); font-weight: 650 }

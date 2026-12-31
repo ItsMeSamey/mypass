@@ -1,3 +1,4 @@
+pub(crate) mod inbox;
 use crate::{
     crypto::{Session, MAX_FILE}, history::{History, Change, Receipt, ItemRef},
     storage, Error, Id, Result, token,
@@ -21,6 +22,20 @@ struct Document {
 }
 
 impl Document {
+    fn decode(plain: &[u8], bound: Option<Id>) -> Result<Self> {
+        let document: Document = serde_json::from_slice(plain)
+            .map_err(|_| Error::Authentication)?;
+        if !matches!(document.schema, 3 | 4) ||
+            (document.schema == 3 && document.history.has_portable()) || document.vault == [0;16] ||
+            document.created_by == [0;16] || bound.is_some_and(|id| id != document.vault)
+            || document.history.receipt(document.created_by).is_some()
+            || document.migrated_by.is_some_and(|id| id == [0;16] ||
+                id == document.created_by || document.history.receipt(id).is_some()) {
+            return Err(Error::Authentication);
+        }
+        Ok(document)
+    }
+
     fn encrypt(&self, session: &Session) -> Result<Vec<u8>> {
         let len = crate::history::serialized_size(self)?;
         let mut buf = Zeroizing::new(Vec::new());
@@ -29,7 +44,7 @@ impl Document {
         let mut cursor = Cursor::new(&mut buf[..]);
         serde_json::to_writer(&mut cursor, self).map_err(|_| Error::TooLarge)?;
         let n = cursor.position() as usize;
-        session.seal(&mut buf[..n])
+        session.seal_fields(&mut buf[..n])
     }
 }
 
@@ -81,6 +96,8 @@ struct V2 {
 }
 
 impl Engine {
+    #[cfg(target_os="linux")]
+    pub(crate) fn import_key(&self) -> zeroize::Zeroizing<[u8;32]> { self.session.import_key(self.id()) }
     pub fn id(&self) -> Id { self.document.vault }
     pub fn history(&self) -> &History { &self.document.history }
     pub fn create(path: &Path, pass: &[u8], request: Id,
@@ -97,16 +114,7 @@ impl Engine {
     pub fn unlock(path: &Path, pass: &[u8], bound: Option<Id>) -> Result<Self> {
         let committed = storage::read(path, MAX_FILE)?;
         let (session, plain) = Session::open(pass, &committed)?;
-        let document: Document = serde_json::from_slice(&plain)
-            .map_err(|_| Error::Authentication)?;
-        if !matches!(document.schema, 3 | 4) ||
-            (document.schema == 3 && document.history.has_portable()) || document.vault == [0;16] ||
-            document.created_by == [0;16] || bound.is_some_and(|id| id != document.vault)
-            || document.history.receipt(document.created_by).is_some()
-            || document.migrated_by.is_some_and(|id| id == [0;16] ||
-                id == document.created_by || document.history.receipt(id).is_some()) {
-            return Err(Error::Authentication);
-        }
+        let document = Document::decode(&plain, bound)?;
         Ok(Self { session, document, committed: Arc::new(committed) })
     }
 
@@ -160,10 +168,94 @@ impl Engine {
     fn publish(&mut self, path: &Path, next: Document,
                fence: impl FnOnce() -> Result<()>) -> Result<()> {
         let bytes = next.encrypt(&self.session)?;
+        self.publish_bytes(path,next,bytes,fence)
+    }
+
+    fn publish_bytes(&mut self,path:&Path,next:Document,bytes:Vec<u8>,fence:impl FnOnce()->Result<()>)->Result<()> {
         storage::write_guarded(path, Some(self.committed.as_slice()), &bytes, fence)?;
         self.document = next;
         self.committed = Arc::new(bytes);
         Ok(())
+    }
+
+    pub(crate) fn attach(&mut self,path:&Path,request:Id,parent:ItemRef,name:String,content:String,
+        fence:impl FnOnce()->Result<()>)->Result<Receipt>{
+        let item=crate::Item::Attachment{parent:parent.id,name,content};
+        self.history().require_note(parent)?;
+        self.add_hidden(path,request,item,fence)
+    }
+
+    pub(crate) fn archive(&mut self,path:&Path,request:Id,parent:ItemRef,archived:bool,
+        fence:impl FnOnce()->Result<()>)->Result<Receipt>{
+        let item=self.history().archive_marker(parent,archived)?;
+        self.add_hidden(path,request,item,fence)
+    }
+
+    fn add_hidden(&mut self,path:&Path,request:Id,item:crate::Item,
+        fence:impl FnOnce()->Result<()>)->Result<Receipt>{
+        if self.known_request(request){return Err(Error::Conflict);}
+        item.validate()?;
+        let mut next=self.document.clone();
+        let receipt=next.history.append_hidden(request,item)?;
+        let bytes=next.encrypt(&self.session)?;
+        // The field framing and history are identical on the wire. The v3
+        // outer JSON replaces local creation IDs with two 64-byte hex IDs.
+        // Reserve the full sync envelope, even for currently unlinked vaults.
+        if bytes.len()>crate::SYNC_LIMIT-256{return Err(Error::TooLarge);}
+        self.publish_bytes(path,next,bytes,fence)?;
+        Ok(receipt)
+    }
+
+    pub(crate) fn cleanup_duplicates(&mut self, path: &Path, request: Id,
+        fence: impl FnOnce() -> Result<()>) -> Result<(usize, usize, usize, usize)> {
+        if request == [0; 16] { return Err(Error::Invalid); }
+        let mut plan: crate::history::CleanupPlan = self.history().cleanup_plan();
+        let counts = (plan.trash.len(), plan.restore.len(), plan.ambiguous, plan.groups);
+        if plan.trash.is_empty() && plan.restore.is_empty() {
+            fence()?;
+            storage::confirm(path, self.committed.as_slice())?;
+            return Ok(counts);
+        }
+        if self.known_request(request) { return Err(Error::Conflict); }
+        plan.trash.append(&mut plan.restore);
+        let mut next = self.document.clone();
+        next.history.move_batch(request, &plan.trash, counts.0, next.created_by, next.migrated_by)?;
+        self.publish_batch(path, next, fence)?;
+        Ok(counts)
+    }
+
+    fn publish_batch(&mut self, path: &Path, next: Document,
+        fence: impl FnOnce() -> Result<()>) -> Result<()> {
+        let bytes = next.encrypt(&self.session)?;
+        if bytes.len() > crate::SYNC_LIMIT - 256 { return Err(Error::TooLarge); }
+        self.publish_bytes(path, next, bytes, fence)
+    }
+
+    pub(crate) fn trash_batch(&mut self,path:&Path,request:Id,items:Vec<ItemRef>,
+        fence:impl FnOnce()->Result<()>)->Result<Receipt>{
+        self.move_batch(path, request, items, false, fence)
+    }
+
+    pub(crate) fn restore_batch(&mut self, path: &Path, request: Id, items: Vec<ItemRef>,
+        fence: impl FnOnce() -> Result<()>) -> Result<Receipt> {
+        self.move_batch(path, request, items, true, fence)
+    }
+
+    fn move_batch(&mut self, path: &Path, request: Id, items: Vec<ItemRef>, restore: bool,
+        fence: impl FnOnce() -> Result<()>) -> Result<Receipt> {
+        let mut next = self.document.clone();
+        let receipt = if restore {
+            next.history.move_batch(request, &items, 0, next.created_by, next.migrated_by)?
+        } else {
+            next.history.trash_batch(request, &items, next.created_by, next.migrated_by)?
+        };
+        if next.history.count()==self.history().count(){
+            fence()?;
+            storage::confirm(path,self.committed.as_slice())?;
+        } else {
+            self.publish_batch(path, next, fence)?;
+        }
+        Ok(receipt)
     }
 
     pub fn change(&mut self, path: &Path, request: Id, change: Change,
@@ -194,6 +286,13 @@ impl Engine {
     pub(crate) fn edit_portable(&mut self,path:&Path,request:Id,base:ItemRef,edit:&crate::portable_edit::Edit,
         linked:Option<&str>,fence:impl FnOnce()->Result<()>)->Result<Option<Receipt>>{
         let selected=self.history().edit_portable(base,edit)?;
+        self.portable_mutation(path,request,base,selected,linked,fence)
+    }
+    pub(crate) fn edit_form(&mut self,path:&Path,request:Id,base:ItemRef,edits:&[crate::portable_edit::Edit],
+        linked:Option<&str>,fence:impl FnOnce()->Result<()>)->Result<Option<Receipt>>{
+        let Some(crate::Item::Portable{entry})=self.history().current_head(base,crate::history::View::Live)
+            else{return Err(Error::StaleItem);};
+        let selected=crate::portable_edit::batch(entry,edits)?;
         self.portable_mutation(path,request,base,selected,linked,fence)
     }
     pub(crate) fn undo_portable(&mut self,path:&Path,request:Id,base:ItemRef,
@@ -315,6 +414,28 @@ mod tests {
     }
     fn allow() -> Result<()> { Ok(()) }
 
+    #[cfg(feature = "centeral")]
+    #[test]
+    fn mobile_refresh_admits_an_append_and_rejects_rollback_or_divergence() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("vault");
+        let mut main = Engine::create(&path, PASS, [1;16], allow).unwrap();
+        let mut writer = Engine::unlock(&path, PASS, Some(main.id())).unwrap();
+        let original = main.snapshot();
+        writer.change(&path, [2;16], Change::Insert(note("first")), allow).unwrap();
+        main.refresh_committed(&path).unwrap();
+        assert!(writer.history().identical(main.history()));
+        let saved = main.snapshot();
+        main.refresh_committed(&path).unwrap();
+        assert!(Arc::ptr_eq(&saved, &main.snapshot()));
+        std::fs::write(&path, &*original).unwrap();
+        assert_eq!(main.refresh_committed(&path), Err(Error::Conflict));
+        let mut other = Engine::unlock(&path, PASS, Some(main.id())).unwrap();
+        other.change(&path, [3;16], Change::Insert(note("other")), allow).unwrap();
+        assert_eq!(main.refresh_committed(&path), Err(Error::Conflict));
+        assert!(Arc::ptr_eq(&saved, &main.snapshot()));
+    }
+
     #[test]
     fn zero_creation_request_never_publishes() {
         let dir = tempfile::tempdir().unwrap();
@@ -403,7 +524,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("owned-login-vault");
         let mut engine = Engine::create(&path, PASS, [1;16], allow).unwrap();
-        let item = Item::Login { title: "fixture".into(), origin: "example.test".into(),
+        let item = Item::Login {notes:None,totp:None, title: "fixture".into(), origin: "example.test".into(),
                                  username: "fixture".into(), password: "synthetic".into() };
         let root = engine.change(&path,[2;16],Change::Insert(item),allow).unwrap().item;
         let subset = engine.history().logins().unwrap();
@@ -581,19 +702,50 @@ mod migration_tests {
 
 #[cfg(feature = "centeral")]
 impl Engine {
+    /// A credential provider may append a passkey while the UI is paused.
+    /// Require an authenticated continuation of this exact vault and history.
+    pub(crate) fn refresh_committed(&mut self, path: &Path) -> Result<()> {
+        let committed = storage::read(path, MAX_FILE)?;
+        if committed == *self.committed { return Ok(()); }
+        let plain = self.session.decrypt(&committed)?;
+        let next = Document::decode(&plain, Some(self.id()))?;
+        if next.created_by != self.document.created_by ||
+           next.migrated_by != self.document.migrated_by ||
+           next.schema < self.document.schema ||
+           !next.history.contains_snapshot(self.history()) {
+            return Err(Error::Conflict);
+        }
+        let _guard = storage::current(path, &committed)?;
+        self.document = next;
+        self.committed = Arc::new(committed);
+        Ok(())
+    }
+
     pub(crate) fn creation(&self) -> Id { self.document.created_by }
 
-    pub(crate) fn accept_portable(&mut self,path:&Path,incoming:&History,fence:impl FnOnce()->Result<()>)->Result<()> {
-        if !incoming.portable_only(){return Err(Error::Authentication);}
+    pub(crate) fn accept_vault(&mut self,path:&Path,incoming:&History,fence:impl FnOnce()->Result<()>)->Result<()> {
+        // The prepared union normally contains exactly the current, validated
+        // revisions. Keep the receipt, publication and on-disk durability checks.
+        if incoming.identical(self.history()) {
+            if incoming.receipt(self.document.created_by).is_some() ||
+               self.document.migrated_by.is_some_and(|id|incoming.receipt(id).is_some()){return Err(Error::Conflict);}
+            fence()?;
+            return storage::confirm(path,&self.committed);
+        }
         let mut next=self.document.clone();
         next.history.merge(incoming)?;
-        if next.history.receipt(next.created_by).is_some()||
+        if next.history.receipt(next.created_by).is_some() ||
            next.migrated_by.is_some_and(|id|next.history.receipt(id).is_some()){return Err(Error::Conflict);}
         if next.history.identical(self.history()){
-            fence()?;return storage::confirm(path,&self.committed);
+            fence()?;
+            return storage::confirm(path,&self.committed);
         }
         if next.history.has_portable(){next.schema=4;}
         self.publish(path,next,fence)
+    }
+    pub(crate) fn accept_portable(&mut self,path:&Path,incoming:&History,fence:impl FnOnce()->Result<()>)->Result<()> {
+        if !incoming.portable_only(){return Err(Error::Authentication);}
+        self.accept_vault(path,incoming,fence)
     }
     pub(crate) fn accept_logins(&mut self, path: &Path, incoming: &History, fence: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut next = self.document.clone();

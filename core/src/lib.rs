@@ -1,8 +1,10 @@
 //! MyPass local review5. Trusted private application only.
 mod crypto;
+pub mod fields;
 mod storage;
 mod model;
 mod history;
+use history::attachments;
 mod engine;
 mod wire;
 mod actor;
@@ -23,6 +25,7 @@ use model::Item;
 use zeroize::Zeroizing;
 type Id = [u8; 16];
 type Secret = Zeroizing<Vec<u8>>;
+pub(crate) const SYNC_LIMIT:usize=3*1024*1024;
 type Result<T> = std::result::Result<T, Error>;
 
 #[repr(i32)]
@@ -67,6 +70,7 @@ pub unsafe extern "C" fn mypass_desktop_command(argc:i32,argv:*const *const libc
         Some("sync")=>{
             let ok=match args.get(1..).unwrap_or_default(){
                 []=>sync_stdio(),
+                [mode] if mode=="deposit"=>engine::inbox::desktop(),
                 [mode] if mode=="--discover"=>remote_vault(None),
                 [mode,account] if mode=="--verify"=>remote_vault(Some(account)),
                 _=>false,

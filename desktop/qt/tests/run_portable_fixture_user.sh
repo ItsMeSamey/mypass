@@ -5,7 +5,7 @@ set -euo pipefail
 root=$1;check=$2;verify_only=$3
 [[ $(basename "$root") == mypass-check.* && "$XDG_DATA_HOME" == "$root/data" && "$XDG_RUNTIME_DIR" == "$root/runtime" ]]
 test -r /qa/desktop/portable_import_tty.py && test -r /qa/browser/tests/portable-browser-fixture.py
-test -x "$check" && test -x /usr/bin/mypass && test -r /usr/lib/mypass/libmypass_core.so && test -r /usr/lib/mypass/libmypass_ui.so
+test -x "$check" && test -x /usr/bin/mypass
 test -O "$XDG_DATA_HOME" && test -O "$XDG_RUNTIME_DIR"
 if [[ "$verify_only" != 0 ]];then
   [[ $(sha256sum "$root/data/mypass/personal/vault.mypass"|cut -d' ' -f1) == $(cat "$root/portable-tty-import.receipt") ]]

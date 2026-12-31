@@ -43,6 +43,12 @@ QByteArray asBytes(const Id &id) {
 }
 } // namespace
 extern "C" {
+// This isolated UI fixture has no import service. Fail on any unexpected call.
+int32_t mypass_local_v2_import_replay(const uint8_t*,const uint8_t*,uint8_t*) { std::abort(); }
+int32_t mypass_local_v2_import_review(const uint8_t*,const uint8_t*,const uint8_t*,uint64_t*) { std::abort(); }
+int32_t mypass_local_v2_import_default(const uint8_t*,const uint8_t*,const uint8_t*,uint8_t) { std::abort(); }
+int32_t mypass_local_v2_import_cancel(const uint8_t*,const uint8_t*,const uint8_t*) { std::abort(); }
+int32_t mypass_local_v2_import_commit(const uint8_t*,const uint8_t*,const uint8_t*,const uint8_t*,uint64_t) { std::abort(); }
 uint64_t mypass_local_v2_now_ms() { return run ? run->now : 500; }
 int32_t mypass_local_v2_open(const uint8_t *p, size_t n, uint8_t *c,
                              uint8_t *s) {
@@ -99,7 +105,8 @@ int32_t mypass_local_v2_submit(const uint8_t *c, const uint8_t *b, size_t n) {
     REQUIRE(n == 63 && qFromLittleEndian<quint32>(b + 59) == 0);
     ++f.lists;
     data = previewOffset(1) + previewOffset(0) + asBytes(f.item) + asBytes(f.revision) + QByteArray(9, 0);
-    data.append(char(2));
+    // Login data is read on explicit edit. Notes now load immediately on selection.
+    data.append(char(1));
     data.append(QByteArray("\x04\x00Note\x00\x00\x00\x00", 10));
     break;
   case MYPASS_LIVE:
@@ -381,10 +388,58 @@ static void portablePreviewAdapter(){
   rows.clear();total=0;frame[49]=char(14);
   REQUIRE(!parsePreview(frame,false,0,total,rows,true,true));
 }
+static void loginExtrasTest() {
+  LoginData login;
+  QJsonObject raw{{"title","Fixture"},{"origin","example.test"},{"username","name"},
+                  {"password","fixture-password"},{"notes","line one\r\nline two"},{"has_totp",true}};
+  REQUIRE(login.decode(raw) && login.hasTotp && login.notes=="line one\r\nline two");
+  auto payload=[&]{return QJsonDocument::fromJson(login.encoded()).object().value("login").toObject();};
+  REQUIRE(payload().size()==4);
+  login.writeNotes=login.writeSetup=true;
+  login.notes.clear();
+  REQUIRE(payload().value("notes").isString() && payload().value("notes").toString().isEmpty());
+  REQUIRE(payload().value("totp").isString() && payload().value("totp").toString().isEmpty());
+  raw.insert("totp","unexpected");
+  REQUIRE(!login.decode(raw));
+  raw.remove("totp");raw.remove("notes");raw.remove("has_totp");
+  LoginData legacy;
+  REQUIRE(legacy.decode(raw) && !legacy.hasTotp && legacy.notes.isEmpty());
+  Id item{4},revision{5};
+  QByteArray frame=previewOffset(1)+previewOffset(0)+asBytes(item)+asBytes(revision)+QByteArray(9,0);
+  frame[40]=char(128|16);
+  frame.append(char(1));frame.append(QByteArray("\x08\x00Imported\x00\x00\x00\x00",14));
+  quint32 total=0;QList<Row> rows;
+  REQUIRE(parsePreview(frame,false,0,total,rows,true,true) && rows.first().hasNotes && rows.first().hasTotp);
+  rows.clear();frame[49]=char(2);
+  REQUIRE(!parsePreview(frame,false,0,total,rows,true,true));
+}
+static void barcodeFormatsTest() {
+  REQUIRE(inferBarcode("4006381333931")=="EAN_13");
+  REQUIRE(inferBarcode("4006381333932")=="CODE_128");
+  REQUIRE(inferBarcode("00123 A-9")=="CODE_128");
+  REQUIRE(inferBarcode(QString(80,'~'))=="CODE_128");
+  REQUIRE(inferBarcode(QString(81,'~'))=="QR_CODE");
+  REQUIRE(inferBarcode("https://example.test/path")=="QR_CODE");
+  REQUIRE(inferBarcode("a\nb")=="QR_CODE");
+  REQUIRE(inferBarcode(QString::fromUtf8("café"))=="QR_CODE");
+  REQUIRE(!validBarcode("EAN_13","4006381333932"));
+  REQUIRE(!validBarcode("QR_CODE",QString(1001,QChar(0xE9))));
+  REQUIRE(barcodeKind("ordinary\nsecure note").isEmpty());
+  QDialogButtonBox buttons;
+  auto formats=barcodeFormats(buttons,barcodeKind("QR_CODE\n00123"));
+  REQUIRE(buttons.findChild<QToolButton*>("barcodeFormat"));
+  REQUIRE(selectedBarcode(*formats,"00123")=="QR_CODE");
+  formats->actions().first()->trigger();
+  REQUIRE(selectedBarcode(*formats,"00123")=="CODE_128");
+  REQUIRE(selectedBarcode(*formats,"4006381333931")=="EAN_13");
+}
+
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
   smallthingz::DesktopUi uiTheme(app);
   REQUIRE(app.platformName() == "offscreen");
+  loginExtrasTest();
+  barcodeFormatsTest();
   portablePreviewAdapter();
   for (int code : {MYPASS_CONFLICT, MYPASS_IO, MYPASS_UNCERTAIN}) {
     Scenario f(code);

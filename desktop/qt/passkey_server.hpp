@@ -2,7 +2,7 @@
 #include "browser_server.hpp"
 
 namespace mp {
-// One exact user-approved portable assertion. Only the installed native
+// One exact user-approved passkey request. Only the installed native
 // browser host may connect; descriptors never leave the native Window.
 class PasskeyServer final:public QObject {
   VaultShell &shell;
@@ -22,7 +22,7 @@ class PasskeyServer final:public QObject {
     if(confirmed&&request&&socket->state()==QLocalSocket::ConnectedState){
       QJsonObject data{{"v",2},{"request",request->id},{"origin",request->origin},{"rpId",request->rpId}};
       const auto obj=assertion?QJsonDocument::fromJson(*assertion).object():QJsonObject{};
-      if(assertion&&!deadline.hasExpired()&&validPasskeyAssertion(*request,obj))data.insert("assertion",obj);
+      if(assertion&&!deadline.hasExpired()&&validPasskeyResult(*request,obj))data.insert(request->create?"registration":"assertion",obj);
       else data.insert("status",unavailable?"unavailable":"denied");
       QByteArray frame=QJsonDocument(data).toJson(QJsonDocument::Compact);frame.append('\n');
       if(frame.size()<=16384)socket->write(frame);

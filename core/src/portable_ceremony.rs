@@ -33,6 +33,14 @@ fn web_origin(origin:&str,rp:&str)->bool{
     let Some(url::Host::Domain(host))=url.host()else{return false;};
     host==rp||host.strip_suffix(rp).is_some_and(|p|p.ends_with('.')&&p.len()>1)
 }
+/// After Android verifies app association or the approved browser's origin,
+/// registration and sign-in apply the same origin and relying-party rules.
+fn platform_origin(origin:&str,rp:&str)->bool{
+    match origin.strip_prefix("android:apk-key-hash:"){
+        Some(signer)=>b64(signer,32,32).is_ok()&&rp_valid(rp),
+        None=>web_origin(origin,rp),
+    }
+}
 fn allow_ids(input:&[String])->Result<Vec<Vec<u8>>>{
     if input.len()>MAX_ALLOW{return Err(Error::TooLarge);}
     let mut ids=Vec::new();let mut seen=BTreeSet::new();
@@ -71,9 +79,7 @@ impl NativeRequest{
     pub(crate) fn parse_verified_origin(bytes:&[u8])->Result<Self>{
         if bytes.len()>MAX_REQUEST{return Err(Error::TooLarge);}
         let w:NativeWire=serde_json::from_slice(bytes).map_err(|_|Error::Invalid)?;
-        let native=w.origin.strip_prefix("android:apk-key-hash:")
-            .is_some_and(|s|b64(s,32,32).is_ok()&&rp_valid(&w.rp_id));
-        if !native&&!web_origin(&w.origin,&w.rp_id){return Err(Error::Authentication);}
+        if !platform_origin(&w.origin,&w.rp_id){return Err(Error::Authentication);}
         let client_hash=b64(&w.client_data_hash,32,32)?.try_into().map_err(|_|Error::Invalid)?;
         let allow=allow_ids(&w.allow_credential_ids)?;
         Ok(Self{rp_id:w.rp_id,client_hash,allow})
@@ -93,7 +99,7 @@ fn descriptors(history:&History,rp:&str,allow:&[Vec<u8>])->Result<Secret>{
         let Item::Portable{entry}=item else{continue;};
         let Some(login)=entry.login.as_ref()else{continue;};
         for key in &login.passkeys{
-            if key.rp_id!=rp||!permitted(allow,&key.credential_id){continue;}
+            if (key.requires_credential_id && allow.is_empty())||key.rp_id!=rp||!permitted(allow,&key.credential_id){continue;}
             if rows.len()==MAX_DESCRIPTORS{return Err(Error::TooLarge);}
             rows.push(Descriptor{item_id:BASE64URL_NOPAD.encode(&summary.item.id),
                 revision_id:BASE64URL_NOPAD.encode(&summary.item.revision),
@@ -124,6 +130,7 @@ fn selected<'a>(engine:&'a Engine,item:ItemRef,rp:&str,allow:&[Vec<u8>],id:&[u8]
     let Some(Item::Portable{entry})=engine.history().current_head(item,View::Live)else{return Err(Error::StaleItem);};
     let login=entry.login.as_ref().ok_or(Error::Unavailable)?;
     let key=login.passkeys.iter().find(|k|k.rp_id==rp&&k.credential_id==id).ok_or(Error::Authentication)?;
+    if key.requires_credential_id && allow.is_empty(){return Err(Error::Authentication);}
     Ok((entry,key))
 }
 pub(crate) fn desktop_discover(engine:&Engine,request:&DesktopRequest)->Result<Secret>{
@@ -131,7 +138,7 @@ pub(crate) fn desktop_discover(engine:&Engine,request:&DesktopRequest)->Result<S
 }
 pub(crate) fn desktop_assert(engine:&Engine,path:&Path,request:&DesktopRequest,item:ItemRef,
     credential_id:&[u8],local_password:&[u8])->Result<Secret>{
-    let (_entry,key)=selected(engine,item,&request.rp_id,&request.allow,credential_id)?;
+    let (entry,key)=selected(engine,item,&request.rp_id,&request.allow,credential_id)?;
     // Genuine authenticator UV: the native password prompt verifies this
     // exact current local vault, not a browser-provided UV flag or click.
     engine.verify_local_password(path,local_password)?;
@@ -139,7 +146,7 @@ pub(crate) fn desktop_assert(engine:&Engine,path:&Path,request:&DesktopRequest,i
     let _guard=crate::storage::current(path,&snapshot)?;
     let data=request.client_data()?;
     let hash:[u8;32]=Sha256::digest(&data).into();
-    let (auth,signature)=key.assertion(&request.rp_id,credential_id,&hash)?;
+    let (auth,signature)=key.assertion_for_source(&entry.source_account,&request.rp_id,credential_id,&hash)?;
     bounded(&Assertion{credential_id:BASE64URL_NOPAD.encode(credential_id),
         user_handle:BASE64URL_NOPAD.encode(&key.user_handle),authenticator_data:BASE64URL_NOPAD.encode(&auth),
         signature:BASE64URL_NOPAD.encode(&signature),client_data_json:Some(BASE64URL_NOPAD.encode(&data))})
@@ -158,11 +165,22 @@ pub(crate) fn native_assert_after_platform_uv(engine:&Engine,path:&Path,request:
     }else if reprompt_password.is_some(){return Err(Error::Invalid);}
     let snapshot=engine.snapshot();
     let _guard=crate::storage::current(path,&snapshot)?;
-    let (auth,signature)=key.assertion(&request.rp_id,credential_id,&request.client_hash)?;
+    let (auth,signature)=key.assertion_for_source(&entry.source_account,&request.rp_id,credential_id,&request.client_hash)?;
     bounded(&Assertion{credential_id:BASE64URL_NOPAD.encode(credential_id),
         user_handle:BASE64URL_NOPAD.encode(&key.user_handle),authenticator_data:BASE64URL_NOPAD.encode(&auth),
         signature:BASE64URL_NOPAD.encode(&signature),client_data_json:None})
 }
+
+// Domain separated from Bitwarden source identities. A fresh random item
+// ID under this namespace always creates a distinct login on every peer.
+pub(crate) fn vault_source() -> [u8;32] {
+    Sha256::digest(b"MyPass/native-vault-passkeys/v1").into()
+}
+
+mod registration;
+pub(crate) use registration::DesktopCreate;
+#[cfg(feature="centeral")]
+pub(crate) use registration::Registration;
 
 #[cfg(test)]
 mod tests{
@@ -185,6 +203,31 @@ mod tests{
             assert!(matches!(request(origin,rp,vec![]),Err(Error::Authentication)));
         }
         assert!(request("https://rp.invalid","rp.invalid",vec!["AQID","AQID"]).is_err());
+    }
+    #[test]fn non_discoverable_requires_explicit_id_even_after_reopen(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("synthetic-vault");
+        let mut engine=Engine::create(&path,PASS,[1;16],||Ok(())).unwrap();
+        let private=SecretKey::from_slice(&[17;32]).unwrap();let der=private.to_pkcs8_der().unwrap();
+        let item=json!({"object":"item","id":"00112233-4455-6677-8899-aabbccddeeff","type":1,
+            "name":"fixture","favorite":false,"login":{"username":"fake","password":"synthetic",
+                "fido2Credentials":[{"credentialId":"b64.AQIDBA","keyType":"public-key","keyAlgorithm":"ECDSA",
+                    "keyCurve":"P-256","keyValue":BASE64URL_NOPAD.encode(der.as_bytes()),"rpId":"rp.invalid",
+                    "counter":"0","discoverable":"false"}]}});
+        let plan=prepare_cli(&serde_json::to_vec(&vec![item]).unwrap(),[7;32]).unwrap();
+        assert_eq!(plan.report.passkeys,1);
+        engine.import_portable(&path,&plan,||Ok(())).unwrap();
+        drop(engine);
+        let engine=Engine::unlock(&path,PASS,None).unwrap();
+        let target=engine.history().summaries(View::Live)[0].item;
+        for allow in [vec![],vec!["AQIDBQ"]]{
+            let q=request("https://login.rp.invalid","rp.invalid",allow).unwrap();
+            assert_eq!(&**desktop_discover(&engine,&q).unwrap(),b"[]");
+            assert!(matches!(desktop_assert(&engine,&path,&q,target,&[1,2,3,4],PASS),Err(Error::Authentication)));
+        }
+        let q=request("https://login.rp.invalid","rp.invalid",vec!["AQIDBA"]).unwrap();
+        let bytes=desktop_assert(&engine,&path,&q,target,&[1,2,3,4],PASS).unwrap();
+        let value:Value=serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["userHandle"],"");
     }
     #[test]fn desktop_native_uv_exact_original_public_key_and_no_private_disclosure(){
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("synthetic-vault");
@@ -226,7 +269,23 @@ mod tests{
         data.extend_from_slice(&[11;32]);
         let sig=b64(native_value["signature"].as_str().unwrap(),1,80).unwrap();
         vk.verify(&data,&Signature::from_der(&sig).unwrap()).unwrap();
+        let origin=format!("android:apk-key-hash:{}", BASE64URL_NOPAD.encode(&[7;32]));
+        let client=serde_json::to_vec(&json!({"type":"webauthn.get","challenge":BASE64URL_NOPAD.encode(&[9;32]),
+            "origin":origin,"crossOrigin":false,"androidPackageName":"org.example.test"})).unwrap();
+        let hash=Sha256::digest(&client);
+        let android=NativeRequest::parse_verified_origin(&serde_json::to_vec(&json!({
+            "origin":origin,"rpId":"rp.invalid","clientDataHash":BASE64URL_NOPAD.encode(&hash),
+            "allowCredentialIds":["AQIDBA"]})).unwrap()).unwrap();
+        let candidates:Value=serde_json::from_slice(&native_discover(&engine,&android).unwrap()).unwrap();
+        assert_eq!(candidates[0]["credentialId"],"AQIDBA");
+        let signed=native_assert_after_platform_uv(&engine,&path,&android,target,&[1,2,3,4],None).unwrap();
+        let assertion:Value=serde_json::from_slice(&signed).unwrap();
+        let mut verified=b64(assertion["authenticatorData"].as_str().unwrap(),37,37).unwrap();
+        verified.extend_from_slice(&hash);
+        let der=b64(assertion["signature"].as_str().unwrap(),8,80).unwrap();
+        vk.verify(&verified,&Signature::from_der(&der).unwrap()).unwrap();
         engine.change(&path,[2;16],Change::Delete(target),||Ok(())).unwrap();
         assert!(matches!(desktop_assert(&engine,&path,&request,target,&[1,2,3,4],PASS),Err(Error::StaleItem)));
+        assert!(matches!(native_assert_after_platform_uv(&engine,&path,&android,target,&[1,2,3,4],None),Err(Error::StaleItem)));
     }
 }
