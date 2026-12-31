@@ -103,6 +103,11 @@ internal class SearchText(query: String, private val fuzzy: Boolean) {
         fun remainder(t: Int, q: Int): Boolean =
             t<=text.length && text.regionMatches(t,needle,q,n-q)
         for (start in 0..text.length-n+1) {
+            // With one edit, at least one of the first two query characters
+            // must occur in the first two candidate positions. Both exist
+            // because n >= 3 and the loop leaves at least n - 1 characters.
+            if (text[start] != needle[0] && text[start] != needle[1] &&
+                text[start+1] != needle[0] && text[start+1] != needle[1]) continue
             var i=0
             while (i<n && start+i<text.length && text[start+i]==needle[i]) ++i
             if (i==n) return true

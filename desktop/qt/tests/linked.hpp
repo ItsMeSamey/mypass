@@ -421,6 +421,11 @@ inline bool uiTest(Window &w) {
   CHECK(hint->isVisible() && hint->text()=="No matching items" && tree->isVisible());
   CHECK(emptyIcon->isVisible() && emptyIcon->property("symbol").toString()=="edit-find");
   CHECK(!emptyIcon->geometry().intersects(hint->geometry()) || emptyIcon->geometry().bottom()<hint->geometry().center().y()-hint->fontMetrics().height()/2);
+  if (qEnvironmentVariableIsSet("MYPASS_SEARCH_TIMING")) {
+    QElapsedTimer elapsed;elapsed.start();
+    for (int i=0;i<100;++i) search->setText(i%2 ? "synthetic-one" : "synthetic-noe");
+    std::fprintf(stderr,"Qt search %d rows, %lld us per edit\n",tree->topLevelItemCount(),static_cast<long long>(elapsed.nsecsElapsed()/100000));
+  }
   search->setText("synthetic-one");
   CHECK(!hint->isVisible());
   CHECK(!find(first)->isHidden() && find(second)->isHidden());

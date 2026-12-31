@@ -1,3 +1,4 @@
+#include <ctime>
 #include "linked.hpp"
 #include "../vault_shell.hpp"
 #include "../browser_server.hpp"
@@ -11,6 +12,12 @@ namespace mp {
   std::fprintf(stderr,"Onboarding check failed at %d: %s\n",__LINE__,#expr); \
   return false; } } while (false)
 inline bool onboardingTest(const QString &root) {
+  const auto render=qEnvironmentVariable("MYPASS_LAYOUT_DIR");
+  auto capture=[&](QWidget &view,QString name) {
+    if (render.isEmpty()) return true;
+    QCoreApplication::processEvents();
+    return view.grab().save(render+"/"+name+".png");
+  };
   auto xdg = QFile::encodeName(root + "/onboarding-data");
   ONBOARD_CHECK(QDir().mkdir(QString::fromLocal8Bit(xdg)));
   ONBOARD_CHECK(chmod(xdg.constData(),0700)==0 && qputenv("XDG_DATA_HOME",xdg));
@@ -107,6 +114,8 @@ inline bool onboardingTest(const QString &root) {
     auto *confirm = shell.findChild<QLineEdit *>("confirmation");
     ONBOARD_CHECK(scroll && confirm && !first->accessibleName().isEmpty() &&
                   !confirm->accessibleName().isEmpty());
+    shell.resize(360,520);
+    ONBOARD_CHECK(capture(shell,"setup"));
     shell.resize(360,220);
     ONBOARD_CHECK(wait([&]{return scroll->verticalScrollBar()->maximum()>0;}));
     QApplication::setActiveWindow(&shell);
@@ -137,6 +146,21 @@ inline bool onboardingTest(const QString &root) {
     w->fixtureHelperDir(root);
     ONBOARD_CHECK(enter(w,false));
     ONBOARD_CHECK(shell.fixtureReady());
+    if (!render.isEmpty()) {
+      shell.resize(420,520);
+      ONBOARD_CHECK(capture(shell,"home"));
+      auto *picker=shell.findChild<QComboBox*>("types");
+      ONBOARD_CHECK(picker && picker->isVisible() &&
+                    picker->width()>=picker->fontMetrics().horizontalAdvance(picker->currentText())+40);
+      QEventLoop idleLoop;
+      QTimer::singleShot(500,&idleLoop,&QEventLoop::quit);
+      idleLoop.exec();
+      const auto cpu=std::clock();
+      QTimer::singleShot(1000,&idleLoop,&QEventLoop::quit);
+      idleLoop.exec();
+      std::fprintf(stderr,"Idle process CPU %.3f ms per second\n",1000.*(std::clock()-cpu)/CLOCKS_PER_SEC);
+      shell.resize(900,520);
+    }
     auto *login = w->findChild<QPushButton *>("newLogin");
     auto *plus = w->findChild<QToolButton *>("newItem");
     ONBOARD_CHECK(login && !login->isVisible() && login->isEnabled() && plus && plus->menu());
@@ -299,6 +323,8 @@ inline bool onboardingTest(const QString &root) {
     QApplication::setActiveWindow(&shell);
     switcher->click();
     ONBOARD_CHECK(picker && picker->isVisible() && picker->hasFocus());
+    shell.resize(360,520);
+    ONBOARD_CHECK(capture(shell,"switch"));
     ONBOARD_CHECK(cancel && cancel->isVisible() && cancel->text()=="Cancel");
     cancel->click();
     ONBOARD_CHECK(!picker->isVisible() && switcher->hasFocus());
@@ -336,6 +362,22 @@ inline bool onboardingTest(const QString &root) {
     ONBOARD_CHECK(!shell.fixtureWindow());
   }
   ONBOARD_CHECK(QDir(dir).rename("synthetic-offline-slot",QString::fromLatin1(second)));
+  {
+    VaultShell shell; shell.resize(360,520); shell.show();
+    ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureSlot()==second;}));
+    auto *pick=shell.findChild<QComboBox*>("vaultSelector");
+    auto *change=shell.findChild<QPushButton*>("switchVault");
+    ONBOARD_CHECK(pick && change && change->isEnabled());
+    change->click();
+    const int personal=pick->findData(QByteArray("personal"));
+    ONBOARD_CHECK(personal>=0 && pick->isVisible());
+    pick->setCurrentIndex(personal);
+    pick->activated(personal);
+    ONBOARD_CHECK(shell.fixtureSlot()=="personal" && shell.fixtureCatalogState().selected==second);
+    ONBOARD_CHECK(shell.fixtureWindow() && enter(shell.fixtureWindow(),false));
+    ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureCatalogState().selected=="personal";}));
+    ONBOARD_CHECK(shell.findChild<QTreeWidget*>()->topLevelItemCount()==0);
+  }
   std::fprintf(stderr, "PASS real registry first-use, remembered unlock, explicit second vault, missing selection denial\n");
   return true;
 }
@@ -875,6 +917,17 @@ int main(int argc, char **argv) {
   if (app.platformName() != "offscreen")
     return 2;
   smallthingz::DesktopUi uiTheme(app, mp::desktopThemeOptions());
+  if (qEnvironmentVariableIsSet("MYPASS_LAYOUT_DIR")) {
+    auto font=app.font();
+    font.setPixelSize(qBound(12,qEnvironmentVariableIntValue("MYPASS_TEST_PIXELS"),26));
+    app.setFont(font);
+    if (qEnvironmentVariableIsSet("MYPASS_TEST_DARK")) {
+      QPalette p(QColor(45,45,45));
+      for (auto role:{QPalette::WindowText,QPalette::Text,QPalette::ButtonText}) p.setColor(role,Qt::white);
+      p.setColor(QPalette::Base,QColor(26,26,26));
+      app.setPalette(p);
+    }
+  }
   if(app.arguments().contains("--portable-seed")||app.arguments().contains("--portable-verify")||app.arguments().contains("--portable-serve")||app.arguments().contains("--portable-edit-only")){
     const bool serve=app.arguments().contains("--portable-serve"),editOnly=app.arguments().contains("--portable-edit-only");
     const bool ok=portableNativeFixture(serve||editOnly||app.arguments().contains("--portable-verify"),serve,editOnly);

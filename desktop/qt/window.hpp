@@ -915,6 +915,10 @@ class Window final : public QWidget {
     listTitle->setText(kinds.currentText());
     search.setVisible(searching);
     vaultName.setVisible((active && wide) || recoveryOnly);
+    // When the detail pane is hidden, reserve only the action buttons.
+    // The splitter width from the previous layout must not squeeze the picker.
+    detailHeader->setMaximumWidth(wide || recoveryOnly ? QWIDGETSIZE_MAX :
+                                  detailHeader->box()->minimumSize().width());
   }
   void resizeEvent(QResizeEvent *e) override { QWidget::resizeEvent(e); adapt(); }
   QSplitter *entries=nullptr;
@@ -962,7 +966,7 @@ class Window final : public QWidget {
     void clear() { setText({}); }
   } status;
 
-  QPushButton depositLogin{"Save a login while locked…"};
+  QPushButton depositLogin{"Add login while locked…"};
   QPushButton enter{"&Create vault"}, lock{"&Lock"}, add{"&New note…"},
       addLogin{"New &login…"}, addCard{"New &card…"},
       addIdentity{"New &identity…"}, addTotp{"New &authenticator…"}, edit{"&Open entry…"}, move{"Move to &Trash"}, resolve{"Check receipt"};
@@ -4643,7 +4647,7 @@ private:
     password.setPlaceholderText("Master password");
     password.setAccessibleName("Master password");
     confirmation.setEchoMode(QLineEdit::Password);
-    confirmation.setPlaceholderText("Confirm master password");
+    confirmation.setPlaceholderText("Confirm password");
     confirmation.setAccessibleName("Confirm master password");
     confirmation.setObjectName("confirmation");
     for (auto field : {&password, &confirmation}) {

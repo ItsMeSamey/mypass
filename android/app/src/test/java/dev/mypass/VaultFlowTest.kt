@@ -439,6 +439,41 @@ class VaultFlowTest {
         }
     }
 
+    @Test @Config(qualifiers = "w320dp-h560dp-notnight-mdpi")
+    fun compactHomeLight() = inspectCompactHome("light", 1f)
+
+    @Test @Config(qualifiers = "w320dp-h560dp-night-mdpi")
+    fun compactHomeDarkLarge() = inspectCompactHome("dark", 1.6f)
+
+    private fun inspectCompactHome(mode: String, scale: Float) = withActor {
+        RuntimeEnvironment.setFontScale(scale)
+        try {
+            withVaultUi(create = true) {
+                fun checkTarget(name: String) {
+                    val v = requireNotNull(button(name)) { name }
+                    val rect = android.graphics.Rect()
+                    assertTrue(name, v.getGlobalVisibleRect(rect))
+                    assertEquals(name, v.width, rect.width())
+                    assertEquals(name, v.height, rect.height())
+                }
+                captureMenu("compact-$mode-home", false)
+                for (name in listOf("Lock", "Change vault", "Search vault", "Password generator")) checkTarget(name)
+                tap("Search vault")
+                checkTarget("Lock")
+                checkTarget("Close search")
+                assertTrue(fields().single().width >= 96)
+                captureMenu("compact-$mode-search", false)
+                tap("Close search")
+                tap("Change vault")
+                captureMenu("compact-$mode-switch", false)
+                tap("Back")
+                tap("Lock")
+                until("Locked") { fields().size == 1 }
+                captureMenu("compact-$mode-gate", false)
+            }
+        } finally { RuntimeEnvironment.setFontScale(1f) }
+    }
+
     @Test fun listOpensAndAcceptsInputBeforeMetadataAndCategoryReadsFinish() = withActor {
         val session = LoginSession(app)
         try {

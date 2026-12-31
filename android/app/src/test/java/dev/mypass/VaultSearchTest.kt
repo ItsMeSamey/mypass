@@ -17,6 +17,14 @@ class VaultSearchTest {
         assertTrue(unnamed.matches(SearchBy.ALL, "Old"))
     }
 
+    @Test fun fuzzyWindowKeepsAllLeadingEditsAndShortestTail() {
+        val query = SearchText("abc", true)
+        for (key in listOf("xbc", "bc", "bac", "axbc", "ac", "zzbc", "zzbac"))
+            assertEquals(key, 3, query.rank(key))
+        for (key in listOf("zz", "zzz", "xxc", "c"))
+            assertEquals(key, 4, query.rank(key))
+    }
+
     @Test fun fuzzyLoginRankingAndMultiOrigin() {
         val row = VaultSearch("Old custom title", "account", "https://cbhs.example/private?q=secret\nhttps://other.example/", login = true)
         assertEquals("cbhs.example", row.label)
