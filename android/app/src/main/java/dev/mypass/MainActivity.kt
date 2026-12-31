@@ -150,6 +150,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        Favicon.resume()
         foreground = true
         VaultPasskeyChanges.observe(passkeyObserver)
         scheduleClipboardExpiry()
@@ -267,6 +268,7 @@ class MainActivity : Activity() {
         controls.filterIsInstance<NativePopupMenu<*>>().forEach { controls.remove(it); it.close() }
         timer.removeCallbacks(clipboardTimeout)
         syncVisit.pause()
+        Favicon.pause()
         PasswordsChanged.wakes.retire(wakeOwner)
         root.visibility = View.INVISIBLE
         hide()
@@ -971,6 +973,10 @@ class MainActivity : Activity() {
             if (!on) Favicon.retire()
         }
         label("Contacts each login site directly to load its icon.")
+        setting("Fuzzy search", listPrefs.getBoolean("fuzzySearch", true), true,
+            mark(MaterialRoundedIcon.Search), form()) { on ->
+            listPrefs.edit().putBoolean("fuzzySearch", on).apply()
+        }
         setting("Hide Trash items older than 30 days", listPrefs.getBoolean("hideOlderTrash", false), true,
             mark(MaterialRoundedIcon.Delete), form()) { on ->
             listPrefs.edit().putBoolean("hideOlderTrash", on).apply()
@@ -1407,7 +1413,7 @@ class MainActivity : Activity() {
     private fun detail(row: LoginRow, previous: () -> Unit) {
         screen(previous = previous)
         val owner = localOwner()
-        val bar = heading(row.title, previous)
+        val bar = heading(loginDisplay(row.origin, row.user), previous)
         val active = !row.deleted && !row.conflict
         if (active) {
             archiveAction(bar, row.id, previous)
@@ -1551,7 +1557,7 @@ class MainActivity : Activity() {
     private class Entry(val id: String, name: String, val type: String, val deleted: Boolean,
                         user: String = "", val origin: String = "", val hasFiles: Boolean = false, val hasTotp: Boolean = false,
                         val conflict: Boolean = false, val imported: Boolean = false, val open: () -> Unit) : SearchRow {
-        val metadata = VaultSearch(name, user, origin)
+        val metadata = VaultSearch(name, user, origin, login = type == "Logins")
         fun sameAs(other: Entry) = id == other.id && deleted == other.deleted && conflict == other.conflict &&
             hasFiles == other.hasFiles && hasTotp == other.hasTotp && type == other.type && imported == other.imported &&
             metadata.name == other.metadata.name && metadata.user == other.metadata.user && origin == other.origin
@@ -1791,11 +1797,12 @@ class MainActivity : Activity() {
                     }
                     entry as Entry
                     val meta = entry.metadata
-                    val summary = loginIdentitySummary(meta.user, meta.site, grouping == SearchBy.USER).ifBlank { entry.type }
+                    val summary = if (entry.type == "Logins") meta.user.takeUnless { it == meta.label }.orEmpty().ifBlank { "Login" }
+                    else loginIdentitySummary(meta.user, meta.site, grouping == SearchBy.USER).ifBlank { entry.type }
                     val select: (() -> Unit)? = if (canSelect(entry)) ({ toggle(entry) }) else null
                     return (recycled as? VaultRow ?: VaultRow()).apply {
                         if (folder == "Authenticator") code(entry.takeIf { !it.conflict && selection.count == 0 })
-                        bind(meta.name, summary, if (entry.type == "Barcodes") Loyalty.brand(meta.name).orEmpty() else entry.origin, entry.id in selection, select) {
+                        bind(meta.label, summary, if (entry.type == "Barcodes") Loyalty.brand(meta.name).orEmpty() else entry.origin, entry.id in selection, select) {
                             if (entry.id !in pendingTrash && localScreenOwner === owner) {
                                 if (attaching) pickFile(NoteFilesView(owner, entry.id, FrameLayout(this@MainActivity), true), null)
                                 else if (selection.count == 0) { remember(); entry.open() } else select?.invoke()
@@ -1862,13 +1869,16 @@ class MainActivity : Activity() {
         }
         render = {
             val query = search.text.toString().trim()
+            val searchText = SearchText(query, listPrefs.getBoolean("fuzzySearch", true))
             categories = folder.isEmpty() && query.isEmpty() && scope == SearchBy.ALL && grouping == SearchBy.ALL
             val matches = if (review) {
                 val active = entries.filter { it.type == "Logins" && !it.deleted && !archived(it.id) && !it.conflict }
-                duplicates = reviewGroups(duplicateIds, active.associateBy { it.id }) { it.metadata.matches(SearchBy.ALL, query) }
+                duplicates = reviewGroups(duplicateIds, active.associateBy { it.id }) { it.metadata.rank(SearchBy.ALL, searchText) < 4 }
                 duplicates.flatten()
-            } else if (categories) emptyList() else entries.filter { item ->
-                item.metadata.matches(scope, query) && when (folder) {
+            } else if (categories) emptyList() else {
+                val ranks = Array(4) { ArrayList<Entry>() }
+                entries.forEach { item ->
+                    val included = when (folder) {
                     "All items" -> !item.deleted && !archived(item.id)
                     "Choose login" -> !item.deleted && !item.conflict && !archived(item.id) && item.type == "Logins"
                     "Attach to note" -> !item.deleted && !item.conflict && !archived(item.id) && item.type == "Secure notes"
@@ -1877,7 +1887,14 @@ class MainActivity : Activity() {
                     "Authenticator" -> (item.hasTotp || item.type == folder) && !item.deleted && !archived(item.id)
                     "Files" -> item.hasFiles && !item.deleted && !archived(item.id)
                     else -> !item.deleted && !archived(item.id) && (folder.isEmpty() || item.type == folder)
+                    }
+                    if (included) {
+                        val rank = if (searchText.isEmpty) { if (scope == SearchBy.ALL || item.metadata.group(scope).isNotBlank()) 0 else 4 }
+                            else item.metadata.rank(scope, searchText)
+                        if (rank < ranks.size) ranks[rank].add(item)
+                    }
                 }
+                ranks.flatMap { it }
             }
             fun MutableList<SearchRow>.section(key: String, title: String, items: List<Entry>) {
                 val folded = key in folds
@@ -2114,7 +2131,8 @@ class MainActivity : Activity() {
         val owner = localOwner()
         val id = row.getString("id")
         val deleted = row.getBoolean("deleted")
-        val bar = heading(row.getString("title"), previous)
+        val bar = heading(if (row.optString("category") == "login") loginDisplay(row.optString("origin"), row.optString("user"))
+            else row.getString("title"), previous)
         if (row.getBoolean("conflict")) { label("Conflicting versions"); return }
         fun change() {
             if (!deleted) return trashSelected(listOf(id), previous)
@@ -2299,7 +2317,7 @@ class MainActivity : Activity() {
                 else {
                     prepared.put("passkeys", preview.optJSONArray("passkeys"))
                     prepared.put("folder", preview.opt("folder"))
-                    importedEditor(id, prepared, reprompt, previous, cancel, suggested)
+                    importedEditor(id, prepared, reprompt, previous, cancel, suggested, row.optString("category") == "login")
                 }
             }
         }
@@ -2320,7 +2338,7 @@ class MainActivity : Activity() {
     }
 
     private fun importedEditor(id: String, prepared: JSONObject, reprompt: Boolean,
-                               previous: () -> Unit, cancel: () -> Unit, suggested: AuthenticatorTransfer.Account?) {
+                               previous: () -> Unit, cancel: () -> Unit, suggested: AuthenticatorTransfer.Account?, login: Boolean) {
         val specs = prepared.getJSONArray("editors")
         val grant = prepared.getString("grant")
         val fields = List(specs.length()) { i ->
@@ -2329,7 +2347,7 @@ class MainActivity : Activity() {
         }
         screen(previous = cancel)
         val owner = localOwner()
-        val bar = heading(if (fields.any { it.type == "totp" }) "Edit login" else "Edit item", cancel)
+        val bar = heading(if (login) "Edit login" else "Edit item", cancel)
         val changes = mutableListOf<Pair<ImportedEdit, () -> JSONObject?>>()
         var canUseGrant = reprompt
         val opened = SystemClock.elapsedRealtime()
@@ -2479,7 +2497,7 @@ class MainActivity : Activity() {
             val panel = detailPanel(title)
             rows.forEach { render(it, panel) }
         }
-        group("Item information") { it.type == "title" || it.kind == 2 || it.kind == 3 }
+        group("Item information") { (!login && it.type == "title") || it.kind == 2 || it.kind == 3 }
         group("Item details") { it.kind == 7 }
         group("Authenticator") { it.type == "totp" }
         prepared.optJSONArray("passkeys")?.takeIf { it.length() > 0 }?.let { keys ->
@@ -2727,7 +2745,7 @@ class MainActivity : Activity() {
             if (existing != null) {
                 label(existing.title, TITLE_MEDIUM, fieldRow(panel)).setPaddingRelative(dp(14), 0, 0, dp(8))
                 if (iconPrefs.getBoolean("enabled", true)) Loyalty.brand(existing.title)?.let {
-                    Favicon.bind(marker, it)
+                    Favicon.bind(marker, it, marker.drawable)
                 }
             } else {
                 val input = editorField(panel, "Merchant name")
@@ -3527,7 +3545,6 @@ class MainActivity : Activity() {
         val bar = heading(if (row == null) "New login" else "Edit login", previous)
         if (locked) label("This login will be encrypted now and added to your vault on the next unlock.")
         val panel = detailPanel("Item information")
-        val title = editorField(panel, "Title", row?.title.orEmpty())
         val user = editorField(panel, "Username", row?.user.orEmpty())
         val password = editorField(panel, "Password", sensitive = true, hint = if (row == null) "Password" else "Unchanged")
         generatorControls(password, standalone = false)
@@ -3545,18 +3562,18 @@ class MainActivity : Activity() {
                 finally { text.fill('\u0000') }
             }
         }
-        if (row == null) title.requestFocus()
+        if (row == null) user.requestFocus()
         fun save() {
-            val name = title.text.toString()
             val site = origin.text.toString()
             val username = user.text.toString()
+            val name = row?.title?.takeIf { it.isNotBlank() }
+                ?: loginDisplay(site, username).takeIf { it.fitsDeposit(512) } ?: "Login"
             val key = setup?.let { when (it.mode()) {
                 LocalSecretMode.Clear -> ""
                 LocalSecretMode.Set -> it.editor.text.toString()
                 LocalSecretMode.Keep -> null
             } }
             val note = notes?.takeIf { it.isEnabled }?.text?.toString()
-            if (name.isBlank()) { notice = "Enter a title"; return }
             if (password.length() == 0 && row == null) { notice = "Enter a password"; return }
             if (!name.fitsDeposit(512) || !site.fitsDeposit(2048) || !username.fitsDeposit(1024) ||
                 !password.text.fitsDeposit(4096) || key?.fitsDeposit(8192) == false || note?.fitsDeposit(65536) == false) {

@@ -6,9 +6,16 @@ import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.AtomicFile
 import android.util.LruCache
 import android.view.View
+import android.view.ViewTreeObserver
+import android.graphics.Rect
+import android.graphics.drawable.Drawable
+import okhttp3.Call
+import java.util.concurrent.Future
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import android.widget.ImageView
 import okhttp3.Dns
 import okhttp3.HttpUrl
@@ -16,6 +23,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.lang.ref.WeakReference
 import java.net.InetAddress
 import java.net.Proxy
@@ -30,35 +40,117 @@ internal object Favicon {
     private const val WEEK = 7L * 24 * 60 * 60 * 1000
     private const val COUNT = 512
     private const val RETRY = 60_000L
-    private val dnsName = Regex("""(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}""")
+    private val dnsName = Regex("""(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})""")
     private val reserved = setOf("localhost","internal","local","localdomain","lan","home","arpa",
         "test","invalid","example","onion","corp","private","intranet","alt","i2p")
     private val main = Handler(Looper.getMainLooper())
-    private val disk = Executors.newFixedThreadPool(4)
-    internal val downloads = Executors.newFixedThreadPool(24) as java.util.concurrent.ThreadPoolExecutor
-    private val prunePending = java.util.concurrent.atomic.AtomicBoolean()
-    @Volatile private var epoch = 0
-    fun retire() {
-        epoch++
-        waiting.clear()
-        downloads.queue.clear()
-        memory.evictAll()
-    }
+    private val disk = Executors.newFixedThreadPool(2) as ThreadPoolExecutor
+    internal const val PARALLEL = 4
+    internal val downloads = Executors.newFixedThreadPool(PARALLEL) as ThreadPoolExecutor
+    private val prunePending = AtomicBoolean()
+    private var paused = false
     internal data class Entry(val bitmap: Bitmap?, val expires: Long)
-    private data class Target(val view: WeakReference<ImageView>, val token: Any)
     private val memory = LruCache<String, Entry>(COUNT)
-    private val waiting = mutableMapOf<String, MutableList<Target>>()
+    private val waiting = mutableMapOf<String, Job>()
+    private val targets = java.util.Collections.newSetFromMap(java.util.WeakHashMap<Target, Boolean>())
 
-    internal fun host(origin: String): String? {
+    internal class Job(val host: String) {
+        val stopped = AtomicBoolean()
+        val call = AtomicReference<Call?>()
+        var diskWork: Future<*>? = null
+        var networkWork: Future<*>? = null
+        val targets = mutableSetOf<Target>()
+        fun cancel() {
+            synchronized(this) { stopped.set(true) }
+            call.getAndSet(null)?.cancel()
+            diskWork?.cancel(false)
+            networkWork?.cancel(false)
+        }
+        fun commit(active: () -> Boolean, publish: () -> Boolean): Boolean = synchronized(this) {
+            !stopped.get() && active() && publish()
+        }
+        fun admit(request: Call): Boolean {
+            if (stopped.get()) return false
+            call.set(request)
+            if (!stopped.get()) return true
+            call.getAndSet(null)?.cancel()
+            return false
+        }
+    }
+
+    internal class Target(val view: WeakReference<ImageView>, val host: String, val fallback: Drawable?) :
+        View.OnAttachStateChangeListener, ViewTreeObserver.OnGlobalLayoutListener, ViewTreeObserver.OnScrollChangedListener {
+        private var observer: ViewTreeObserver? = null
+        fun removeObserver() {
+            observer?.takeIf { it.isAlive }?.let { it.removeOnGlobalLayoutListener(this); it.removeOnScrollChangedListener(this) }
+            observer = null
+        }
+        fun schedule() {
+            val image = view.get() ?: return
+            if (image.tag !== this || paused || !image.isAttachedToWindow) return
+            if (observer !== image.viewTreeObserver) {
+                removeObserver()
+                observer = image.viewTreeObserver.also {
+                    it.addOnGlobalLayoutListener(this)
+                    it.addOnScrollChangedListener(this)
+                }
+            }
+            if (image.isShown && image.getGlobalVisibleRect(Rect())) enqueue(this)
+            else unlink(this)
+        }
+        override fun onGlobalLayout() = schedule()
+        override fun onScrollChanged() = schedule()
+        override fun onViewAttachedToWindow(v: View) { v.post { schedule() } }
+        override fun onViewDetachedFromWindow(v: View) { removeObserver(); unlink(this) }
+    }
+
+    private fun unlink(target: Target) {
+        val job = waiting[target.host] ?: return
+        job.targets.remove(target)
+        if (job.targets.isEmpty()) {
+            waiting.remove(target.host)
+            job.cancel()
+            disk.purge()
+            downloads.purge()
+        }
+    }
+    fun pause() {
+        paused = true
+        waiting.values.forEach(Job::cancel)
+        waiting.clear()
+        disk.purge()
+        downloads.purge()
+        targets.forEach(Target::removeObserver)
+    }
+    fun resume() {
+        paused = false
+        targets.toList().forEach { target ->
+            target.view.get()?.post { target.schedule() } ?: targets.remove(target)
+        }
+    }
+    fun retire() {
+        pause()
+        targets.toList().forEach { target ->
+            target.view.get()?.let { clear(it, target.fallback) }
+        }
+        targets.clear()
+        memory.evictAll()
+        paused = false
+    }
+
+    private fun singleHost(origin: String): String? {
         if (origin.length !in 4..2048 || '\\' in origin) return null
-        val url = if ("://" in origin) origin else "https://$origin"
-        val uri = runCatching { URI(url) }.getOrNull() ?: return null
-        if (!uri.scheme.equals("https", true) || uri.rawUserInfo != null || uri.host == null ||
-            uri.port !in listOf(-1, 443)) return null
-        val h = uri.host.lowercase()
+        val url = (if ("://" in origin) origin else "https://$origin").toHttpUrlOrNull() ?: return null
+        val uri = runCatching { URI(if ("://" in origin) origin else "https://$origin") }.getOrNull() ?: return null
+        if (uri.rawUserInfo != null || url.username.isNotEmpty() || url.password.isNotEmpty() ||
+            url.port != if (url.isHttps) 443 else 80) return null
+        val h = url.host.trimEnd('.')
         if (h.length > 253 || !dnsName.matches(h) || h.substringAfterLast('.') in reserved) return null
         return h
     }
+
+    internal fun host(origin: String): String? = origin.lineSequence().map { it.trim() }
+        .firstNotNullOfOrNull(::singleHost)
 
     // Filter the actual addresses used by OkHttp. No second resolution or system proxy.
     internal fun publicAddress(address: InetAddress): Boolean {
@@ -176,35 +268,68 @@ internal object Favicon {
         if (location.length !in 1..1024 || '\\' in location) return null
         val target = current.resolve(location) ?: return null
         val site = original.topPrivateDomain() ?: return null
-        if (host(target.toString()) != target.host ||
+        if (!target.isHttps || target.port != 443 || host(target.toString()) != target.host ||
             target.host !in setOf(original.host, site, "www.$site") ||
             target.query != null || target.fragment != null ||
             !target.encodedPath.matches(Regex("""/[A-Za-z0-9_./-]+[.](ico|png)""", RegexOption.IGNORE_CASE))) return null
         return target
     }
 
-    private fun fetch(host: String): Bitmap? {
-        val original = "https://$host/favicon.ico".toHttpUrlOrNull() ?: return null
-        if (original.host != host || original.topPrivateDomain() == null) return null
-        var url = original
-        val seen = hashSetOf<HttpUrl>()
-        repeat(4) {
-            if (!seen.add(url)) return null
-            val request = Request.Builder().url(url).build()
-            client.newCall(request).execute().use { response ->
-                if (response.code in listOf(301, 302, 303, 307, 308)) {
-                    url = redirect(original, url, response.header("Location") ?: return null) ?: return null
-                    return@use
-                }
-                if (response.code != 200 || !response.header("Content-Encoding","identity").equals("identity",true)) return null
-                val body = response.body ?: return null
-                if (body.contentLength() > LIMIT) return null
-                val source = body.source()
-                if (source.request(LIMIT + 1L)) return null
-                return decode(source.readByteArray())
+    private val links = Regex("<link\\b[^>]{0,2048}>", RegexOption.IGNORE_CASE)
+    private val attrs = Regex("""([a-zA-Z][-a-zA-Z0-9]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+    internal fun declared(original: HttpUrl, html: String): HttpUrl? {
+        for (link in links.findAll(html)) {
+            val fields = attrs.findAll(link.value).associate { match ->
+                match.groupValues[1].lowercase() to (match.groups[2]?.value ?: match.groups[3]?.value ?: match.groupValues[4])
             }
+            val rel = fields["rel"]?.lowercase()?.split(Regex("\\s+")).orEmpty()
+            if ("icon" !in rel && "apple-touch-icon" !in rel) continue
+            val target = fields["href"]?.let { redirect(original, original.resolve("/") ?: original, it) }
+            if (target != null && target.encodedPath != "/favicon.ico") return target
         }
         return null
+    }
+
+    private fun fetch(job: Job): Bitmap? {
+        val original = "https://${job.host}/favicon.ico".toHttpUrlOrNull() ?: return null
+        if (original.host != job.host || original.topPrivateDomain() == null) return null
+        val deadline = SystemClock.elapsedRealtime() + 7000L
+        fun get(start: HttpUrl, html: Boolean = false): ByteArray? {
+            if (job.stopped.get()) return null
+            var url = start
+            val seen = hashSetOf<HttpUrl>()
+            repeat(2) {
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0 || job.stopped.get() || !seen.add(url)) return null
+                val request = Request.Builder().url(url).header("Accept-Encoding", "identity")
+                    .header("Accept", if (html) "text/html" else "image/*").build()
+                val call = client.newCall(request)
+                call.timeout().timeout(remaining, TimeUnit.MILLISECONDS)
+                if (!job.admit(call)) return null
+                try {
+                    call.execute().use { response ->
+                        if (response.code in listOf(301, 302, 303, 307, 308)) {
+                            if (html) return null // Never follow an arbitrary HTML-page redirect.
+                            url = redirect(original, url, response.header("Location") ?: return null) ?: return null
+                            return@use
+                        }
+                        if (response.code != 200 || job.stopped.get() ||
+                            !response.header("Content-Encoding", "identity").equals("identity", true)) return null
+                        val body = response.body ?: return null
+                        if (body.contentLength() > LIMIT) return null
+                        val source = body.source()
+                        if (source.request(LIMIT + 1L)) return null
+                        return source.readByteArray().takeUnless { job.stopped.get() }
+                    }
+                } finally { job.call.compareAndSet(call, null) }
+            }
+            return null
+        }
+        fun icon(url: HttpUrl): Bitmap? = runCatching { get(url)?.let(::decode) }.getOrNull()
+        icon(original)?.let { return it }
+        val page = runCatching { original.resolve("/")?.let { get(it, true) } }.getOrNull()
+        page?.let { declared(original, it.toString(Charsets.UTF_8)) }?.let { icon(it)?.let { image -> return image } }
+        return original.resolve("/favicon.png")?.let(::icon)
     }
 
     private class Cached(val file: File, val entry: Entry)
@@ -218,7 +343,8 @@ internal object Favicon {
             runCatching { file.inputStream().use { decode(it.readNBytes(LIMIT + 1)) } }.getOrNull()
         else null
 
-        if (cached == null && file.exists()) file.delete()
+        // Invalid cache data is an ordinary miss. Do not unlink a pathname
+        // which a different visible generation might have just replaced.
         return Cached(file, Entry(cached, if (cached == null) 0 else SystemClock.elapsedRealtime() + WEEK - age))
     }
 
@@ -227,23 +353,40 @@ internal object Favicon {
         return if (cache.entry.expires > SystemClock.elapsedRealtime()) cache.entry else refresh(cache, host, download)
     }
 
-    private fun refresh(cacheFile: Cached, host: String, download: (String) -> Bitmap?): Entry {
+    internal fun stageIcon(file: File, icon: Bitmap): File? {
+        val directory = requireNotNull(file.parentFile)
+        if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) return null
+        val staged = runCatching { File.createTempFile(".icon-", ".tmp", directory) }.getOrNull() ?: return null
+        return try {
+            FileOutputStream(staged).use { stream ->
+                check(icon.compress(Bitmap.CompressFormat.PNG, 100, stream))
+                stream.fd.sync()
+            }
+            staged
+        } catch (_: Exception) { staged.delete(); null }
+    }
+
+    internal fun commitIcon(staged: File, file: File, job: Job? = null, active: () -> Boolean = { true }): Boolean {
+        fun replace(): Boolean = runCatching {
+            Files.move(staged.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            true
+        }.getOrDefault(false)
+        return if (job == null) active() && replace() else job.commit(active, ::replace)
+    }
+
+    private fun refresh(cacheFile: Cached, host: String, download: (String) -> Bitmap?,
+                        active: () -> Boolean = { true }, job: Job? = null): Entry {
         val cached = cacheFile.entry.bitmap
         val file = cacheFile.file
         val directory = requireNotNull(file.parentFile)
         val icon = runCatching { download(host) }.getOrNull()
             ?: return Entry(cached, SystemClock.elapsedRealtime() + RETRY)
+        if (!active()) return Entry(cached, 0)
         runCatching {
-            directory.mkdirs()
-            val cache = AtomicFile(file)
-            val stream = cache.startWrite()
+            val staged = stageIcon(file, icon) ?: return@runCatching
             try {
-                check(icon.compress(Bitmap.CompressFormat.PNG, 100, stream))
-                cache.finishWrite(stream)
-            } catch (e: Exception) {
-                cache.failWrite(stream)
-                throw e
-            }
+                if (!commitIcon(staged, file, job, active)) return@runCatching
+            } finally { staged.delete() }
             if (prunePending.compareAndSet(false, true)) main.postDelayed({
                 prunePending.set(false)
                 disk.execute {
@@ -256,56 +399,95 @@ internal object Favicon {
         return Entry(icon, SystemClock.elapsedRealtime() + WEEK)
     }
 
-    fun clear(image: ImageView) {
+    fun clear(image: ImageView, fallback: Drawable? = null) {
+        val target = image.tag as? Target
+        if (target != null) {
+            target.removeObserver()
+            image.removeOnAttachStateChangeListener(target)
+            targets.remove(target)
+            unlink(target)
+        }
         image.tag = null
-        image.setImageDrawable(null)
-        image.visibility = View.GONE
+        image.setImageDrawable(fallback)
+        image.visibility = if (fallback == null) View.GONE else View.VISIBLE
+        image.alpha = 1f
     }
 
-    private fun show(image: ImageView, bitmap: Bitmap?) {
-        if (bitmap == null) return
-        image.setImageBitmap(bitmap)
+    private fun show(target: Target, bitmap: Bitmap?): Boolean {
+        val image = target.view.get() ?: return false
+        if (image.tag !== target || !image.isAttachedToWindow || !image.isShown ||
+            !image.getGlobalVisibleRect(Rect()) || paused) return false
+        if (bitmap == null) image.setImageDrawable(target.fallback) else image.setImageBitmap(bitmap)
+        image.alpha = if (bitmap == null && target.fallback == null) 0f else 1f
         image.visibility = View.VISIBLE
+        return true
     }
 
-    fun bind(image: ImageView, origin: String) {
-        clear(image)
-        val host = host(origin) ?: return
+    /** The actual target may become hidden after the request completed but
+     * before the pending layout/scroll callback. Retain its observer in that
+     * case, so showing the same attached row can use the cached icon. */
+    internal fun publishTargets(host: String, entry: Entry, recipients: Collection<Target>, final: Boolean) {
+        memory.put(host, entry)
+        recipients.forEach { if (show(it, entry.bitmap) && final) it.removeObserver() }
+    }
+
+    fun bind(image: ImageView, origin: String, fallback: Drawable? = null) {
+        val host = host(origin)
+        val enabled = image.context.getSharedPreferences("site-icons", Context.MODE_PRIVATE).getBoolean("enabled", true)
+        val old = image.tag as? Target
+        if (enabled && host != null && old != null && old.host == host && old.fallback === fallback) {
+            image.post { old.schedule() }
+            return
+        }
+        clear(image, fallback)
+        if (!enabled || host == null) return
+        val target = Target(WeakReference(image), host, fallback)
+        targets.add(target)
+        image.tag = target
+        // A hidden icon overlay has a visible parent; keep it laid out
+        // while waiting without obscuring the generic marker.
+        image.visibility = View.VISIBLE
+        image.alpha = if (fallback == null) 0f else 1f
+        image.addOnAttachStateChangeListener(target)
+        image.post { target.schedule() }
+    }
+
+    private fun enqueue(target: Target) {
+        val image = target.view.get() ?: return
         val context = image.context.applicationContext
         val prefs = context.getSharedPreferences("site-icons", Context.MODE_PRIVATE)
-        if (!prefs.getBoolean("enabled", true)) return
+        if (paused || !prefs.getBoolean("enabled", true) || image.tag !== target) return
+        val host = target.host
         memory.get(host)?.let {
-            show(image, it.bitmap)
-            if (it.expires > SystemClock.elapsedRealtime()) return
-        }
-        val target = Target(WeakReference(image), Any())
-        image.tag = target.token
-        waiting[host]?.let { it.add(target); return }
-        if (waiting.size >= COUNT) return
-        waiting[host] = mutableListOf(target)
-        val token = epoch
-        fun enabled() = epoch == token && prefs.getBoolean("enabled", true)
-        fun publish(entry: Entry, final: Boolean) {
-            if (token != epoch) return
-            val targets = if (final) waiting.remove(host) else waiting[host]
-            if (!enabled()) return
-            memory.put(host, entry)
-            targets?.forEach { t ->
-                val view = t.view.get()
-                if (view != null && view.tag === t.token) show(view, entry.bitmap)
+            val shown = show(target, it.bitmap)
+            if (it.expires > SystemClock.elapsedRealtime()) {
+                if (shown) target.removeObserver()
+                return
             }
         }
-        disk.execute {
+        waiting[host]?.let { it.targets.add(target); return }
+        if (waiting.size >= 64) return
+        val job = Job(host)
+        waiting[host] = job
+        job.targets.add(target)
+        fun active() = !job.stopped.get() && prefs.getBoolean("enabled", true)
+        fun publish(entry: Entry, final: Boolean) {
+            if (waiting[host] !== job || !active() || paused) return
+            if (final) waiting.remove(host)
+            publishTargets(host, entry, job.targets, final)
+        }
+        job.diskWork = disk.submit {
+            if (!active()) return@submit
             val cache = runCatching { readCache(context, host) }.getOrNull()
             main.post {
-                if (token != epoch) return@post
-                if (cache == null || !enabled()) { waiting.remove(host); return@post }
+                if (waiting[host] !== job) return@post
+                if (cache == null || !active() || paused) { waiting.remove(host); return@post }
                 val fresh = cache.entry.expires > SystemClock.elapsedRealtime()
                 if (cache.entry.bitmap != null) publish(cache.entry, fresh)
                 if (fresh) return@post
-                downloads.execute {
-                    if (enabled()) {
-                        val entry = refresh(cache, host, ::fetch)
+                job.networkWork = downloads.submit {
+                    if (active()) {
+                        val entry = refresh(cache, host, { fetch(job) }, ::active, job)
                         main.post { publish(entry, true) }
                     }
                 }

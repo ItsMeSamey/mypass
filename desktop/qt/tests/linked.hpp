@@ -353,10 +353,9 @@ inline bool uiTest(Window &w) {
       auto reveal = dialog->findChild<QPushButton *>("loginReveal");
       auto shownText = dialog->findChild<QLabel *>("loginRevealedPassword");
       auto actions = dialog->findChild<QDialogButtonBox *>();
-      if (!title || !site || !user || !pass || !reveal || !shownText || !actions) {
+      if (!title || title->isVisible() || !site || !user || !pass || !reveal || !shownText || !actions) {
         return false;
       }
-      title->setText("Synthetic login");
       site->setText(website);
       user->setText(name);
       auto generate = dialog->findChild<QPushButton *>("generatePassword");
@@ -407,12 +406,12 @@ inline bool uiTest(Window &w) {
   CHECK(revealed);
   CHECK(first != second && !initial.contains(first) &&
         !initial.contains(second) && ids().size() == 3);
-  CHECK(find(first)->text(0) == "Synthetic login" && find(second)->text(0) == "Synthetic login");
+  CHECK(find(first)->text(0) == "example.invalid" && find(second)->text(0) == "example.invalid");
   CHECK(find(first)->text(2) == "synthetic-one" && find(second)->text(2) == "synthetic-two");
   CHECK(find(first)->data(0,smallthingz::SummaryDelegate::Subtitle).toString() ==
-        QStringLiteral("synthetic-one · https://example.invalid"));
+        QStringLiteral("synthetic-one"));
   CHECK(find(second)->data(0,smallthingz::SummaryDelegate::Subtitle).toString() ==
-        QStringLiteral("synthetic-two · https://example.invalid"));
+        QStringLiteral("synthetic-two"));
   auto search = w.findChild<QLineEdit *>("searchVault");
   auto types = w.findChild<QComboBox *>("types");
   CHECK(search && types);
@@ -421,6 +420,17 @@ inline bool uiTest(Window &w) {
   search->setText("synthetic-one");
   CHECK(!hint->isVisible());
   CHECK(!find(first)->isHidden() && find(second)->isHidden());
+  auto fuzzy=w.findChild<QAction *>("fuzzySearch");
+  CHECK(fuzzy && fuzzy->isCheckable());
+  if (!fuzzy->isChecked()) fuzzy->trigger();
+  search->setText("synthetic-noe");
+  CHECK(!find(first)->isHidden());
+  fuzzy->trigger();
+  CHECK(find(first)->isHidden());
+  fuzzy->trigger();
+  CHECK(!find(first)->isHidden());
+  CHECK(mp::searchRank<char16_t>(u"cbhs",u"chbs",true)==3);
+  CHECK(mp::searchRank<char16_t>(u"cbhs",u"chbs",false)==4);
   search->clear();
   types->setCurrentIndex(1);
   CHECK(!find(first)->isHidden() && !find(second)->isHidden());
@@ -755,12 +765,13 @@ inline bool uiTest(Window &w) {
   CHECK(addLogin("synthetic-one", "test-only-password-three", other,
                  QStringLiteral("https://other.invalid")));
   CHECK(other != first && ids().size() == 6);
+  CHECK(find(first)->text(0)=="example.invalid" && find(other)->text(0)=="other.invalid");
   CHECK(find(first)->data(0,smallthingz::SummaryDelegate::Subtitle).toString() ==
-        QStringLiteral("https://example.invalid · synthetic-one"));
+        QStringLiteral("synthetic-one"));
   CHECK(find(other)->data(0,smallthingz::SummaryDelegate::Subtitle).toString() ==
-        QStringLiteral("https://other.invalid · synthetic-one"));
+        QStringLiteral("synthetic-one"));
   CHECK(find(second)->data(0,smallthingz::SummaryDelegate::Subtitle).toString() ==
-        QStringLiteral("synthetic-two · https://example.invalid"));
+        QStringLiteral("synthetic-two"));
   CHECK(find(other)->data(0,Qt::AccessibleDescriptionRole).toString() ==
         find(other)->data(0,smallthingz::SummaryDelegate::Subtitle).toString());
   {
@@ -1018,8 +1029,13 @@ inline bool siteIconTest(const QString &root) {
   const QUrl origin("https://example.com/favicon.ico");
   CHECK(redirect(origin,"https://www.example.com/favicon.ico").host()=="www.example.com");
   CHECK(redirect(origin,"/static/icon.png").host()=="example.com");
+  CHECK(hostname("android://invalid\nhttps://example.com/private?q=no")=="example.com");
+  CHECK(hostname("http://example.com")=="example.com");
+  CHECK(declared(origin,"<link href='/static/icon.png' rel='shortcut icon'>").path()=="/static/icon.png");
+  CHECK(declared(origin,"<link href='https://unrelated.org/icon.png' rel='icon'>").isEmpty());
+  CHECK(declared(origin,"<link href='/static/icon.png?secret' rel='icon'>").isEmpty());
   for (const auto *bad:{"http://example.com/favicon.ico","//other.example.com/favicon.ico",
-                        "//user@example.com/icon","//127.0.0.1/icon","//example.com:444/icon"})
+                        "//user@example.com/icon","//127.0.0.1/icon","//example.com:444/icon","/account"})
     CHECK(redirect(origin,bad).isEmpty());
   CHECK(!publicAddress(QHostAddress("127.0.0.1")) && !publicAddress(QHostAddress("fd00::1")));
   CHECK(qputenv("XDG_CACHE_HOME",QFile::encodeName(root+"/cache")));
@@ -1029,26 +1045,81 @@ inline bool siteIconTest(const QString &root) {
   QImage fixture(16,16,QImage::Format_ARGB32);
   fixture.fill(Qt::green);
   store(cache+"/"+QString::fromLatin1(key),fixture);
+  const auto canceledPath=cache+"/cancelled-stage";
+  QImage old(16,16,QImage::Format_ARGB32);old.fill(Qt::red);
+  const auto stopped=std::make_shared<Cancellation>();
+  auto stale=stageIcon(canceledPath,old);
+  CHECK(stale);
+  stopped->store(true); // after PNG encoding/flush, before final atomic rename
+  CHECK(!commitIcon(*stale,canceledPath,stopped) && !QFileInfo::exists(canceledPath));
+  auto replacement=stageIcon(canceledPath,fixture);
+  CHECK(replacement && commitIcon(*replacement,canceledPath,std::make_shared<Cancellation>()));
+  CHECK(!commitIcon(*stale,canceledPath,stopped));
+  const auto verified=cached(canceledPath);
+  CHECK(!verified.image.isNull() && verified.image.pixelColor(0,0)==QColor(Qt::green));
+  QFile::remove(canceledPath);
   QTreeWidget tree;
+  tree.resize(320,240);tree.show();
   auto item=new QTreeWidgetItem(&tree);
   item->setData(0,Qt::UserRole+1,"synthetic");
-  // Stall a full pool of misses. A queued 25th miss must not delay a cache hit.
+  QCoreApplication::processEvents();
+  // A full pool of misses must not delay a disk cache hit. The GUI
+  // services the bounded dispatcher callbacks just as the actual app does.
   QSemaphore started,release;
   auto &icons=loader();
+  auto drive=[](auto predicate){
+    QElapsedTimer timer;timer.start();
+    while(!predicate() && timer.elapsed()<5000){
+      QCoreApplication::processEvents();
+      QThread::msleep(1);
+    }
+    return predicate();
+  };
   icons.syntheticMiss=[&]{started.release();release.acquire();};
   for(int i=0;i<=Parallel;++i)favicon(&tree,item,QString("site%1.example.com").arg(i));
-  const bool saturated=started.tryAcquire(Parallel,5000);
+  const bool saturated=drive([&]{return started.available()==Parallel;});
+  started.tryAcquire(Parallel);
   favicon(&tree,item,"example.com");
-  const bool diskReady=icons.disk.waitForDone(5000);
-  QCoreApplication::processEvents();
-  const bool independent=started.available()==0 && !item->icon(0).isNull();
+  const bool diskReady=drive([&]{return !item->icon(0).isNull();});
+  const bool independent=started.available()==0 && icons.networkCount==Parallel;
   release.release(Parallel+2);
-  icons.disk.waitForDone();
-  icons.network.waitForDone();
+  const bool drained=drive([&]{return icons.diskCount==0 && icons.networkCount==0 && icons.waiting.isEmpty();});
+  icons.disk.waitForDone();icons.network.waitForDone();
   icons.syntheticMiss={};
-  CHECK(saturated && diskReady && independent);
-  CHECK(started.available()==1 && icons.network.maxThreadCount()==24);
+  CHECK(saturated && diskReady && independent && drained);
+  CHECK(started.available()==1 && icons.network.maxThreadCount()==Parallel);
   CHECK(item->icon(0).pixmap(16,16).toImage().pixelColor(0,0)==QColor(Qt::green));
+  clearFavicons();
+  QSemaphore cancelledStarted,cancelledRelease;
+  icons.syntheticMiss=[&]{cancelledStarted.release();cancelledRelease.acquire();};
+  favicon(&tree,item,"cancel.example.com");
+  const bool admitted=drive([&]{return cancelledStarted.available()==1;});
+  const auto cancelled=icons.waiting.value("cancel.example.com").cancel;
+  icons.beginVisible();icons.endVisible(&tree);
+  const bool retired=cancelled && cancelled->load() && icons.waiting.isEmpty();
+  cancelledRelease.release();
+  const bool cancelDrained=drive([&]{return icons.diskCount==0 && icons.networkCount==0 && icons.waiting.isEmpty();});
+  icons.disk.waitForDone();icons.network.waitForDone();QCoreApplication::processEvents();
+  icons.syntheticMiss={};
+  CHECK(admitted && retired && cancelDrained && !icons.memory.object("cancel.example.com"));
+  clearFavicons();
+  QSemaphore overflowStarted,overflowRelease;
+  icons.syntheticMiss=[&]{overflowStarted.release();overflowRelease.acquire();};
+  for(int i=0;i<Parallel;++i)favicon(&tree,item,QString("busy%1.example.com").arg(i));
+  const bool busy=drive([&]{return overflowStarted.available()==Parallel;});
+  for(int i=0;i<Pending*3;++i)favicon(&tree,item,QString("pending%1.example.com").arg(i));
+  const bool bounded=icons.waiting.size()<=Pending && icons.diskCount<=icons.disk.maxThreadCount() &&
+      icons.networkCount==Parallel;
+  // A new viewport cancels the entire old inventory without enqueuing
+  // its cancelled logical jobs in the network worker pool.
+  icons.beginVisible();icons.visible.insert("replacement.example.com");icons.endVisible(&tree);
+  favicon(&tree,item,"replacement.example.com");
+  const bool replaced=icons.waiting.size()==1 && icons.waiting.contains("replacement.example.com");
+  overflowRelease.release(Pending*3+Parallel+1);
+  const bool overflowDrained=drive([&]{return icons.diskCount==0 && icons.networkCount==0 && icons.waiting.isEmpty();});
+  icons.disk.waitForDone();icons.network.waitForDone();
+  icons.syntheticMiss={};
+  CHECK(busy && bounded && replaced && overflowDrained && overflowStarted.available()==Parallel+1);
   clearFavicons();
   return true;
 }

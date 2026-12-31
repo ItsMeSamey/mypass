@@ -4,6 +4,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VaultSearchTest {
+    @Test fun fuzzyLoginRankingAndMultiOrigin() {
+        val row = VaultSearch("Old custom title", "account", "https://cbhs.example/private?q=secret\nhttps://other.example/", login = true)
+        assertEquals("cbhs.example", row.label)
+        assertTrue(row.matches(SearchBy.ALL, "chbs", true))
+        assertFalse(row.matches(SearchBy.ALL, "chbs", false))
+        assertTrue(row.matches(SearchBy.SITE, "other.example"))
+        assertFalse(row.matches(SearchBy.ALL, "private"))
+        assertFalse(row.matches(SearchBy.ALL, "secret"))
+        assertFalse(row.matches(SearchBy.ALL, "Old custom title"))
+        assertEquals("account", loginDisplay("", "account"))
+        assertEquals("Login", loginDisplay("", ""))
+        assertEquals(0, SearchText("cbhs", true).rank("cbhs"))
+        assertEquals(1, SearchText("cbhs", true).rank("cbhs.example"))
+        assertEquals(3, SearchText("chbs", true).rank("cbhs"))
+    }
+
     @Test fun searchesMetadataAndGroupsByPublicSuffix() {
         val login = VaultSearch("Work", "Alice", "https://mail.Example.co.uk:8443/path?token=hidden")
         val imported = VaultSearch("Personal", "Bob", "drive.example.co.uk")

@@ -22,10 +22,10 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FaviconTest {
     @Test fun unrelatedHostsCanLoadInParallel() {
-        val started = java.util.concurrent.CountDownLatch(24)
+        val started = java.util.concurrent.CountDownLatch(Favicon.PARALLEL)
         val release = java.util.concurrent.CountDownLatch(1)
         try {
-            repeat(24) {
+            repeat(Favicon.PARALLEL) {
                 Favicon.downloads.execute {
                     started.countDown()
                     release.await(10, java.util.concurrent.TimeUnit.SECONDS)
@@ -33,6 +33,82 @@ class FaviconTest {
             }
             assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
         } finally { release.countDown() }
+    }
+
+    @Test fun multiOriginDeclaredFallbackAndCancelledAdmission() {
+        assertEquals("example.com", Favicon.host("android://bad\nhttps://example.com/path?q=private"))
+        assertEquals("example.com", Favicon.host("http://example.com/"))
+        val origin = "https://example.com/favicon.ico".toHttpUrl()
+        assertEquals("https://example.com/assets/logo.png".toHttpUrl(),
+            Favicon.declared(origin, """<link href='/assets/logo.png' rel="shortcut icon">"""))
+        assertNull(Favicon.declared(origin, """<link href='https://unrelated.org/icon.png' rel='icon'>"""))
+        assertNull(Favicon.declared(origin, """<link href='/logo.png?private' rel='icon'>"""))
+        val job = Favicon.Job("example.com")
+        val call = okhttp3.OkHttpClient().newCall(okhttp3.Request.Builder().url(origin).build())
+        assertTrue(job.admit(call))
+        job.cancel()
+        assertTrue(call.isCanceled())
+        assertFalse(job.admit(okhttp3.OkHttpClient().newCall(okhttp3.Request.Builder().url(origin).build())))
+        assertNull(job.call.get())
+    }
+
+    @Test fun completedWhileHiddenAttachedTargetReappearsFromMemoryWithoutRebind() {
+        val controller = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup().visible()
+        val activity = controller.get()
+        val prefs = activity.getSharedPreferences("site-icons", android.content.Context.MODE_PRIVATE)
+        val previous = prefs.getBoolean("enabled", true)
+        prefs.edit().putBoolean("enabled", true).commit()
+        val root = android.widget.FrameLayout(activity)
+        val image = android.widget.ImageView(activity)
+        root.addView(image, android.widget.FrameLayout.LayoutParams(48, 48))
+        val host = "hidden-target.example.org"
+        val bitmap = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+        try {
+            activity.setContentView(root)
+            controller.visible().windowFocusChanged(true)
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertTrue(image.isAttachedToWindow)
+            image.visibility = android.view.View.INVISIBLE
+            val target = Favicon.Target(java.lang.ref.WeakReference(image), host, null)
+            image.tag = target
+            target.schedule() // pending hidden observer, no request starts
+            // Completion wins the race against the next visibility dispatch.
+            // Inject only the already-decoded owned fixture, never a network call.
+            Favicon.publishTargets(host, Favicon.Entry(bitmap, android.os.SystemClock.elapsedRealtime() + 60_000L),
+                listOf(target), true)
+            assertNull(image.drawable)
+            image.visibility = android.view.View.VISIBLE
+            val exact = android.view.View.MeasureSpec.makeMeasureSpec(240, android.view.View.MeasureSpec.EXACTLY)
+            root.measure(exact, exact)
+            root.layout(0, 0, 240, 240)
+            root.viewTreeObserver.dispatchOnGlobalLayout()
+            assertTrue(image.getGlobalVisibleRect(android.graphics.Rect()))
+            assertSame(target, image.tag) // no bind/attach replacement
+            assertSame(bitmap, (image.drawable as android.graphics.drawable.BitmapDrawable).bitmap)
+        } finally {
+            Favicon.clear(image)
+            Favicon.retire()
+            prefs.edit().putBoolean("enabled", previous).commit()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun disabledBindingKeepsGenericIconAndCreatesNoRequestTarget() {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences("site-icons", android.content.Context.MODE_PRIVATE)
+        val previous = prefs.getBoolean("enabled", true)
+        prefs.edit().putBoolean("enabled", false).commit()
+        try {
+            val view = android.widget.ImageView(app)
+            val generic = android.graphics.drawable.ColorDrawable(Color.GRAY)
+            Favicon.bind(view, "example.com", generic)
+            assertSame(generic, view.drawable)
+            assertNull(view.tag)
+            assertEquals(android.view.View.VISIBLE, view.visibility)
+        } finally {
+            Favicon.retire()
+            prefs.edit().putBoolean("enabled", previous).commit()
+        }
     }
 
     @Test fun onlyPublicSameSiteHttpsIconRedirects() {
@@ -75,6 +151,28 @@ class FaviconTest {
         assertNull(Favicon.decode(sample.copyOf().apply { this[21] = 127 }))
         assertNull(Favicon.decode(sample.copyOf().apply { this[17] = -1 }))
         assertNull(Favicon.decode(sample.copyOf(128 * 1024 + 1)))
+    }
+
+    @Test fun canceledStagedCacheCannotCreateOrOverwriteNewGeneration() {
+        val app = RuntimeEnvironment.getApplication()
+        val dir = File(app.cacheDir, "favicon-admission-test")
+        assertTrue(dir.mkdirs() || dir.isDirectory)
+        val destination = File(dir, "icon")
+        val old = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
+        val newer = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+        val canceled = Favicon.Job("example.com")
+        val staged = requireNotNull(Favicon.stageIcon(destination, old))
+        canceled.cancel() // exact barrier after encode/fsync and before final rename
+        try {
+            assertFalse(Favicon.commitIcon(staged, destination, canceled))
+            assertFalse(destination.exists())
+            val replacement = requireNotNull(Favicon.stageIcon(destination, newer))
+            try { assertTrue(Favicon.commitIcon(replacement, destination, Favicon.Job("example.com"))) }
+            finally { replacement.delete() }
+            val bytes = destination.readBytes()
+            assertFalse(Favicon.commitIcon(staged, destination, canceled))
+            assertArrayEquals(bytes, destination.readBytes())
+        } finally { staged.delete(); destination.delete(); dir.delete() }
     }
 
     @Test fun existingPngCacheSurvivesTransientFailures() {

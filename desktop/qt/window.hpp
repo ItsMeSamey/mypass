@@ -16,6 +16,8 @@
 #include <QLibrary>
 #include <QSaveFile>
 #include <algorithm>
+#include <string_view>
+#include <vector>
 #include <memory>
 #include <functional>
 #include <optional>
@@ -38,6 +40,62 @@
 #include <limits>
 #include <time.h>
 namespace mp {
+template<class C>
+bool startsWith(std::basic_string_view<C> text,std::basic_string_view<C> needle) {
+  return text.size()>=needle.size() && text.compare(0,needle.size(),needle)==0;
+}
+// One edit (including adjacent transposition) in any substring. A typo
+// cannot turn a two-letter query into a match for almost every entry.
+// We cap fuzzy query length; normal literal search is never limited.
+template<class C>
+bool typoSubstring(std::basic_string_view<C> text, std::basic_string_view<C> needle) {
+  if (needle.size()<3 || needle.size()>128 || text.size()+1<needle.size()) return false;
+  const auto n=needle.size();
+  for (size_t start=0; start+n-1<=text.size(); ++start) {
+    const auto tail=text.substr(start);
+    size_t i=0;
+    while(i<n && i<tail.size() && tail[i]==needle[i]) ++i;
+    if(i==n) return true;
+    // Missing last query character is also one deletion.
+    const auto rest=needle.substr(i);
+    const auto candidate=tail.substr(i);
+    if(startsWith(candidate,rest.substr(1))) return true;
+    if(candidate.empty()) continue;
+    if(startsWith(candidate.substr(1),rest.substr(1))) return true;
+    if(startsWith(candidate.substr(1),rest)) return true;
+    if(rest.size()>=2 && candidate.size()>=2 &&
+       candidate[0]==rest[1] && candidate[1]==rest[0] &&
+       startsWith(candidate.substr(2),rest.substr(2))) return true;
+  }
+  return false;
+}
+template<class C>
+int searchRank(std::basic_string_view<C> text, std::basic_string_view<C> needle, bool fuzzy) {
+  if(text==needle) return 0;
+  if(startsWith(text,needle)) return 1;
+  if(text.find(needle)!=std::basic_string_view<C>::npos) return 2;
+  return fuzzy&&typoSubstring(text,needle)?3:4;
+}
+
+inline QStringList loginHosts(const QString &origin) {
+  QStringList hosts;
+  for (auto raw:origin.split(QLatin1Char('\n'),Qt::SkipEmptyParts)) {
+    raw=raw.trimmed();
+    if (raw.isEmpty()) continue;
+    const QUrl url(raw.contains("://") ? raw : "https://"+raw,QUrl::StrictMode);
+    if (!url.isValid() || !url.userInfo().isEmpty() ||
+        (url.scheme()!="http" && url.scheme()!="https")) continue;
+    auto host=url.host(QUrl::EncodeUnicode);
+    if (host.endsWith('.')) host.chop(1);
+    if (!host.isEmpty() && !hosts.contains(host)) hosts.append(host);
+  }
+  return hosts;
+}
+inline QString loginDisplay(const QString &origin,const QString &user) {
+  const auto hosts=loginHosts(origin);
+  return !hosts.isEmpty()?hosts.first():!user.isEmpty()?user:QStringLiteral("Login");
+}
+inline std::u16string foldSearch(const QString &text) { return text.toUpper().toLower().toStdU16String(); }
 inline QByteArray note(const QString &title, const QString &body) {
   return QJsonDocument(
              QJsonObject{{"secure_note",
@@ -594,9 +652,12 @@ class Window final : public QWidget {
     idle.start(now < 0 ? 0 : hourMs);
   }
   bool eventFilter(QObject *target, QEvent *event) override {
+    if (target==tree.viewport() && event->type()==QEvent::Hide) {
+      iconRefresh.stop();mp::pauseFavicons(&tree);
+    }
     if (active && target==tree.viewport() && (event->type()==QEvent::Resize || event->type()==QEvent::Show)) {
       if (emptyTitle) emptyTitle->setGeometry(tree.viewport()->rect());
-      iconRefresh.start();
+      scheduleIconRefresh();
     }
     if (target==detailStack && detailStack && detailHeader && (event->type()==QEvent::Resize ||
         event->type()==QEvent::Show || event->type()==QEvent::Hide)) {
@@ -858,10 +919,8 @@ class Window final : public QWidget {
     if (mode==Group::Username) return r.username;
     if ((r.kind!=1 && r.kind!=6) || r.origin.isEmpty()) return {};
     // Display only. Never use these labels to decide whether to fill a login.
-    const auto url=QUrl(r.origin.contains("://") ? r.origin : "https://"+r.origin,QUrl::StrictMode);
-    if (!url.isValid() || !url.userInfo().isEmpty()) return {};
-    auto host=url.host(QUrl::EncodeUnicode);
-    if (host.endsWith('.')) host.chop(1);
+    const auto hosts=loginHosts(r.origin);
+    auto host=hosts.isEmpty()?QString{}:hosts.first();
     if (mode!=Group::Domain || host.isEmpty() || host.contains(':')) return host;
     const auto encoded=host.toLatin1();
     in_addr address{};
@@ -962,7 +1021,7 @@ class Window final : public QWidget {
     };
     QList<Input> inputs;
     Ref ref;
-    bool reprompt,barcode,unsupportedTotp;
+    bool reprompt,barcode,unsupportedTotp,login;
     QJsonArray keys;
     QString folder,initialFormat;
     Buffer grant,pending;
@@ -972,6 +1031,7 @@ class Window final : public QWidget {
         :EditorPanel(preview.value("category")=="login"?"Edit login":"Edit item","portable"),ref(expected),
          reprompt(preview.value("reprompt").toBool()),barcode(code),
          unsupportedTotp(preview.value("totp_present").toBool()&&!preview.value("totp").toBool()),
+         login(preview.value("category")=="login"),
          keys(preview.value("passkeys").toArray()),folder(preview.value("folder").toString()) {
     }
     void clear() {
@@ -1004,6 +1064,7 @@ class Window final : public QWidget {
         if(section<0||!row.value("label").isString()||!v.value("present").isBool()||
            !v.value("concealed").isBool()||!v.value("label").isString()||
            (v.value("concealed").toBool()&&!v.value("value").isNull()))return false;
+        if (login && selector.value("type")=="title") continue;
         groups[section].append(row);
       }
       auto label=[](const QString &text){
@@ -1171,6 +1232,22 @@ class Window final : public QWidget {
   bool pendingDetail=false, refreshingList=false;
   QPointer<QMenu> rowMenu;
   QAction *fetchIcons=nullptr, *recentTrash=nullptr;
+  QAction *fuzzySearch=nullptr;
+  std::vector<std::vector<std::u16string>> searchKeys;
+  void clearSearchKeys(){
+    for(auto &keys:searchKeys)for(auto &key:keys){
+      volatile char16_t *data=key.data();
+      for(size_t i=0;i<key.size();++i)data[i]=0;
+    }
+    searchKeys.clear();
+  }
+  static constexpr int SearchRankRole=Qt::UserRole+4;
+  struct RankedRow final : QTreeWidgetItem {
+    bool operator<(const QTreeWidgetItem &other) const override {
+      const auto rank=data(0,SearchRankRole).toInt(), rhs=other.data(0,SearchRankRole).toInt();
+      return rank!=rhs?rank<rhs:data(0,Qt::UserRole).toInt()<other.data(0,Qt::UserRole).toInt();
+    }
+  };
   QAction *reviewAction=nullptr;
   QPushButton doneReview{"Done"};
   QLabel reviewLabel;
@@ -1509,7 +1586,8 @@ class Window final : public QWidget {
       return;
     }
     const auto &r = rows.at(i);
-    detailTitle.setText(r.title.isEmpty() ? kindName(r.kind) : r.title);
+    detailTitle.setText(categoryIndex(r.kind)==1 ? loginDisplay(r.origin,r.username) :
+                        r.title.isEmpty() ? kindName(r.kind) : r.title);
     detailMark->setPixmap(glyph(typeSymbol(categoryIndex(r.kind))).pixmap(26));
     const bool login = r.kind == 1 && !r.conflict;
     auto slot = login ? passwordSlot : codeSlot;
@@ -1553,6 +1631,7 @@ class Window final : public QWidget {
     for (auto &r : rows)
       for (auto *v : {&r.title, &r.username, &r.origin}) wipeText(*v);
     rows.clear();
+    clearSearchKeys();
     visibleItems=0;
     detailTitle.clear();
     detailInfo.clear();
@@ -2283,16 +2362,22 @@ class Window final : public QWidget {
     visibleItems=0;
     QTreeWidgetItem *restoreItem = nullptr;
 
-    const auto query=search.text();
+    const auto query=search.text().trimmed();
+    const auto needle=foldSearch(query);
+    const bool fuzzy=fuzzySearch && fuzzySearch->isChecked();
+    bool reorder=false;
     const auto cutoff=recentTrash && recentTrash->isChecked() ?
         quint64(QDateTime::currentSecsSinceEpoch()-30*86400) : quint64(0);
     for (QTreeWidgetItemIterator iter(&tree,QTreeWidgetItemIterator::NoChildren); *iter; ++iter) {
       auto *it=*iter;
       const auto &r = rows.at(it->data(0, Qt::UserRole).toInt());
-      const bool match = r.title.contains(query, Qt::CaseInsensitive) ||
-                         r.username.contains(query, Qt::CaseInsensitive) ||
-                         r.origin.contains(query, Qt::CaseInsensitive) ||
-                         (r.kind == 0 && kindName(0).contains(query, Qt::CaseInsensitive));
+      const auto index=it->data(0,Qt::UserRole).toInt();
+      int rank=query.isEmpty()?0:4;
+      if (!query.isEmpty() && index>=0 && size_t(index)<searchKeys.size())
+        for (const auto &key:searchKeys[size_t(index)])
+          rank=std::min(rank,searchRank<char16_t>(key,needle,fuzzy));
+      const bool match=rank<4;
+      if (it->data(0,SearchRankRole).toInt()!=rank) {it->setData(0,SearchRankRole,rank);reorder=true;}
       const int category=kinds.currentIndex();
       const bool included=category==trashType ? (r.trashed && (r.conflict || r.deleted>=cutoff)) : !r.trashed && (category==archiveType ? r.archived :
           !r.archived && (category==0 || (category==5 && r.hasTotp) || (category==filesType ? r.hasFiles :
@@ -2302,6 +2387,12 @@ class Window final : public QWidget {
       if (restore != Id{} && r.ref.id == restore && !r.conflict && !it->isHidden())
         restoreItem = it;
 
+    }
+    if (reorder) {
+      QSignalBlocker silent(&tree);
+      if (grouped()) {
+        for (int i=0;i<tree.topLevelItemCount();++i) tree.topLevelItem(i)->sortChildren(0,Qt::AscendingOrder);
+      } else tree.sortItems(0,Qt::AscendingOrder);
     }
     if (grouped()) {
       for (int i=0;i<tree.topLevelItemCount();++i) {
@@ -2328,18 +2419,33 @@ class Window final : public QWidget {
     }
     showDetail();
     controls();
-    iconRefresh.start();
+    scheduleIconRefresh();
   }
-  void updateLoginIcons() {
-    if (!active || !fetchIcons->isChecked() || !tree.isVisible()) return;
+  void currentIconViewport(bool admit) {
+    if (!active || !fetchIcons || !fetchIcons->isChecked() || !tree.isVisible()) {
+      mp::pauseFavicons(&tree);return;
+    }
+    mp::beginVisibleFavicons();
+    QList<QPair<QTreeWidgetItem*,QString>> targets;
     const int bottom=tree.viewport()->height();
     for (auto *item=tree.itemAt(1,0); item && tree.visualItemRect(item).top()<bottom; item=tree.itemBelow(item)) {
       const int i=item->data(0,Qt::UserRole).toInt();
       if (i<0 || i>=rows.size()) continue;
       const auto &row=rows.at(i);
-      if (categoryIndex(row.kind)==1 && !row.trashed && !row.conflict && !row.archived)
-        mp::favicon(&tree,item,row.origin);
+      if (categoryIndex(row.kind)==1 && !row.trashed && !row.conflict && !row.archived) {
+        mp::markVisibleFavicon(row.origin);
+        targets.append({item,row.origin});
+      }
     }
+    // Retire old viewport candidates before admitting the new ones. A full
+    // previous viewport cannot block the current viewport's cache requests.
+    mp::endVisibleFavicons(&tree);
+    if(admit)for(const auto &target:targets)mp::favicon(&tree,target.first,target.second);
+  }
+  void updateLoginIcons(){currentIconViewport(true);}
+  void scheduleIconRefresh(){
+    currentIconViewport(false); // Cancel stale work even during endless scrolling.
+    iconRefresh.start();      // Debounce only admission, not cancellation.
   }
   void showRows() {
     // Reuse unchanged revisions, including their cached icons and selection.
@@ -2375,17 +2481,18 @@ class Window final : public QWidget {
     };
     tree.setRootIsDecorated(grouped());
     QMap<QString,QTreeWidgetItem *> groups;
-    // Keep the existing username-first list for multiple logins at one
-    // site. When title and username collide across sites, put the visible
-    // distinguishing origin first. Build the collision set once per list.
-    QHash<QPair<QString,QString>,QString> firstOrigins;
-    QSet<QPair<QString,QString>> originFirst;
-    for (const auto &r : rows) {
-      if (categoryIndex(r.kind)!=1 || r.conflict || r.username.isEmpty() || r.origin.isEmpty()) continue;
-      const auto key = qMakePair(r.title.isEmpty() ? kindName(r.kind) : r.title, r.username);
-      const auto previous = firstOrigins.constFind(key);
-      if (previous == firstOrigins.cend()) firstOrigins.insert(key, r.origin);
-      else if (previous.value() != r.origin) originFirst.insert(key);
+    clearSearchKeys();
+    searchKeys.reserve(rows.size());
+    for (const auto &r:rows) {
+      const bool login=categoryIndex(r.kind)==1;
+      const auto hosts=loginHosts(r.origin);
+      std::vector<std::u16string> keys;
+      for (const auto &host:hosts) keys.push_back(foldSearch(host));
+      keys.push_back(foldSearch(r.username));
+      if (!login || hosts.isEmpty()) keys.push_back(foldSearch(r.title));
+      if (r.kind==0) keys.push_back(foldSearch(kindName(0)));
+      if (login && hosts.isEmpty() && r.username.isEmpty()) keys.push_back(u"login");
+      searchKeys.push_back(std::move(keys));
     }
     for (int i = 0; i < rows.size(); ++i) {
       const auto &r = rows.at(i);
@@ -2419,23 +2526,22 @@ class Window final : public QWidget {
       auto *item=previous.take(ref);
       const bool fresh=!item;
       if (fresh) {
-        item=new QTreeWidgetItem;
+        item=new RankedRow;
         item->setData(0,Revision,ref);
         item->setData(0,Qt::UserRole+1,QString::fromLatin1(hex));
-        item->setText(0,r.title.isEmpty() ? kindName(r.kind) : r.title);
+        item->setText(0,categoryIndex(r.kind)==1 ? loginDisplay(r.origin,r.username) :
+                        r.title.isEmpty() ? kindName(r.kind) : r.title);
         item->setText(2,r.username);
         item->setIcon(0,glyph(typeSymbol(categoryIndex(r.kind))));
       }
       item->setText(1,r.conflict ? "Conflict" : kindName(r.kind));
       item->setData(0,Qt::UserRole,i);
+      item->setData(0,SearchRankRole,-1);
       place(parent,offsets[parent]++,item);
       QString subtitle = r.conflict ? QString("Conflict") : !r.username.isEmpty() ? r.username :
+                         categoryIndex(r.kind)==1 ? kindName(r.kind) :
                          !r.origin.isEmpty() ? r.origin : kindName(r.kind);
-      if (categoryIndex(r.kind)==1 && !r.conflict && !r.username.isEmpty() && !r.origin.isEmpty()) {
-        const auto key = qMakePair(item->text(0), r.username);
-        subtitle = originFirst.contains(key) ? r.origin + QStringLiteral(" · ") + r.username
-                                            : r.username + QStringLiteral(" · ") + r.origin;
-      }
+      if (categoryIndex(r.kind)==1 && !r.conflict && subtitle==item->text(0)) subtitle=kindName(r.kind);
       item->setData(0, smallthingz::SummaryDelegate::Subtitle, subtitle);
       item->setData(0, Qt::AccessibleDescriptionRole, subtitle);
     }
@@ -2490,7 +2596,8 @@ class Window final : public QWidget {
     hiddenMoves.clear();moveWarning.clear();cleanupRequested=false;
     refreshingList=false;
     duplicateGroups.clear();
-    if (fetchIcons->isChecked()) mp::clearFavicons();
+    iconRefresh.stop();
+    if (fetchIcons && fetchIcons->isChecked()) mp::clearFavicons(&tree);
     for (auto &r:loadingRows) for(auto *v:{&r.title,&r.username,&r.origin}) wipeText(*v);
     loadingRows.clear();
     active = false;
@@ -2780,7 +2887,8 @@ class Window final : public QWidget {
     auto user=NativeEditor::line("loginUsername",form->old.username,1024);
     auto secret=NativeEditor::line("loginPassword",form->old.password,4096,true);
     origin->setPlaceholderText("example.com");
-    fields->addRow("&Title",form->title);fields->addRow("&Site / app",origin);
+    form->title->setParent(form);form->title->hide();
+    fields->addRow("&Site / app",origin);
     fields->addRow("&Username",user);
     auto passwordRow=new QHBoxLayout;passwordRow->addWidget(secret,1);
     passwordRow->addWidget(form->revealButton(secret,"loginReveal","loginRevealedPassword"));
@@ -2831,8 +2939,13 @@ class Window final : public QWidget {
       form->mask();
       if(locked?(!mayDeposit()||editor!=locked):!ownsNative(form))return;
       LoginData accepted;
-      accepted.title=form->title->text();accepted.origin=origin->text();
+      accepted.origin=origin->text();
       accepted.username=user->text();accepted.password=secret->text();
+      accepted.title=form->old.title;
+      if (fresh || accepted.title.trimmed().isEmpty()) {
+        accepted.title=loginDisplay(accepted.origin,accepted.username);
+        if (accepted.title.trimmed().isEmpty() || accepted.title.toUtf8().size()>512) accepted.title="Login";
+      }
       if(!locked){
         accepted.notes=unchangedField(editablePlainText(*notes),form->shownNotes,form->old.notes);
         accepted.writeNotes=accepted.notes!=form->old.notes;
@@ -2843,7 +2956,7 @@ class Window final : public QWidget {
         }
       }
       if(!accepted.valid()){
-        form->warn("Enter a title and password and check the field lengths.");return;
+        form->warn("Enter a password and check the field lengths.");return;
       }
       if(locked){locked->accept();queueLogin(accepted);return;}
       if(!fresh&&accepted.same(form->old)){cancelNative(form);return;}
@@ -2851,8 +2964,9 @@ class Window final : public QWidget {
       if(!fresh)data.prepend(reference(form->ref));
       writeNative(form,fresh?MYPASS_INSERT:MYPASS_REPLACE,std::move(data));
     });
-    if(locked){locked->open();form->title->setFocus();}
+    if(locked)locked->open();
     else showNative(form);
+    user->setFocus();
   }
   void editSupplemental(bool fresh,SupplementalData &original,Ref expected={}) {
     if(!canEditNative(fresh,expected))return;
@@ -4336,8 +4450,9 @@ private:
     fetchIcons->setChecked(QSettings("ItsMeSamey","MyPass").value(iconKey,true).toBool());
     connect(fetchIcons,&QAction::triggered,this,[this,iconKey](bool on){
       QSettings("ItsMeSamey","MyPass").setValue(iconKey,on);
-      if (on) return iconRefresh.start();
-      mp::clearFavicons();
+      if (on) return scheduleIconRefresh();
+      iconRefresh.stop();
+      mp::clearFavicons(&tree);
       for (QTreeWidgetItemIterator it(&tree,QTreeWidgetItemIterator::NoChildren); *it; ++it) {
         const int i=(*it)->data(0,Qt::UserRole).toInt();
         if (i>=0 && i<rows.size() && categoryIndex(rows.at(i).kind)==1)
@@ -4347,9 +4462,18 @@ private:
     iconRefresh.setSingleShot(true);
     iconRefresh.setInterval(70);
     connect(&iconRefresh,&QTimer::timeout,this,&Window::updateLoginIcons);
-    connect(tree.verticalScrollBar(),&QScrollBar::valueChanged,this,[this]{iconRefresh.start();});
-    connect(&tree,&QTreeWidget::itemExpanded,this,[this]{iconRefresh.start();});
-    connect(&tree,&QTreeWidget::itemCollapsed,this,[this]{iconRefresh.start();});
+    connect(tree.verticalScrollBar(),&QScrollBar::valueChanged,this,[this]{scheduleIconRefresh();});
+    connect(&tree,&QTreeWidget::itemExpanded,this,[this]{scheduleIconRefresh();});
+    connect(&tree,&QTreeWidget::itemCollapsed,this,[this]{scheduleIconRefresh();});
+    fuzzySearch=vaultMenu->addAction("Fuzzy search");
+    fuzzySearch->setObjectName("fuzzySearch");
+    fuzzySearch->setCheckable(true);
+    const auto fuzzyKey="fuzzySearch/"+stayKey();
+    fuzzySearch->setChecked(QSettings("ItsMeSamey","MyPass").value(fuzzyKey,true).toBool());
+    connect(fuzzySearch,&QAction::triggered,this,[this,fuzzyKey](bool on){
+      QSettings("ItsMeSamey","MyPass").setValue(fuzzyKey,on);
+      filter();
+    });
     recentTrash=vaultMenu->addAction("Hide Trash items older than 30 days");
     recentTrash->setCheckable(true);
     recentTrash->setToolTip("Only affects this device. Turn off to see all deleted items.");
@@ -4996,6 +5120,8 @@ public:
   bool settled() const { return !busy; }
   QString message() const { return status.text(); }
   ~Window() override {
+    clearSearchKeys();
+    mp::pauseFavicons(&tree);
     qApp->removeEventFilter(this);
     if(native)native->clear();
     if(draft)draft->clear();

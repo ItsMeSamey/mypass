@@ -11,21 +11,32 @@
 #include <unistd.h>
 #include <utility>
 #include <functional>
+#include <memory>
+#include <mutex>
 
 namespace mp::site_icons {
-constexpr int Limit=128*1024, Count=512, Parallel=24;
+constexpr int Limit=128*1024, Count=512, Parallel=4, Pending=64;
 constexpr qint64 Week=7LL*24*60*60*1000;
 
-inline QString hostname(const QString &origin) {
+inline QString singleHostname(const QString &origin) {
   if(origin.size()>2048 || origin.contains('\\'))return {};
   const QUrl url(origin.contains("://")?origin:"https://"+origin,QUrl::StrictMode);
-  const auto host=url.host(QUrl::EncodeUnicode).toLower();
-  static const QRegularExpression dns(R"(^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$)");
+  auto host=url.host(QUrl::EncodeUnicode).toLower();
+  if(host.endsWith('.'))host.chop(1);
+  static const QRegularExpression dns(R"(^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$)");
   static const QSet<QString> reserved{"localhost","internal","local","localdomain","lan","home","arpa",
     "test","invalid","example","onion","corp","private","intranet","alt","i2p"};
-  if(!url.isValid() || url.scheme()!="https" || url.port(443)!=443 || url.authority().contains('@') ||
+  if(!url.isValid() || (url.scheme()!="https" && url.scheme()!="http") ||
+     url.port(url.scheme()=="https"?443:80)!=(url.scheme()=="https"?443:80) || url.authority().contains('@') ||
      host.size()>253 || !dns.match(host).hasMatch() || reserved.contains(host.section('.',-1)))return {};
   return host;
+}
+inline QString hostname(const QString &origins) {
+  for (const auto &origin:origins.split(QLatin1Char('\n'),Qt::SkipEmptyParts)) {
+    const auto host=singleHostname(origin.trimmed());
+    if(!host.isEmpty())return host;
+  }
+  return {};
 }
 
 inline bool publicAddress(const QHostAddress &ip) {
@@ -65,16 +76,51 @@ inline QUrl redirect(const QUrl &origin,const QByteArray &location) {
   if(location.isEmpty() || location.size()>2048 || location.contains('\\'))return {};
   const auto next=origin.resolved(QUrl::fromEncoded(location,QUrl::StrictMode));
   const auto host=hostname(next.toString(QUrl::FullyEncoded));
-  if(host.isEmpty() || next.hasFragment())return {};
+  static const QRegularExpression imagePath(R"(^/[A-Za-z0-9_./-]+[.](ico|png)$)",QRegularExpression::CaseInsensitiveOption);
+  if(host.isEmpty() || next.scheme()!="https" || next.port(443)!=443 || next.hasQuery() || next.hasFragment() ||
+     !imagePath.match(next.path(QUrl::FullyEncoded)).hasMatch())return {};
   const auto original=origin.host();
   const auto alias=original.startsWith("www.")?original.mid(4):"www."+original;
   return host==original || host==alias ? next : QUrl{};
 }
 
+// A single visible host owns one cancel token across cache and network.
+struct Cancellation {
+  std::atomic_bool stopped{false};
+  std::mutex commitLock;
+  bool load()const{return stopped.load();}
+  void store(bool value){std::lock_guard guard(commitLock);stopped.store(value);}
+  template<class F> bool commit(F &&action){
+    std::lock_guard guard(commitLock);
+    return !stopped.load() && action();
+  }
+};
+using Cancel = std::shared_ptr<Cancellation>;
+inline QUrl declared(const QUrl &origin,const QByteArray &html) {
+  static const QRegularExpression links(R"(<link\b[^>]{0,2048}>)",QRegularExpression::CaseInsensitiveOption);
+  static const QRegularExpression attrs(R"ATTR(([a-zA-Z][-a-zA-Z0-9]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))ATTR");
+  auto matches=links.globalMatch(QString::fromUtf8(html));
+  while(matches.hasNext()) {
+    QHash<QString,QString> fields;
+    auto attributes=attrs.globalMatch(matches.next().captured());
+    while(attributes.hasNext()) {
+      const auto a=attributes.next();
+      const auto value=a.capturedStart(2)>=0?a.captured(2):a.capturedStart(3)>=0?a.captured(3):a.captured(4);
+      fields.insert(a.captured(1).toLower(),value);
+    }
+    const auto rel=fields.value("rel").toLower().split(QRegularExpression(R"(\s+)"),Qt::SkipEmptyParts);
+    if(!rel.contains("icon")&&!rel.contains("apple-touch-icon"))continue;
+    const auto target=redirect(origin,fields.value("href").toUtf8());
+    if(!target.isEmpty() && target.path()!="/favicon.ico" &&
+       (target.path().endsWith(".png",Qt::CaseInsensitive)||target.path().endsWith(".ico",Qt::CaseInsensitive)))return target;
+  }
+  return {};
+}
+
 // Pin the transport to an already validated address. TLS SNI, certificate
 // validation and HTTP Host still use the original hostname. No proxy/cookies.
-inline QImage fetch(QUrl url,bool follow,const std::atomic_uint &epoch,unsigned generation) {
-  if(epoch.load()!=generation)return {};
+inline QByteArray requestBytes(QUrl url,bool follow,bool html,const Cancel &cancel,QDeadlineTimer deadline) {
+  if(cancel->load() || deadline.hasExpired())return {};
   const auto host=url.host(QUrl::EncodeUnicode);
   const auto ips=QHostInfo::fromName(host).addresses();
   if(ips.isEmpty())return {};
@@ -85,13 +131,14 @@ inline QImage fetch(QUrl url,bool follow,const std::atomic_uint &epoch,unsigned 
   }
   QNetworkAccessManager manager;
   manager.setProxy(QNetworkProxy::NoProxy);
-  if(epoch.load()!=generation)return {};
+  if(cancel->load()||deadline.hasExpired())return {};
   const auto origin=url;
   url.setHost(chosen.toString());
   QNetworkRequest request(url);
   request.setPeerVerifyName(host);
   request.setRawHeader("Host",host.toLatin1());
   request.setRawHeader("Accept-Encoding","identity");
+  request.setRawHeader("Accept",html?"text/html":"image/*");
   request.setAttribute(QNetworkRequest::Http2AllowedAttribute,false);
   request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
   request.setAttribute(QNetworkRequest::CookieLoadControlAttribute,QNetworkRequest::Manual);
@@ -105,17 +152,36 @@ inline QImage fetch(QUrl url,bool follow,const std::atomic_uint &epoch,unsigned 
       reply->abort();
   });
   QObject::connect(reply,&QNetworkReply::finished,&loop,&QEventLoop::quit);
-  QTimer::singleShot(6000,reply,&QNetworkReply::abort);
+  // The cancel token is set by the GUI immediately on visibility loss.
+  // Only an in-flight bounded download owns this small timer, no idle timer.
+  QTimer cancelCheck;
+  QObject::connect(&cancelCheck,&QTimer::timeout,&loop,[reply,cancel,deadline]{
+    if(cancel->load()||deadline.hasExpired())reply->abort();
+  });
+  cancelCheck.start(100);
   if(!reply->isFinished())loop.exec();
-  if(reply->error()!=QNetworkReply::NoError || epoch.load()!=generation)return {};
+  if(reply->error()!=QNetworkReply::NoError || cancel->load() || deadline.hasExpired())return {};
   const auto status=reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-  if(follow && (status==301 || status==302 || status==303 || status==307 || status==308)){
+  if(follow && !html && (status==301 || status==302 || status==303 || status==307 || status==308)){
     const auto next=redirect(origin,reply->rawHeader("Location"));
-    if(!next.isEmpty())return fetch(next,false,epoch,generation);
+    if(!next.isEmpty())return requestBytes(next,false,false,cancel,deadline);
   }
   const auto encoding=reply->rawHeader("Content-Encoding").toLower();
   if(status!=200 || (!encoding.isEmpty() && encoding!="identity") || reply->bytesAvailable()>Limit)return {};
-  return decode(reply->read(Limit+1));
+  return reply->read(Limit+1);
+}
+
+inline QImage fetch(const QString &host,const Cancel &cancel) {
+  const QUrl origin("https://"+host+"/favicon.ico");
+  const QDeadlineTimer deadline(7000);
+  auto image=decode(requestBytes(origin,true,false,cancel,deadline));
+  if(!image.isNull())return image;
+  const auto page=requestBytes(origin.resolved(QUrl("/")),false,true,cancel,deadline);
+  if(const auto link=declared(origin,page);!link.isEmpty()) {
+    image=decode(requestBytes(link,true,false,cancel,deadline));
+    if(!image.isNull())return image;
+  }
+  return decode(requestBytes(origin.resolved(QUrl("/favicon.png")),true,false,cancel,deadline));
 }
 
 inline QString cacheRoot() {
@@ -146,10 +212,24 @@ inline Entry cached(const QString &path) {
   return {};
 }
 
-inline void store(const QString &path,const QImage &image) {
-  QSaveFile file(path);
-  if(!file.open(QIODevice::WriteOnly) || !file.setPermissions(QFile::ReadOwner|QFile::WriteOwner) ||
-      !image.save(&file,"PNG") || !file.commit())return;
+inline std::unique_ptr<QTemporaryFile> stageIcon(const QString &path,const QImage &image) {
+  auto file=std::make_unique<QTemporaryFile>(QFileInfo(path).dir().filePath(".icon-XXXXXX"));
+  if(!file->open()||!file->setPermissions(QFile::ReadOwner|QFile::WriteOwner)||
+     !image.save(file.get(),"PNG")||!file->flush()||::fsync(file->handle())!=0)return {};
+  file->close();
+  return file;
+}
+inline bool commitIcon(QTemporaryFile &staged,const QString &path,const Cancel &cancel={}) {
+  // All encoding/flush precedes this gate. Only the atomic same-directory
+  // rename is serialized with exact job retirement, never image conversion.
+  const auto from=QFile::encodeName(staged.fileName()),to=QFile::encodeName(path);
+  auto replace=[&]{return ::rename(from.constData(),to.constData())==0;};
+  return cancel?cancel->commit(replace):replace();
+}
+inline void store(const QString &path,const QImage &image,const Cancel &cancel={}) {
+  if(cancel&&cancel->load())return;
+  auto staged=stageIcon(path,image);
+  if(!staged||!commitIcon(*staged,path,cancel))return;
   // Reserve space for a batch. Scan once per 32 writes, including the first.
   constexpr int batch=32;
   static std::atomic_uint writes{0};
@@ -165,76 +245,137 @@ struct Target {
   QPersistentModelIndex index;
   QVariant id;
   void show(const QImage &image) const {
-    if(!image.isNull() && tree && index.isValid() && index.model()==tree->model() && index.data(Qt::UserRole+1)==id)
+    if(!image.isNull() && tree && tree->isVisible() && index.isValid() && index.model()==tree->model() &&
+       index.data(Qt::UserRole+1)==id && tree->visualRect(index).intersects(tree->viewport()->rect()))
       tree->model()->setData(index,QIcon(QPixmap::fromImage(image)),Qt::DecorationRole);
   }
 };
 
 struct Loader final: QObject {
+  enum Phase { DiskQueued, DiskActive, NetworkQueued, NetworkActive };
+  struct Job {
+    Cancel cancel;
+    QList<Target> targets;
+    Phase phase=DiskQueued;
+    unsigned rank=0;
+    QString path;
+  };
   QCache<QString,Entry> memory{128};
-  QHash<QString,QList<Target>> waiting;
-  std::atomic_uint epoch{0};
+  QHash<QString,Job> waiting;
+  QSet<QString> visible;
   QThreadPool disk,network;
+  int diskCount=0,networkCount=0;
   unsigned priority=0;
 #ifdef MYPASS_TEST_HARNESS
   std::function<void()> syntheticMiss;
 #endif
   Loader():QObject(QCoreApplication::instance()){
-    disk.setMaxThreadCount(4);
+    disk.setMaxThreadCount(2);
     network.setMaxThreadCount(Parallel);
   }
-  ~Loader() override {clear();disk.waitForDone();network.waitForDone();}
-  void clear(){
-    ++epoch;
-    disk.clear();
-    network.clear();
+  ~Loader() override {cancelAll();disk.waitForDone();network.waitForDone();}
+  void cancelAll(){
+    for(auto &job:waiting)job.cancel->store(true);
+    // Scheduled workers—including cancelled ones—each return one
+    // completion, preserving the physical admission counts. Do not clear
+    // their pool queue and silently lose those acknowledgements.
     waiting.clear();
-    memory.clear();
+    visible.clear();
   }
-  void complete(const QString &host,unsigned generation,const Entry &entry){
-    QMetaObject::invokeMethod(this,[this,host,generation,entry]{
-      if(generation!=epoch.load())return;
-      memory.insert(host,new Entry(entry));
-      const auto targets=waiting.take(host);
-      for(const auto &target:targets)target.show(entry.image);
-    },Qt::QueuedConnection);
+  void clear(){cancelAll();memory.clear();}
+  void beginVisible(){visible.clear();}
+  void endVisible(QTreeWidget *owner){
+    for(auto it=waiting.begin();it!=waiting.end();){
+      auto &targets=it->targets;
+      targets.removeIf([&](const Target &target){
+        return !target.tree || !target.index.isValid() ||
+            (target.tree==owner && !visible.contains(it.key()));
+      });
+      if(!targets.isEmpty()){++it;continue;}
+      it->cancel->store(true);
+      it=waiting.erase(it);
+    }
+    visible.clear();
+  }
+  void pause(QTreeWidget *owner){beginVisible();endVisible(owner);}
+  void publish(const QString &host,const Cancel &cancel,const Entry &entry){
+    auto it=waiting.find(host);
+    if(cancel->load()||it==waiting.end()||it->cancel!=cancel)return;
+    memory.insert(host,new Entry(entry));
+    const auto targets=std::move(it->targets);
+    waiting.erase(it);
+    for(const auto &target:targets)target.show(entry.image);
+  }
+  auto next(Phase phase){
+    auto selected=waiting.end();
+    for(auto it=waiting.begin();it!=waiting.end();++it)
+      if(it->phase==phase && (selected==waiting.end()||it->rank>selected->rank))selected=it;
+    return selected;
+  }
+  void pump(){
+    while(diskCount<disk.maxThreadCount()){
+      auto it=next(DiskQueued);
+      if(it==waiting.end())break;
+      const auto host=it.key();const auto cancel=it->cancel;
+      it->phase=DiskActive;++diskCount;
+      disk.start([this,host,cancel]{
+        QString path;
+        Entry hit{};
+        if(!cancel->load()){
+          const auto root=cacheRoot();
+          const auto hash=QCryptographicHash::hash(host.toLatin1(),QCryptographicHash::Sha256).toHex();
+          path=root.isEmpty()?QString():root+"/"+QString::fromLatin1(hash);
+          if(!cancel->load())hit=cached(path);
+        }
+        QMetaObject::invokeMethod(this,[this,host,cancel,path,hit]{
+          --diskCount;
+          auto it=waiting.find(host);
+          if(!cancel->load() && it!=waiting.end() && it->cancel==cancel){
+            if(!hit.image.isNull())publish(host,cancel,hit);
+            else {it->phase=NetworkQueued;it->path=path;}
+          }
+          pump();
+        },Qt::QueuedConnection);
+      });
+    }
+    while(networkCount<Parallel){
+      auto it=next(NetworkQueued);
+      if(it==waiting.end())break;
+      const auto host=it.key(),path=it->path;const auto cancel=it->cancel;
+      it->phase=NetworkActive;++networkCount;
+      network.start([this,host,cancel,path]{
+        QImage image;
+        if(!cancel->load()){
+#ifdef MYPASS_TEST_HARNESS
+          if(syntheticMiss)syntheticMiss(); // Synthetic tests never contact sites.
+#else
+          image=fetch(host,cancel);
+#endif
+        }
+        if(!cancel->load() && !image.isNull() && !path.isEmpty())store(path,image,cancel);
+        QMetaObject::invokeMethod(this,[this,host,cancel,image]{
+          --networkCount;
+          publish(host,cancel,{image,QDateTime::currentMSecsSinceEpoch()+(image.isNull()?900000:Week)});
+          pump();
+        },Qt::QueuedConnection);
+      });
+    }
   }
   void bind(const QString &host,const Target &target){
+    visible.insert(host);
     if(auto e=memory.object(host);e && e->expiry>QDateTime::currentMSecsSinceEpoch()){
       target.show(e->image);return;
     }
     if(auto it=waiting.find(host);it!=waiting.end()){
-      for(const auto &pending:std::as_const(it.value()))
+      for(const auto &pending:std::as_const(it->targets))
         if(pending.index==target.index && pending.id==target.id)return;
-      it->append(target);
+      it->targets.append(target);
       return;
     }
-    if(waiting.size()>=Count)return;
-    waiting[host].append(target);
-    const auto generation=epoch.load();
-    // New viewport misses outrank pending work left behind by scrolling.
-    const int rank=int(++priority & 0x7fffffffU);
-    disk.start([this,host,generation,rank]{
-      if(generation!=epoch.load())return;
-      const auto root=cacheRoot();
-      const auto hash=QCryptographicHash::hash(host.toLatin1(),QCryptographicHash::Sha256).toHex();
-      const auto path=root.isEmpty()?QString():root+"/"+QString::fromLatin1(hash);
-      const auto hit=cached(path);
-      if(!hit.image.isNull())return complete(host,generation,hit);
-      if(generation!=epoch.load())return;
-      network.start([this,host,generation,path]{
-        if(generation!=epoch.load())return;
-#ifdef MYPASS_TEST_HARNESS
-        if(syntheticMiss)syntheticMiss();
-        const QImage image; // Synthetic tests never contact sites.
-#else
-        const auto image=fetch(QUrl("https://"+host+"/favicon.ico"),true,epoch,generation);
-#endif
-        if(generation!=epoch.load())return;
-        complete(host,generation,{image,QDateTime::currentMSecsSinceEpoch()+(image.isNull()?900000:Week)});
-        if(!image.isNull() && !path.isEmpty())store(path,image);
-      },rank);
-    },rank);
+    if(waiting.size()>=Pending)return;
+    const auto cancel=std::make_shared<Cancellation>();
+    waiting.insert(host,{cancel,{target},DiskQueued,++priority,{}});
+    pump();
   }
 };
 
@@ -252,4 +393,12 @@ inline void favicon(QTreeWidget *list,QTreeWidgetItem *item,const QString &origi
   site_icons::loader().bind(host,{list,list->indexFromItem(item),item->data(0,Qt::UserRole+1)});
 }
 inline void clearFavicons(){site_icons::loader().clear();}
+inline void clearFavicons(QTreeWidget *owner){auto &icons=site_icons::loader();icons.pause(owner);icons.memory.clear();}
+inline void pauseFavicons(QTreeWidget *owner){site_icons::loader().pause(owner);}
+inline void beginVisibleFavicons(){site_icons::loader().beginVisible();}
+inline void markVisibleFavicon(const QString &origin){
+  const auto host=site_icons::hostname(origin);
+  if(!host.isEmpty())site_icons::loader().visible.insert(host);
+}
+inline void endVisibleFavicons(QTreeWidget *owner){site_icons::loader().endVisible(owner);}
 }
