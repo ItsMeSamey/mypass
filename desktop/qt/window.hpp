@@ -830,7 +830,7 @@ class Window final : public QWidget {
     default:return {};
     }
   }
-  smallthingz::Panel gatePanel{smallthingz::Surface::Content};
+  QScrollArea *gateScroll = nullptr;
   smallthingz::Panel *heading=nullptr, *brandHeader=nullptr;
   QLabel *brandTitle=nullptr, *listTitle=nullptr;
   // Match the splitter without imposing a fixed minimum when the window shrinks.
@@ -2270,7 +2270,7 @@ class Window final : public QWidget {
     const bool selected = i >= 0 && i < rows.size() && !rows.at(i).conflict;
     browserBar->setVisible(active && bool(browserReply));
     fillLogin.setEnabled(ready && fillable());
-    gatePanel.setVisible(gate);
+    gateScroll->setVisible(gate);
     vaultPanel.setVisible(active);
     heading->setVisible(active || recoveryOnly);
     const bool empty = rows.isEmpty();
@@ -4599,13 +4599,21 @@ private:
     edit.setObjectName("edit");
     resolve.setObjectName("resolve");
     smallthingz::useSlimBars(tree, "vault");
-    auto gate = gatePanel.box();
+    gateScroll = new QScrollArea;
+    gateScroll->setObjectName("vaultGateScroll");
+    gateScroll->setFrameShape(QFrame::NoFrame);
+    gateScroll->setWidgetResizable(true);
+    gateScroll->setFocusPolicy(Qt::NoFocus);
+    auto gatePanel = new smallthingz::Panel(smallthingz::Surface::Content);
+    auto gate = gatePanel->box();
+    gate->setSizeConstraint(QLayout::SetMinimumSize);
     gate->setContentsMargins(16,12,16,12);
     gate->setSpacing(0);
     auto form = new smallthingz::Panel(smallthingz::Surface::Side);
     const int unit = fontMetrics().height();
-    form->setMinimumWidth(qBound(320,unit*26,400));
-    form->setMaximumWidth(460);
+    // Prefer the normal desktop width, but let the form shrink to its controls.
+    form->box()->addSpacerItem(new QSpacerItem(qBound(320,unit*26,400),0,
+        QSizePolicy::Preferred,QSizePolicy::Fixed));
     auto formLayout = gateForm = new QVBoxLayout;
     form->box()->setContentsMargins(0,0,0,0);
     form->box()->addLayout(formLayout);
@@ -4630,6 +4638,7 @@ private:
 
 
     gateTitle.setAlignment(Qt::AlignCenter);
+    gateTitle.setWordWrap(true);
     const auto titleFont = headingFont(gateTitle.font(),1.22);
     gateTitle.setFont(titleFont);
     formLayout->addWidget(&gateTitle);
@@ -4653,7 +4662,8 @@ private:
     });
     gate->addWidget(form, 0, Qt::AlignHCenter);
     gate->addStretch();
-    root->addWidget(&gatePanel, 1);
+    gateScroll->setWidget(gatePanel);
+    root->addWidget(gateScroll, 1);
     auto layout = new QHBoxLayout(&vaultPanel);
     layout->setSpacing(0);
     layout->setContentsMargins(0,0,0,0);

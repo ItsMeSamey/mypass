@@ -62,6 +62,27 @@ inline bool onboardingTest(const QString &root) {
     QCoreApplication::processEvents();
     ONBOARD_CHECK(qAbs(first->mapTo(&shell,first->rect().center()).y()-shell.rect().center().y()) < shell.height()/5);
     ONBOARD_CHECK(qAbs(first->mapTo(&shell, first->rect().center()).x()-shell.rect().center().x())<4);
+    auto *scroll = shell.findChild<QScrollArea *>("vaultGateScroll");
+    auto *confirm = shell.findChild<QLineEdit *>("confirmation");
+    ONBOARD_CHECK(scroll && confirm && !first->accessibleName().isEmpty() &&
+                  !confirm->accessibleName().isEmpty());
+    shell.resize(360,220);
+    ONBOARD_CHECK(wait([&]{return scroll->verticalScrollBar()->maximum()>0;}));
+    QApplication::setActiveWindow(&shell);
+    first->setFocus();
+    ONBOARD_CHECK(wait([&]{return first->hasFocus();}));
+    for (int n=0; n<6 && !confirm->hasFocus(); ++n) {
+      auto *focused = QApplication::focusWidget();
+      ONBOARD_CHECK(focused && shell.isAncestorOf(focused));
+      QKeyEvent tab(QEvent::KeyPress,Qt::Key_Tab,Qt::NoModifier);
+      QApplication::sendEvent(focused,&tab);
+      QCoreApplication::processEvents();
+    }
+    ONBOARD_CHECK(confirm->hasFocus());
+    ONBOARD_CHECK(scroll->viewport()->rect().contains(confirm->mapTo(scroll->viewport(),confirm->rect().center())));
+    shell.resize(900,520);
+    first->setFocus();
+    QCoreApplication::processEvents();
     ONBOARD_CHECK(shell.fixtureSlot()=="personal" && VaultDir("personal").inspect()==Presence::Absent);
     ONBOARD_CHECK(enter(shell.fixtureWindow(),true));
     ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureCatalogState().selected=="personal";}));
@@ -243,6 +264,13 @@ inline bool onboardingTest(const QString &root) {
           shell.fixtureCatalogState().selected.isEmpty() &&
           shell.fixtureCatalogState().vaults.size()==1);
     ONBOARD_CHECK(shell.fixtureCatalogState().vaults.first().slot=="personal");
+    shell.resize(360,520);
+    QCoreApplication::processEvents();
+    auto *selector = shell.findChild<QComboBox *>("vaultSelector");
+    auto *create = shell.findChild<QPushButton *>("createVault");
+    ONBOARD_CHECK(selector && selector->isVisible() && selector->currentIndex()==-1);
+    ONBOARD_CHECK(create && create->isVisible() && selector->geometry().bottom()<create->geometry().top());
+    ONBOARD_CHECK(!shell.fixtureWindow());
   }
   ONBOARD_CHECK(QDir(dir).rename("synthetic-offline-slot",QString::fromLatin1(second)));
   std::fprintf(stderr, "PASS real registry first-use, remembered unlock, explicit second vault, missing selection denial\n");

@@ -53,7 +53,6 @@ class VaultShell final : public QWidget {
   QStackedWidget stack;
   QLabel welcome, intro;
   QVBoxLayout *layout;
-  QHBoxLayout *bar;
   QProcess service;
   QTimer deadline;
   QByteArray response, slot;
@@ -221,12 +220,14 @@ public:
     layout->addStretch();
     welcome.setFont(headingFont(welcome.font(),1.8));
     welcome.setAlignment(Qt::AlignCenter);
+    welcome.setWordWrap(true);
     intro.setAlignment(Qt::AlignCenter);
     intro.setWordWrap(true);
     intro.setContentsMargins(0, 0, 0, 12);
     layout->addWidget(&welcome);
     layout->addWidget(&intro);
-    bar = new QHBoxLayout(&options);
+    // This group also lives inside the unlock form when switching vaults.
+    auto bar = new QVBoxLayout(&options);
     bar->setContentsMargins(0,0,0,0);
     create.setFlat(true); refresh.setFlat(true); switchVault.setFlat(true);
     selector.setObjectName("vaultSelector");
@@ -236,8 +237,9 @@ public:
     switchVault.setObjectName("switchVault");
     for (auto *b : {&create, &refresh, &switchVault})
       b->setMinimumHeight(fontMetrics().height()+10);
-    bar->addStretch(1); bar->addWidget(&selector); bar->addWidget(&switchVault);
-    bar->addWidget(&create); bar->addWidget(&refresh); bar->addStretch(1);
+    bar->addWidget(&selector);
+    for (auto *button : {&switchVault, &create, &refresh})
+      bar->addWidget(button, 0, Qt::AlignHCenter);
     layout->addWidget(&options, 0, Qt::AlignHCenter);
     banner.setObjectName("vaultRegistryStatus");
     banner.setWordWrap(true); banner.setTextFormat(Qt::PlainText);
