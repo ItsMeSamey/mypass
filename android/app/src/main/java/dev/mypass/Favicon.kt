@@ -164,9 +164,8 @@ internal object Favicon {
         paused = false
     }
 
-    private fun singleHost(origin: String): String? {
+    private fun singleHost(origin: String, url: HttpUrl): String? {
         if (origin.length !in 4..2048 || '\\' in origin) return null
-        val url = (if ("://" in origin) origin else "https://$origin").toHttpUrlOrNull() ?: return null
         val uri = runCatching { URI(if ("://" in origin) origin else "https://$origin") }.getOrNull() ?: return null
         if (uri.rawUserInfo != null || url.username.isNotEmpty() || url.password.isNotEmpty() ||
             url.port != if (url.isHttps) 443 else 80) return null
@@ -175,8 +174,15 @@ internal object Favicon {
         return h
     }
 
-    internal fun host(origin: String): String? = origin.lineSequence().map { it.trim() }
-        .firstNotNullOfOrNull(::singleHost)
+    internal fun host(origin: String): String? {
+        for (line in origin.lineSequence()) {
+            val url = parseSite(line) ?: continue
+            if (url.host.trimEnd('.').isEmpty()) continue
+            // Never show a secondary site's icon beside the primary login label.
+            return singleHost(line.trim(), url)
+        }
+        return null
+    }
 
     // Filter the actual addresses used by OkHttp. No second resolution or system proxy.
     internal fun publicAddress(address: InetAddress): Boolean {

@@ -50,6 +50,11 @@ class FaviconTest {
     @Test fun multiOriginDeclaredFallbackAndCancelledAdmission() {
         assertEquals("example.com", Favicon.host("android://bad\nhttps://example.com/path?q=private"))
         assertEquals("example.com", Favicon.host("http://example.com/"))
+        for (primary in listOf("localhost", "https://private.test", "https://example.org:8443")) {
+            val origins = "$primary\nhttps://example.com/"
+            assertNotEquals("example.com", loginDisplay(origins, ""))
+            assertNull(Favicon.host(origins))
+        }
         val origin = "https://example.com/favicon.ico".toHttpUrl()
         assertEquals("https://example.com/assets/logo.png".toHttpUrl(),
             Favicon.declared(origin, """<link href='/assets/logo.png' rel="shortcut icon">"""))

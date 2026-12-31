@@ -803,4 +803,94 @@ class VaultFlowTest {
             } finally { reopened.lock() }
         }
     }
+
+    @Test fun tenRowsDisappearImmediatelyAndRollbackWithoutKeepingSelection() = withActor {
+        withVaultUi(create = true) {
+            val activity = a
+            val cls = MainActivity::class.java
+            fun field(name: String) = cls.getDeclaredField(name).apply { isAccessible = true }
+            val ids = (1..10).map { it.toString(16).padStart(32, '0') + "a".repeat(32) }
+            field("currentRows").set(activity, ids.map { LoginRow(it, "Example", "", "", false, false) })
+            cls.getDeclaredMethod("localCategories", String::class.java, String::class.java)
+                .apply { isAccessible = true }.invoke(activity, "Logins", "")
+            val root = activity.window.decorView
+            val list = root.walk().filterIsInstance<ListView>().single()
+            until("Indexed ten synthetic rows") { list.adapter.count == 10 }
+            val pending = field("pendingTrash").get(activity) as PendingTrash
+            @Suppress("UNCHECKED_CAST")
+            val repaint = field("repaintList").get(activity) as () -> Unit
+            fun first() = (list.adapter.getView(0, null, list) as ViewGroup).getChildAt(0)
+            assertEquals(10, list.adapter.count)
+            first().performLongClick()
+            root.walk().first { it.tooltipText == "Select all visible items" }.performClick()
+            assertTrue(first().isSelected)
+            assertTrue(pending.begin(ids))
+            repaint()
+            assertEquals(0, list.adapter.count)
+            assertFalse(field("busy").getBoolean(activity))
+            assertFalse(pending.begin(ids))
+            pending.complete(ids, false)
+            repaint()
+            assertEquals(10, list.adapter.count)
+            assertFalse(first().isSelected)
+            assertTrue(pending.begin(ids))
+            pending.complete(ids, true)
+            pending.refreshed(ids.toSet())
+            repaint()
+            assertEquals(0, list.adapter.count)
+            pending.refreshed(emptySet())
+            assertFalse(ids.first() in pending)
+        }
+    }
+
+    @Test @Config(qualifiers = "w320dp-h560dp-night-mdpi")
+    fun longPressSelectsExactRowsWithoutOpeningThem() = withActor {
+        withVaultUi(create = true) {
+            val activity = a
+            val cls = MainActivity::class.java
+            cls.getDeclaredField("currentRows").apply { isAccessible = true }.set(activity, listOf(
+                LoginRow("01", "First", "", "", false, false),
+                LoginRow("02", "Second", "", "", false, false),
+                LoginRow("03", "Conflict", "", "", false, true)
+            ))
+            cls.getDeclaredMethod("localCategories", String::class.java, String::class.java)
+                .apply { isAccessible = true }.invoke(activity, "Logins", "")
+            val root = activity.window.decorView
+            val list = root.walk().filterIsInstance<ListView>().single()
+            until("Indexed synthetic selection") { list.adapter.count == 3 }
+            fun row(index: Int) = (list.adapter.getView(index, null, list) as ViewGroup).getChildAt(0)
+            fun control(name: String) = root.walk().first { it.tooltipText == name }
+            assertTrue(row(0).performLongClick())
+            frames(2)
+            val selection = root.walk().filterIsInstance<ToolbarLayout>().single { it.visibility == View.VISIBLE &&
+                it.walk().any { child -> child.tooltipText == "Cancel selection" } }
+            fun checkControls(width: Int, action: String, stacked: Boolean) {
+                val exact = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY)
+                selection.measure(exact, View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.AT_MOST))
+                selection.layout(0, 0, width, selection.measuredHeight)
+                val lead = selection.getChildAt(0) as ViewGroup
+                assertTrue(lead.getChildAt(1).width > 0)
+                val strip = selection.getChildAt(1)
+                assertEquals(stacked, strip.top >= lead.bottom)
+                val target = control(action)
+                assertTrue(target.width > 0 && target.height > 0)
+                assertTrue(strip.left >= 0 && strip.right <= width)
+            }
+            val unit = toolbarTarget(activity.resources.displayMetrics.density)
+            checkControls(unit * 3, "Move selected to Trash", true)
+            checkControls(unit * 8, "Move selected to Trash", false)
+            assertTrue(row(0).isSelected)
+            assertFalse(row(1).isSelected)
+            assertFalse(row(2).isLongClickable)
+            row(1).performClick()
+            assertTrue(row(1).isSelected)
+            control("Move selected to Trash").performClick()
+            checkControls(unit * 3, "Confirm move to Trash", true)
+            assertTrue(control("Confirm move to Trash").isClickable)
+            control("Cancel selection").performClick()
+            assertFalse(row(0).isSelected)
+            assertFalse(row(1).isSelected)
+            assertFalse(cls.getDeclaredField("busy").apply { isAccessible = true }.getBoolean(activity))
+        }
+    }
 }

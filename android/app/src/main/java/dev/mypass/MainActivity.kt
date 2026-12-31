@@ -1758,8 +1758,10 @@ class MainActivity : Activity() {
         val selection = TrashSelection()
         var selectable = emptyList<Entry>()
         var confirming = false
-        val selectionBar = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
+        val selectionLead = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val selectionActions = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val selectionBar = ToolbarLayout(selectionLead, selectionActions,
+            toolbarTarget(density.density) + (96 * resources.displayMetrics.scaledDensity).toInt()).apply {
             visibility = View.GONE
             page.addView(this, 0, LinearLayout.LayoutParams(-1, -2))
         }
@@ -1772,11 +1774,12 @@ class MainActivity : Activity() {
             normalBar.visibility = if (selecting) View.GONE else View.VISIBLE
             selectionBar.visibility = if (selecting) View.VISIBLE else View.GONE
             if (selection.count == 0) { confirming = false; return }
-            selectionBar.removeAllViews()
-            icon(selectionBar, "Cancel selection", MaterialRoundedIcon.Close) { selection.clear(); render() }
+            selectionLead.removeAllViews()
+            selectionActions.removeAllViews()
+            icon(selectionLead, "Cancel selection", MaterialRoundedIcon.Close) { selection.clear(); render() }
             if (confirming) {
-                label(if (folder == "Trash") "Restore ${selection.count} items?" else "Move ${selection.count} to Trash?", BODY_MEDIUM, selectionBar)
-                icon(selectionBar, if (folder == "Trash") "Confirm restore" else "Confirm move to Trash", MaterialRoundedIcon.Check) {
+                label(if (folder == "Trash") "Restore ${selection.count} items?" else "Move ${selection.count} to Trash?", BODY_MEDIUM, selectionLead)
+                icon(selectionActions, if (folder == "Trash") "Confirm restore" else "Confirm move to Trash", MaterialRoundedIcon.Check) {
                     if (localFocused(owner)) {
                         val ids = selectable.filter { it.id in selection }.map { it.id }
                         if (ids.size <= 4096) selection.clear()
@@ -1795,12 +1798,12 @@ class MainActivity : Activity() {
                     }
                 }
             } else {
-                label("${selection.count} selected", BODY_MEDIUM, selectionBar)
-                if (!review) icon(selectionBar, "Select all visible items", MaterialRoundedIcon.SelectAll) {
+                label("${selection.count} selected", BODY_MEDIUM, selectionLead)
+                if (!review) icon(selectionActions, "Select all visible items", MaterialRoundedIcon.SelectAll) {
                     selection.selectAll(selectable.map { it.id })
                     render()
                 }
-                icon(selectionBar, if (folder == "Trash") "Restore selected" else "Move selected to Trash",
+                icon(selectionActions, if (folder == "Trash") "Restore selected" else "Move selected to Trash",
                     if (folder == "Trash") MaterialRoundedIcon.Undo else MaterialRoundedIcon.Delete) {
                     confirming = true
                     selectionState()

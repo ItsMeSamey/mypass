@@ -170,3 +170,87 @@ test('two registrations in the wrong script worlds never report ready', async ()
   await new Promise(setImmediate)
   assert.equal(get('passkeyState').textContent,'On')
 })
+
+test('fill follows the original tab through loading and discards late eligibility replies', async () => {
+  const get = setup()
+  let update, sent = 0, queries = 0
+  get('fill').hidden = true
+  const tab = {id:1, windowId:2, url:'https://accounts.example.org', status:'loading'}
+  const slow = Promise.withResolvers()
+  chrome.tabs = {
+    onUpdated:{addListener: listener => { update = listener }},
+    query:async () => {
+      queries++
+      if (queries === 2) return slow.promise
+      return [{...tab}]
+    }
+  }
+  chrome.runtime.sendMessage = async () => { sent++; return true }
+  await import('../companion/popup.mjs?navigation')
+  await new Promise(setImmediate)
+  const button = get('fill')
+  assert.equal(button.hidden, true)
+  update(2,{status:'complete'})
+  assert.equal(queries, 1)
+  tab.status = 'complete'
+  update(1,{status:'complete'})
+  tab.pendingUrl = 'https://next.example.org'
+  update(1,{status:'loading'})
+  slow.resolve([{...tab,pendingUrl:undefined}])
+  await new Promise(setImmediate)
+  assert.equal(button.hidden, true)
+  delete tab.pendingUrl
+  update(1,{status:'complete'})
+  await new Promise(setImmediate)
+  assert.equal(button.hidden, false)
+  assert.equal(get('site').textContent, 'accounts.example.org')
+  const previous = button.onclick
+  tab.id = 3
+  update(1,{discarded:true})
+  await new Promise(setImmediate)
+  assert.equal(button.hidden, true)
+  await previous({isTrusted:true})
+  assert.equal(sent, 0)
+})
+
+test('navigation clears the old prompt and ignores late fill confirmation', async () => {
+  const get = setup()
+  let update
+  const result = Promise.withResolvers()
+  const tab = {id:1, windowId:2, url:'https://accounts.example.org', status:'complete'}
+  chrome.tabs = {
+    onUpdated:{addListener: listener => { update = listener }},
+    query:async () => [tab]
+  }
+  chrome.runtime.sendMessage = () => result.promise
+  get('footer').textContent = ''
+  await import('../companion/popup.mjs?pending')
+  await new Promise(setImmediate)
+  const approval = get('fill').onclick({isTrusted:true})
+  assert.equal(get('footer').textContent, 'Confirm in MyPass.')
+  tab.status = 'loading'
+  update(1,{status:'loading'})
+  result.resolve(true)
+  await approval
+  assert.equal(get('footer').textContent, '')
+  assert.equal(get('fill').hidden, true)
+})
+
+test('a late initial query pins the opening tab before processing navigation', async () => {
+  const get = setup()
+  const opening = Promise.withResolvers()
+  let update, queries = 0
+  chrome.tabs = {
+    onUpdated:{addListener: listener => { update = listener }},
+    query:async () => ++queries === 1 ? opening.promise :
+      [{id:2,windowId:2,url:'https://other.example.org',status:'complete'}]
+  }
+  await import('../companion/popup.mjs?opening')
+  update(2,{status:'complete'})
+  assert.equal(queries, 1)
+  opening.resolve([{id:1,windowId:2,url:'https://accounts.example.org',status:'complete'}])
+  await new Promise(setImmediate)
+  assert.equal(queries, 2)
+  assert.equal(get('fill').hidden, true)
+  assert.equal(get('fill').onclick, null)
+})

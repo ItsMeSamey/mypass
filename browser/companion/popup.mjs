@@ -94,19 +94,34 @@ window.addEventListener('pagehide', () => { ++copyRevision; ++noticeRevision; pa
 reset()
 
 
+let fillRevision = 0
+let fillNotice = -1
+let originalTab
+let updatedDuringOpen = false
 async function prepareFill() {
-  const [tab] = await chrome.tabs.query({currentWindow:true,active:true})
-  const origin = site(tab?.url)
-  if (!origin || tab.incognito || tab.status !== 'complete') return
+  const revision = ++fillRevision
+  if (fillNotice === noticeRevision) beginNotice()
   const button = el('fill')
+  button.hidden = true
+  button.onclick = null
+  const [tab] = await chrome.tabs.query({currentWindow:true,active:true})
+  if (revision !== fillRevision || !Number.isInteger(tab?.id) || tab.id < 0) return
+  if (originalTab === undefined) {
+    originalTab = tab.id
+    if (updatedDuringOpen) return prepareFill()
+  }
+  const origin = site(tab.url)
+  if (tab.id !== originalTab || !origin || tab.incognito || tab.discarded ||
+      tab.pendingUrl || tab.status !== 'complete') return
   el('site').textContent = origin.slice(8)
   button.hidden = false
   button.onclick = async event => {
-    if (!event.isTrusted || !document.hasFocus() || !navigator.userActivation.isActive ||
+    if (revision !== fillRevision || button.disabled || !event.isTrusted || !document.hasFocus() || !navigator.userActivation.isActive ||
         !chrome.extension.getViews({type:'popup'}).includes(window)) return
     button.disabled = true
     button.ariaBusy = 'true'
     const report = beginNotice('Confirm in MyPass.')
+    fillNotice = noticeRevision
     try {
       const ok = await chrome.runtime.sendMessage({action:'fill',origin,tabId:tab.id,windowId:tab.windowId})
       report(ok === true ? 'Login filled.' : 'Check the login form and approve in MyPass.')
@@ -118,6 +133,16 @@ async function prepareFill() {
     }
   }
 }
+// A popup opened during navigation otherwise loses Fill until it is reopened.
+// Only a fresh query may enable the action. The worker checks the document again.
+chrome.tabs?.onUpdated?.addListener((id, change) => {
+  if (!('status' in change || 'url' in change || 'discarded' in change || 'pendingUrl' in change)) return
+  if (originalTab === undefined) {
+    updatedDuringOpen = true
+    return
+  }
+  if (id === originalTab) prepareFill().catch(() => {})
+})
 prepareFill().catch(() => {})
 
 const passkeyButton=el('passkeys')

@@ -8,7 +8,7 @@ internal enum class SearchBy(val label: String) { ALL("All"), SITE("Site"), DOMA
 
 internal fun foldSearch(value: String) = value.uppercase(Locale.ROOT).lowercase(Locale.ROOT)
 
-private fun parseSite(raw: String): HttpUrl? {
+internal fun parseSite(raw: String): HttpUrl? {
     val value = raw.trim()
     if (value.isEmpty()) return null
     return (if ("://" in value) value else "https://$value")

@@ -35,7 +35,7 @@ android {
         // build-native.sh produces the MyPass core for ARM64 only.
         ndk { abiFilters.add("arm64-v8a") }
         targetSdk = 37
-        versionCode = 28
+        versionCode = 29
         versionName = '0.1.0'
     }
     // Reuse the one authoritative Java JNI declaration, not a copied V1 API.

@@ -27,12 +27,18 @@ with sync_playwright() as pw:
               scripting:{getRegisteredContentScripts:async()=>['isolated','main'].map(name=>({
                 id:'mypass-passkey-'+name, js:['passkeys-'+name+'.js'],world:name.toUpperCase(),
                 matches:['https://*/*'],runAt:'document_start'}))},
-              tabs:{query:async()=>[{url:innerWidth===320?'https://accounts.example.org':'about:blank',
-                status:'complete'}]}
+              tabs:{
+                onUpdated:{addListener:listener=>window.updateTab=listener},
+                query:async()=>[{id:1,url:innerWidth===320?'https://accounts.example.org':'about:blank',
+                  status:window.loaded?'complete':'loading'}]}
             }
         """)
         page.goto("https://popup.test/popup.html")
         page.wait_for_function("document.querySelector('#passkeyState').textContent==='On'", timeout=3000)
+        assert not page.locator("#fill").is_visible()
+        page.evaluate("window.loaded=true; window.updateTab(1,{status:'complete'})")
+        if site:
+            page.locator("#fill").wait_for(state="visible", timeout=3000)
         assert page.locator("#fill").is_visible() == site
         assert not page.locator("#preferences").is_visible()
         assert page.locator("#password").get_attribute("type") == "password"
@@ -54,6 +60,8 @@ with sync_playwright() as pw:
         if site:
             page.evaluate("document.getElementById('site').textContent='x'.repeat(63)+'.example.org'")
             assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+            page.evaluate("window.loaded=false; window.updateTab(1,{status:'loading'})")
+            assert not page.locator("#fill").is_visible()
         page.close()
     browser.close()
     print("PASS popup light/dark, narrow width, hidden fill, reveal, reset, options and long domain")

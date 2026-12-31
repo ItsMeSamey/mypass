@@ -18,9 +18,8 @@ namespace mp::site_icons {
 constexpr int Limit=128*1024, Count=512, Parallel=4, Pending=64;
 constexpr qint64 Week=7LL*24*60*60*1000;
 
-inline QString singleHostname(const QString &origin) {
+inline QString singleHostname(const QString &origin,const QUrl &url) {
   if(origin.size()>2048 || origin.contains('\\'))return {};
-  const QUrl url(origin.contains("://")?origin:"https://"+origin,QUrl::StrictMode);
   auto host=url.host(QUrl::EncodeUnicode).toLower();
   if(host.endsWith('.'))host.chop(1);
   static const QRegularExpression dns(R"(^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$)");
@@ -33,8 +32,13 @@ inline QString singleHostname(const QString &origin) {
 }
 inline QString hostname(const QString &origins) {
   for (const auto &origin:origins.split(QLatin1Char('\n'),Qt::SkipEmptyParts)) {
-    const auto host=singleHostname(origin.trimmed());
-    if(!host.isEmpty())return host;
+    const auto raw=origin.trimmed();
+    if(raw.isEmpty())continue;
+    const QUrl url(raw.contains("://") ? raw : "https://"+raw,QUrl::StrictMode);
+    if(!url.isValid() || !url.userInfo().isEmpty() || url.host().isEmpty() ||
+       (url.scheme()!="https" && url.scheme()!="http"))continue;
+    // An ineligible primary label keeps its own fallback, never another site's icon.
+    return singleHostname(raw,url);
   }
   return {};
 }

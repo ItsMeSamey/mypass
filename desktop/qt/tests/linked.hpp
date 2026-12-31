@@ -1055,6 +1055,11 @@ inline bool siteIconTest(const QString &root) {
   CHECK(redirect(origin,"/static/icon.png").host()=="example.com");
   CHECK(hostname("android://invalid\nhttps://example.com/private?q=no")=="example.com");
   CHECK(hostname("http://example.com")=="example.com");
+  for (const auto *primary:{"localhost","https://private.test","https://example.org:8443"}) {
+    const auto origins=QString::fromLatin1(primary)+"\nhttps://example.com/";
+    CHECK(loginDisplay(origins,{})!="example.com");
+    CHECK(hostname(origins).isEmpty());
+  }
   CHECK(declared(origin,"<link href='/static/icon.png' rel='shortcut icon'>").path()=="/static/icon.png");
   CHECK(declared(origin,"<link href='https://unrelated.org/icon.png' rel='icon'>").isEmpty());
   CHECK(declared(origin,"<link href='/static/icon.png?secret' rel='icon'>").isEmpty());
