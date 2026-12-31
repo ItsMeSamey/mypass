@@ -45,9 +45,13 @@ internal object Favicon {
     private val reserved = setOf("localhost","internal","local","localdomain","lan","home","arpa",
         "test","invalid","example","onion","corp","private","intranet","alt","i2p")
     private val main = Handler(Looper.getMainLooper())
-    private val disk = Executors.newFixedThreadPool(2) as ThreadPoolExecutor
+    private fun pool(size: Int) = (Executors.newFixedThreadPool(size) as ThreadPoolExecutor).apply {
+        setKeepAliveTime(30,TimeUnit.SECONDS)
+        allowCoreThreadTimeOut(true)
+    }
+    private val disk = pool(2)
     internal const val PARALLEL = 4
-    internal val downloads = Executors.newFixedThreadPool(PARALLEL) as ThreadPoolExecutor
+    internal val downloads = pool(PARALLEL)
     private val prunePending = AtomicBoolean()
     private var paused = false
     internal data class Entry(val bitmap: Bitmap?, val expires: Long)
@@ -64,8 +68,13 @@ internal object Favicon {
         fun cancel() {
             synchronized(this) { stopped.set(true) }
             call.getAndSet(null)?.cancel()
-            diskWork?.cancel(false)
-            networkWork?.cancel(false)
+            // Drop just this row's queued work. A full purge on each detach
+            // walks both queues repeatedly during rapid scroll or retirement.
+            fun remove(pool: ThreadPoolExecutor, task: Future<*>?) {
+                if (task != null && task.cancel(false) && task is Runnable) pool.remove(task)
+            }
+            remove(disk,diskWork)
+            remove(downloads,networkWork)
         }
         fun commit(active: () -> Boolean, publish: () -> Boolean): Boolean = synchronized(this) {
             !stopped.get() && active() && publish()
@@ -131,16 +140,12 @@ internal object Favicon {
         if (job.targets.isEmpty()) {
             waiting.remove(target.host)
             job.cancel()
-            disk.purge()
-            downloads.purge()
         }
     }
     fun pause() {
         paused = true
         waiting.values.forEach(Job::cancel)
         waiting.clear()
-        disk.purge()
-        downloads.purge()
         targets.forEach(Target::removeObserver)
     }
     fun resume() {

@@ -134,6 +134,90 @@ class NativeFillTest {
         assertNull(GrantSlot.claim(expired.token))
     }
 
+    @Test fun onlyLatestWaitingFormBuildsAFrameworkDataset() {
+        val main = android.os.Looper.getMainLooper()
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val built = java.util.concurrent.CountDownLatch(1)
+        val calls = java.util.concurrent.ConcurrentLinkedQueue<Int>()
+        val results = mutableMapOf<Int,android.service.autofill.FillResponse?>()
+        var grant: FillGrant? = null
+        FillDispatcher().use { dispatcher ->
+            fun request(index: Int) = dispatcher.submit(CancellationSignal(),{ ticket ->
+                calls.add(index)
+                if (index == 1) {
+                    started.countDown()
+                    release.await(5,java.util.concurrent.TimeUnit.SECONDS)
+                }
+                check(android.os.Looper.myLooper() !== main)
+                context.authenticatedOffer(ticket,app,Form(username,password)).also {
+                    if (index == 3) {
+                        grant = it?.grant
+                        built.countDown()
+                    }
+                }
+            },{ response ->
+                assertSame(main,android.os.Looper.myLooper())
+                assertFalse(results.containsKey(index))
+                results[index] = response
+            })
+            request(1)
+            assertTrue(started.await(5,java.util.concurrent.TimeUnit.SECONDS))
+            request(2)
+            request(3)
+            release.countDown()
+            assertTrue(built.await(5,java.util.concurrent.TimeUnit.SECONDS))
+            repeat(100) {
+                shadowOf(main).idle()
+                if (results.size < 3) Thread.sleep(5)
+            }
+            assertEquals(listOf(1,3),calls.toList())
+            assertEquals(setOf(1,2,3),results.keys)
+            assertNull(results[1])
+            assertNull(results[2])
+            // Inspect the simulated framework's received response only in Robolectric.
+            fun Any.read(name: String) = javaClass.getMethod(name).invoke(this)
+            val dataset = checkNotNull((checkNotNull(results[3]).read("getDatasets") as List<*>).single())
+            assertNotNull(dataset.read("getAuthentication"))
+            assertEquals(listOf(username,password),dataset.read("getFieldIds"))
+            assertEquals(listOf(null,null),dataset.read("getFieldValues"))
+        }
+        val published = checkNotNull(grant)
+        assertSame(published,GrantSlot.claim(published.token))
+        GrantSlot.discard(published)
+    }
+
+    @Test fun cancellationOrCloseBeforeMainDeliveryRetiresTheBuiltSender() {
+        for (close in listOf(false,true)) {
+            val built = java.util.concurrent.CountDownLatch(1)
+            val signal = CancellationSignal()
+            lateinit var owned: OwnedFillSender
+            FillDispatcher().use { dispatcher ->
+                dispatcher.submit(signal,{ ticket ->
+                    val grant = FillGrant(app,Form(username,password),ticket)
+                    owned = grant.sender(context)
+                    val label = android.widget.RemoteViews(context.packageName,android.R.layout.simple_list_item_1)
+                    @Suppress("DEPRECATION")
+                    val dataset = android.service.autofill.Dataset.Builder(label)
+                        .setValue(username,null).setValue(password,null)
+                        .setAuthentication(owned.sender.intentSender).build()
+                    val response = android.service.autofill.FillResponse.Builder().addDataset(dataset).build()
+                    check(GrantSlot.publish(ticket,owned))
+                    built.countDown()
+                    IssuedFill(grant,response)
+                },{ fail("Obsolete response delivered") })
+                assertTrue(built.await(5,java.util.concurrent.TimeUnit.SECONDS))
+                if (close) dispatcher.close() else signal.cancel()
+                repeat(100) {
+                    shadowOf(android.os.Looper.getMainLooper()).idle()
+                    if (!canceled(owned)) Thread.sleep(5)
+                }
+                assertTrue(canceled(owned))
+                assertNull(GrantSlot.claim(owned.grant.token))
+            }
+        }
+    }
+
     @Test fun preCanceledActualOfferDoesNotReplaceClaimedOriginal() {
         val original = prepared()
         assertTrue(GrantSlot.publish(original.grant.attempt,original))
@@ -145,7 +229,9 @@ class NativeFillTest {
             android.view.inputmethod.InlineSuggestionsRequest::class.java, android.content.IntentSender::class.java
         ).newInstance(37,emptyList<android.service.autofill.FillContext>(),emptyList<String>(),
             android.os.Bundle(),0,null,null)
-        assertNull(context.offerFill(request,preCanceled))
+        FillDispatcher().use { dispatcher ->
+            dispatcher.submit(preCanceled,{ context.prepareFill(request,it) },{ fail() })
+        }
         assertNull(GrantSlot.begin(preCanceled))
         assertTrue(GrantSlot.active(original.grant)); assertFalse(canceled(original))
         GrantSlot.discard(original.grant)

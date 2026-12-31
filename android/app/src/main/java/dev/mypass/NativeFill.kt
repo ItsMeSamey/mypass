@@ -148,6 +148,7 @@ internal object GrantSlot {
         cancel(displaced) // Android call outside the ownership monitor.
         return ticket
     }
+    @Synchronized fun pending(ticket: FillAttempt) = pending === ticket && !ticket.signal.isCanceled
     @Synchronized fun abandon(ticket: FillAttempt) {
         if (pending === ticket) pending = null
     }
@@ -210,17 +211,21 @@ internal object GrantSlot {
 internal fun Context.selectedForFill() =
     getSystemService(AutofillManager::class.java)?.hasEnabledAutofillServices() == true
 
+internal fun Context.prepareFill(request: FillRequest, ticket: FillAttempt): IssuedFill? {
+    if (!GrantSlot.pending(ticket) || request.flags and FillRequest.FLAG_COMPATIBILITY_MODE_REQUEST != 0 ||
+        !selectedForFill() || !LoginSession(this).exists()) return null
+    val structure = request.fillContexts.singleOrNull()?.structure ?: return null
+    if (!GrantSlot.pending(ticket)) return null
+    val app = resolveNative(structure.activityComponent) ?: return null
+    return authenticatedOffer(ticket,app,form(structure))
+}
+
 @Suppress("DEPRECATION")
-internal fun Context.offerFill(request: FillRequest, signal: CancellationSignal): IssuedFill? {
-    val ticket = GrantSlot.begin(signal) ?: return null
+internal fun Context.authenticatedOffer(ticket: FillAttempt, app: AppIdentity, form: Form): IssuedFill? {
+    if (!GrantSlot.pending(ticket)) return null
     var sender: OwnedFillSender? = null
     var published = false
     try {
-        if (signal.isCanceled || !selectedForFill() || !LoginSession(this).exists() ||
-            request.flags and FillRequest.FLAG_COMPATIBILITY_MODE_REQUEST != 0) return null
-        val structure = request.fillContexts.singleOrNull()?.structure ?: return null
-        val app = resolveNative(structure.activityComponent) ?: return null
-        val form = form(structure)
         val grant = FillGrant(app,form,ticket)
         val auth = grant.sender(this)
         sender = auth

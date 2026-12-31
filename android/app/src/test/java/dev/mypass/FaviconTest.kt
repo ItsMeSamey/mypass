@@ -32,6 +32,18 @@ class FaviconTest {
                 }
             }
             assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val pool = Favicon.downloads
+            assertTrue(pool.allowsCoreThreadTimeOut())
+            val canceled = Favicon.Job("queued.example.org")
+            val stale = pool.submit { fail("Cancelled work ran") }
+            canceled.networkWork = stale
+            val live = pool.submit {}
+            assertTrue(pool.queue.any { it === stale })
+            canceled.cancel()
+            assertTrue(stale.isCancelled)
+            assertFalse(pool.queue.any { it === stale })
+            assertTrue(pool.queue.any { it === live })
+            assertFalse(live.isCancelled)
         } finally { release.countDown() }
     }
 

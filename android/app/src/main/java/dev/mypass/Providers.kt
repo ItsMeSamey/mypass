@@ -6,6 +6,12 @@ import android.credentials.CreateCredentialException
 import android.credentials.GetCredentialException
 import android.os.CancellationSignal
 import android.os.OutcomeReceiver
+import android.os.Handler
+import android.os.Looper
+import android.service.autofill.FillResponse
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import android.service.autofill.AutofillService
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
@@ -33,10 +39,68 @@ private fun RequestGate.respond(signal: CancellationSignal?, reject: () -> Unit)
     }
 }
 
+// The service looper orders admissions and callbacks. Keep only one waiting
+// form behind an in-flight framework read, and retire idle worker threads.
+internal class FillDispatcher : AutoCloseable {
+    private val main = Handler(Looper.getMainLooper())
+    private val worker = ThreadPoolExecutor(0,1,15,TimeUnit.SECONDS,LinkedBlockingQueue())
+    private var latest: Work? = null
+    private var closed = false
+
+    private inner class Work(
+        val ticket: FillAttempt,
+        val prepare: (FillAttempt) -> IssuedFill?,
+        val deliver: (FillResponse?) -> Unit
+    ) : Runnable {
+        override fun run() {
+            val offer = try {
+                if (GrantSlot.pending(ticket)) runCatching { prepare(ticket) }.getOrNull() else null
+            } finally { GrantSlot.abandon(ticket) }
+            main.post { complete(offer) }
+        }
+
+        fun complete(offer: IssuedFill?) {
+            val current = latest === this
+            if (current) latest = null
+            val response = offer?.takeIf { current && GrantSlot.offered(it.grant) }?.response
+            var sent = false
+            try {
+                if (!closed && !ticket.signal.isCanceled) {
+                    deliver(response)
+                    sent = response != null
+                }
+            } finally {
+                if (!sent) offer?.let { GrantSlot.discard(it.grant) }
+            }
+        }
+    }
+
+    fun submit(signal: CancellationSignal, prepare: (FillAttempt) -> IssuedFill?, deliver: (FillResponse?) -> Unit) {
+        check(Looper.myLooper() == main.looper)
+        if (closed) return
+        val ticket = GrantSlot.begin(signal) ?: return
+        val previous = latest
+        val next = Work(ticket,prepare,deliver)
+        latest = next
+        if (previous != null && worker.remove(previous)) main.post { previous.complete(null) }
+        worker.execute(next)
+    }
+
+    override fun close() {
+        check(Looper.myLooper() == main.looper)
+        closed = true
+        latest?.let { GrantSlot.abandon(it.ticket) }
+        latest = null
+        worker.shutdownNow()
+    }
+}
+
 @TargetApi(26)
 class MyPassAutofillService : AutofillService() {
     private val requests = RequestGate(now = android.os.SystemClock::elapsedRealtime)
+    private val fills = FillDispatcher()
     override fun onDestroy() {
+        fills.close()
         requests.close()
         super.onDestroy()
     }
@@ -46,19 +110,7 @@ class MyPassAutofillService : AutofillService() {
         cancellationSignal: CancellationSignal,
         callback: FillCallback
     ) {
-        requests.respond(cancellationSignal) {
-            val offer = runCatching { offerFill(request,cancellationSignal) }.getOrNull()
-            val response = offer?.takeIf { GrantSlot.offered(it.grant) }?.response
-            if (cancellationSignal.isCanceled) offer?.let { GrantSlot.discard(it.grant) }
-            else {
-                if (response == null) offer?.let { GrantSlot.discard(it.grant) }
-                try { callback.onSuccess(response) }
-                catch (failure: Exception) {
-                    offer?.let { GrantSlot.discard(it.grant) }
-                    throw failure
-                }
-            }
-        }
+        fills.submit(cancellationSignal, { prepareFill(request,it) }, callback::onSuccess)
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {

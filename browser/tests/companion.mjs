@@ -229,3 +229,22 @@ test('desktop launch stops waiting without sending a duplicate request', async t
   assert.match(await pending, /slow/)
   assert.equal(calls, 1)
 })
+
+test('native send failure retires its approval deadline and disconnects once',async t=>{
+  const f=fixture()
+  const deadline={}
+  const schedule=t.mock.method(globalThis,'setTimeout',()=>deadline)
+  const clear=t.mock.method(globalThis,'clearTimeout',()=>{})
+  const disconnect=t.mock.fn()
+  const connect=f.api.runtime.connectNative
+  f.api.runtime.connectNative=host=>({
+    ...connect(host),disconnect,
+    postMessage(){throw Error('closed')}
+  })
+  await assert.rejects(fill(f.api,target),/closed/)
+  assert.equal(f.calls.length,1)
+  assert.equal(disconnect.mock.callCount(),1)
+  assert.equal(schedule.mock.callCount(),1)
+  assert.equal(clear.mock.callCount(),1)
+  assert.equal(clear.mock.calls[0].arguments[0],deadline)
+})

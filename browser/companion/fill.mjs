@@ -58,16 +58,19 @@ export function login(url, credentials, bounds = null) {
 
 function approve(api, query) {
   const port = api.runtime.connectNative('dev.itsmesamey.mypass')
+  let timer
   return new Promise(resolve => {
-    const timer = setTimeout(() => resolve(false), 76000)
-    port.onMessage.addListener(result => { clearTimeout(timer); resolve(result) })
+    timer = setTimeout(() => resolve(false), 76000)
+    port.onMessage.addListener(resolve)
     port.onDisconnect.addListener(() => {
       void api.runtime.lastError
-      clearTimeout(timer)
       resolve(false)
     })
     port.postMessage(query)
-  }).finally(() => port.disconnect())
+  }).finally(() => {
+    clearTimeout(timer)
+    port.disconnect()
+  })
 }
 
 // Both clocks matter: monotonic elapsed bounds scheduling delays while wall
