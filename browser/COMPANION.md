@@ -14,9 +14,9 @@ The Linux package installs the files and native host manifests. Enable the exten
 ## Using the companion
 
 - On a sign-in page, click **Fill login** beside the site name. Check the exact HTTPS site in desktop MyPass. Unlock, select a matching login and approve. Return to the same tab within ten seconds. Submit the form yourself.
-- Enable **Create and use passkeys**, grant access to HTTPS sites and reload open sign-in pages. Check the site and account in desktop MyPass before approving with your vault password. MyPass can register a new ES256 passkey or sign in with an existing one. The website finishes enrollment, so wait for its confirmation.
+- Enable **Passkeys**, grant access to HTTPS sites and reload open sign-in pages. Check the site and account in desktop MyPass before approving with your vault password. MyPass can register a new ES256 passkey or sign in with an existing one. The website finishes enrollment, so wait for its confirmation.
 - New passkeys are discoverable. MyPass reports this when a site requests the `credProps` extension at registration. The browser handles other extensions, conditional UI, cross-frame requests, cross-platform security keys and requests for identifying attestation. MyPass requires an active top-level HTTPS page and a user interaction. A canceled desktop request stops the operation.
-- **Open vault** launches MyPass. The generator uses Web Crypto in the popup. It keeps no history. Copying puts the generated value on the system clipboard, which may retain it.
+- **Open vault** launches MyPass. The generator uses Web Crypto in the popup. Select the character count to change the length or character types. It keeps no history. Copying puts the generated value on the system clipboard, which may retain it.
 - Only fill sites you trust. The site and its scripts can read filled fields and may respond to input events.
 
 ## Package

@@ -124,7 +124,7 @@ test('late launch and copy errors cannot overwrite a newer fill prompt', async (
   launch.resolve(false)
   copy.reject(Error())
   await Promise.all(pending)
-  assert.equal(get('footer').textContent, 'Confirm the site and login in MyPass.')
+  assert.equal(get('footer').textContent, 'Confirm in MyPass.')
   assert.equal(get('open').disabled, false)
   assert.equal(get('fill').disabled, true)
   fill.resolve(true)
@@ -152,4 +152,21 @@ test('only the newest copy can confirm, even for the same generated value', asyn
   await older
   assert.notEqual(copy.ariaLabel, 'Copied')
   assert.match(get('footer').textContent, /Copy blocked/)
+})
+
+test('two registrations in the wrong script worlds never report ready', async () => {
+  const get = setup()
+  chrome.permissions = {contains:async()=>true}
+  const scripts = ['main','isolated'].map(name=>({
+    id:'mypass-passkey-'+name,js:['passkeys-'+name+'.js'],world:'MAIN',
+    runAt:'document_start',matches:['https://*/*']
+  }))
+  chrome.scripting = {getRegisteredContentScripts:async()=>scripts}
+  await import('../companion/popup.mjs?wrongworld')
+  await new Promise(setImmediate)
+  assert.equal(get('passkeyState').textContent,'Incomplete')
+  scripts[1].world='ISOLATED'
+  await import('../companion/popup.mjs?correctworld')
+  await new Promise(setImmediate)
+  assert.equal(get('passkeyState').textContent,'On')
 })

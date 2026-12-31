@@ -1,7 +1,8 @@
 """Chromium page and Rust desktop ABI test with a disposable synthetic vault.
 
-The page and RP exist in memory. A test callback substitutes for the extension
-transport and Qt consent screen. No browser extension or user profile is used.
+The in-memory page runs the production content scripts and worker in one
+realm with fixture ports and a Rust callback in place of browser IPC and Qt
+consent. No extension installation or existing browser profile is used.
 """
 import base64
 import ctypes as c
@@ -44,7 +45,7 @@ class TestVault:
         self.client, session = c.create_string_buffer(16), c.create_string_buffer(16)
         assert self.lib.mypass_local_v2_open(path, c.c_size_t(len(path)), self.client, session) == 0
         self.session = session.raw
-        self.password = os.urandom(32)
+        self.password = os.urandom(32).hex().encode("ascii")
         self.call(1, self.password)
 
     def call(self, op, body):
@@ -101,19 +102,35 @@ class TestVault:
 PAGE = """<!doctype html><button>Continue</button>
 <script src="/passkeys-main.js"></script>
 <script type="module">
-import { requestFromSender, validateResponse } from '/passkey-protocol.mjs'
 const sender = {id:'fixture',frameId:0,tab:{id:1,incognito:false},documentId:'test',
   url:location.href,origin:location.origin}
-window.addEventListener('message', async ({data:{channel,action,...data}})=>{
-  if(action!=='request')return
-  const send=(action,result)=>postMessage({channel,action,request:data.request,result},location.origin)
-  const request=requestFromSender(data,sender,'fixture')
-  send('accepted')
-  try {
-    const result=await validateResponse(await testVault(request),request)
-    send('result',result)
-  }catch(error){send('result',{status:'denied'});window.failure=error.message}
-})
+function event() {
+  const listeners = new Set()
+  return {addListener:f=>listeners.add(f),removeListener:f=>listeners.delete(f),
+    emit:value=>{for(const listener of [...listeners]) listener(value)}}
+}
+const runtime = {id:sender.id,onMessage:event(),onConnect:event()}
+runtime.connect=({name})=>{
+  const outgoing=event(), incoming=event(), disconnected=event()
+  let closed=false
+  const disconnect=()=>{if(!closed){closed=true;disconnected.emit()}}
+  runtime.onConnect.emit({name,sender,onMessage:outgoing,onDisconnect:disconnected,
+    postMessage:m=>incoming.emit(m),disconnect})
+  return {onMessage:incoming,onDisconnect:disconnected,postMessage:m=>outgoing.emit(m),disconnect}
+}
+runtime.connectNative=name=>{
+  if(name!=='dev.itsmesamey.mypass')throw Error('Unexpected host')
+  const onMessage=event(),onDisconnect=event()
+  return {onMessage,onDisconnect,disconnect(){},async postMessage(request){
+    try { onMessage.emit(await testVault(request)) }
+    catch { window.failure='Desktop operation failed' }
+    finally { onDisconnect.emit() }
+  }}
+}
+window.chrome.runtime=runtime
+window.chrome.permissions={onRemoved:event(),contains:async()=>true}
+await import('/worker.mjs')
+await import('/passkeys-isolated.js')
 document.querySelector('button').onclick=async()=>{
   try {
     const c=new Uint8Array(32).fill(window.step)
@@ -139,7 +156,7 @@ def exercise(vault, browser):
     page = browser.new_page()
     page.expose_function("testVault", vault.reply)
     resources = {ORIGIN + "/": ("text/html", PAGE)}
-    for name in ("passkeys-main.js", "passkey-protocol.mjs"):
+    for name in ("passkeys-main.js", "passkeys-isolated.js", "worker.mjs", "fill.mjs", "passkey-protocol.mjs"):
         resources[ORIGIN + "/" + name] = ("text/javascript", (SCRIPTS / name).read_text())
 
     def route(r):
@@ -151,6 +168,7 @@ def exercise(vault, browser):
 
     page.route("**/*", route)
     page.goto(ORIGIN)
+    page.wait_for_function("!!document.querySelector('button').onclick", timeout=5000)
     for step in (1, 2, 3):
         page.evaluate("n=>{window.reply=null;window.step=n}", step)
         page.get_by_role("button").click()

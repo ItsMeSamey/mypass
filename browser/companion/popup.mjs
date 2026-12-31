@@ -42,6 +42,7 @@ function reset() {
   clearFeedback(el('copy'))
   reveal(false)
   el('count').value = size.value
+  el('lengthLabel').textContent = size.value + ' characters'
   password.value = generate(size.valueAsNumber, types.map(input => input.checked), el('simple').checked)
   beginNotice()
 }
@@ -55,6 +56,11 @@ document.querySelector('main').oninput = event => {
 }
 el('show').onclick = () => reveal(password.type === 'password')
 el('again').onclick = reset
+el('options').onclick = () => {
+  const panel = el('preferences')
+  panel.hidden = !panel.hidden
+  el('options').setAttribute('aria-expanded', String(!panel.hidden))
+}
 el('copy').onclick = async event => {
   if (!event.isTrusted || !password.value) return
   clearFeedback(el('copy'))
@@ -100,10 +106,10 @@ async function prepareFill() {
         !chrome.extension.getViews({type:'popup'}).includes(window)) return
     button.disabled = true
     button.ariaBusy = 'true'
-    const report = beginNotice('Confirm the site and login in MyPass.')
+    const report = beginNotice('Confirm in MyPass.')
     try {
       const ok = await chrome.runtime.sendMessage({action:'fill',origin,tabId:tab.id,windowId:tab.windowId})
-      report(ok === true ? 'Login filled.' : 'No fill. Check the sign-in form and desktop approval.')
+      report(ok === true ? 'Login filled.' : 'Check the login form and approve in MyPass.')
     } catch {
       report('Could not reach MyPass.')
     } finally {
@@ -138,7 +144,12 @@ async function refreshPasskeys() {
       : []
     // A leftover grant still needs an off switch even if registration failed.
     passkeyButton.setAttribute('aria-pressed', String(granted))
-    el('passkeyState').textContent = !granted ? 'Off' : scripts.length === scriptIds.ids.length ? 'On' : 'Incomplete'
+    const ready = passkeyScripts.every(expected => scripts.some(script =>
+      script.id === expected.id && script.world === expected.world &&
+      script.runAt === expected.runAt && script.js?.length === 1 && script.js[0] === expected.js[0] &&
+      script.matches?.length === 1 && script.matches[0] === expected.matches[0] &&
+      !script.allFrames && script.persistAcrossSessions !== false))
+    el('passkeyState').textContent = !granted ? 'Off' : ready ? 'On' : 'Incomplete'
     pendingAccess(false)
   } catch {
     passkeyButton.ariaBusy = 'false'
@@ -165,7 +176,7 @@ passkeyButton.onclick = async event => {
         throw error
       }
     }
-    report('Reload open sites to apply the change.')
+    report('Reload open tabs to apply.')
   } catch {
     report('Could not change passkey access.')
   } finally {

@@ -1,57 +1,72 @@
 :root {
-  color-scheme: light dark;
-  --paper: Canvas;
-  --ink: CanvasText;
-  --panel: color-mix(in srgb, CanvasText 5%, Canvas);
-  --line: color-mix(in srgb, CanvasText 14%, Canvas);
-  --muted: color-mix(in srgb, CanvasText 70%, Canvas);
-  font: 14px/1.4 system-ui, sans-serif;
-  accent-color: var(--ink);
+  color-scheme:light dark;
+  --bg:#f4f5f7; --panel:#fff; --ink:#202329; --secondary:#555e6c;
+  --line:#e0e3e9; --field:#f2f4f8; --accent:#235da0; --on:#fff; --book:#97c4ed;
+  font:14px/1.4 system-ui,sans-serif;
+  accent-color:var(--accent);
 }
-* { box-sizing: border-box }
-body { margin: 0; width: 368px; color: var(--ink); background: var(--paper) }
-header, button, section, label, footer { display: flex; gap: 10px; align-items: center }
-header { background: var(--panel); padding: 6px 12px; font-size: 18px; font-weight: 650; letter-spacing: -.03em }
-button, input { font: inherit; color: inherit; border: none; background: transparent; padding: 0; margin: 0 }
-button { border-radius: 12px; min-width: 36px; min-height: 36px; justify-content: center; cursor: pointer; font-weight: 550 }
-button:hover { background: var(--line) }
-button:focus-visible, input:focus-visible { outline: 2px solid Highlight; outline-offset: 1px }
-button:disabled { opacity: .5; cursor: wait }
-svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linejoin: round; stroke-linecap: round }
-#open { margin-left: auto; padding: 0 6px; font-size: 13px; gap: 6px }
-main { padding: 10px 12px 8px }
-h1 { margin: 0 0 6px; font-size: 21px; font-weight: 620; letter-spacing: -.035em }
-.secret { border-radius: 14px; background: var(--panel); padding: 4px 4px 4px 12px; gap: 2px }
-#password { min-width: 0; flex: 1; font: 15px/2 ui-monospace, monospace; user-select: all }
-#password[type=password] { font-size: 13px }
-#password[type=password] + button #slash { display: none }
-#copy { color: var(--paper); background: var(--ink); width: 100%; margin-top: 8px; min-height: 40px }
-#copy:hover { opacity: .84 }
-.length { margin: 10px 0; gap: 12px; min-height: 32px }
-#size { flex: 1; cursor: pointer }
-output { font-weight: 650; font-variant-numeric: tabular-nums; text-align: right; min-width: 2em }
-fieldset { margin: 0; padding: 0; border: none }
-legend { padding: 0 0 8px; font-weight: 600 }
-fieldset label, .avoid { padding: 9px 12px; cursor: pointer; background: var(--panel) }
-fieldset label + label { border-top: 1px solid var(--line) }
-fieldset label:hover, .avoid:hover { background: var(--line) }
-input[type=checkbox] { width: 16px; height: 16px; cursor: pointer }
-code { margin-left: auto; color: var(--muted) }
-fieldset label:first-of-type { border-radius: 12px 12px 0 0 }
-fieldset label:last-of-type { border-radius: 0 0 12px 12px }
-.avoid { border-radius: 12px; margin-top: 8px }
-footer { font-size: 12px; color: var(--muted); padding: 2px 12px 8px }
-footer:empty { display: none }
-button.done svg path { d: path("M4 12l5 5L20 6") }
-@media (prefers-reduced-motion: no-preference) {
-  button[aria-busy=true] svg { animation: pulse .6s infinite alternate }
-  @keyframes pulse { to { opacity: .2 } }
+@media(prefers-color-scheme:dark) {
+  :root {
+    --bg:#191b1e; --panel:#23262a; --ink:#f5f6fa; --secondary:#c1c6d0;
+    --line:#383c42; --field:#181a1d; --accent:#b2cbff; --on:#112e57; --book:#a9c6f9;
+  }
 }
-#fill { background: var(--panel); width: 100%; padding: 6px 12px; margin-bottom: 8px }
-#fill:hover { background: var(--line) }
-#fill[hidden] { display: none }
-#site { flex: 1; font-weight: 450; text-align: left; overflow-wrap: anywhere }
-#passkeys { width: 100%; justify-content: space-between; padding: 6px 12px; margin-bottom: 8px; background: var(--panel) }
-#passkeys:hover { background: var(--line) }
-#passkeyState { color: var(--muted); font-weight: 500 }
-#passkeys[aria-pressed=true] #passkeyState { color: var(--ink); font-weight: 650 }
+* { box-sizing:border-box }
+body { margin:0; width:368px; max-width:100vw; padding:14px; color:var(--ink); background:var(--bg) }
+header,button,section,label,.actions { display:flex; align-items:center; gap:10px }
+[hidden],footer:empty { display:none }
+header { padding:0 3px 12px; font-size:19px; font-weight:650; letter-spacing:-.025em }
+button,input { font:inherit; color:inherit; border:0; margin:0; padding:0; background:none }
+button { min-height:38px; min-width:38px; justify-content:center; font-weight:550; cursor:pointer; border-radius:12px }
+button:disabled { opacity:.6; cursor:wait }
+button:focus-visible,input:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
+button:hover,label:has(input):hover { background:var(--field) }
+svg { flex:none; width:19px; height:19px; fill:none; stroke:currentColor; stroke-linejoin:round; stroke-linecap:round; stroke-width:1.8 }
+.brand { width:32px; height:32px; stroke:none; color:var(--book) }
+.brand path { stroke:#254d7b; stroke-width:2.7; stroke-linecap:butt }
+.brand circle { fill:#254d7b }
+#open { margin-left:auto; color:var(--accent); gap:5px; font-size:13px; padding:0 6px }
+#open svg { width:16px }
+#fill,#passkeys,.generator { background:var(--panel); width:100%; border-radius:17px }
+#fill,#passkeys { justify-content:flex-start; min-height:50px; padding:10px 15px; gap:12px }
+#fill:not([hidden]) { border-radius:17px 17px 0 0; border-bottom:1px solid var(--line) }
+#fill:not([hidden]) + #passkeys { border-radius:0 0 17px 17px }
+#fill:hover,#passkeys:hover { background:color-mix(in srgb,var(--ink) 6%,var(--panel)) }
+#fill svg,#passkeys svg { color:var(--secondary); width:21px; height:21px }
+#site { flex:1; text-align:left; overflow-wrap:anywhere; unicode-bidi:isolate }
+#fill strong { color:var(--accent); white-space:nowrap; font-size:13px; font-weight:600 }
+#passkeyState { margin-left:auto; color:var(--secondary); font-size:13px; font-weight:450; display:flex; align-items:center; gap:9px }
+#passkeyState::after { content:""; width:36px; height:22px; border-radius:20px; background:radial-gradient(circle at 11px 50%,white 7.5px,transparent 8px),#757b86 }
+#passkeys[aria-pressed=true] #passkeyState::after { background:radial-gradient(circle at 25px 50%,var(--on) 7.5px,transparent 8px),var(--accent) }
+.generator { margin-top:10px; padding:14px }
+h1 { margin:0 0 12px; font-size:15px; font-weight:600; letter-spacing:-.015em }
+.secret { border-radius:12px; background:var(--field); padding:4px 4px 4px 12px; gap:0 }
+.secret button:hover { background:var(--line) }
+#password { min-width:0; flex:1; font:15px/2 ui-monospace,monospace; user-select:all }
+#password[type=password] { font-size:13px }
+#password[type=password] + button #slash { display:none }
+.actions { justify-content:space-between; margin-top:12px }
+#options { color:var(--secondary); font-size:13px; padding:0 6px; gap:8px }
+#options[aria-expanded=true] { color:var(--accent) }
+#copy { background:var(--accent); color:var(--on); border-radius:20px; padding:0 20px; gap:7px }
+#copy:hover { filter:brightness(.92) }
+button.done svg path { d:path("M4 12l5 5L20 6") }
+#preferences { border-top:1px solid var(--line); margin-top:12px; padding-top:8px }
+.length { min-height:36px; gap:12px }
+#size { flex:1; min-width:0; cursor:pointer }
+output { font-variant-numeric:tabular-nums; font-weight:600 }
+fieldset { border:none; margin:0; padding:0; min-width:0; display:grid; grid-template-columns:1fr 1fr }
+legend { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden }
+fieldset label,.avoid { min-height:36px; font-size:13px; border-radius:9px; padding:0 4px; cursor:pointer }
+input[type=checkbox] { width:16px; height:16px; cursor:pointer }
+footer { font-size:13px; padding:12px 5px 0; color:var(--secondary); overflow-wrap:anywhere }
+@media(prefers-reduced-motion:no-preference) {
+  button { transition:background-color .14s,transform .12s }
+  button:active { transform:scale(.98) }
+  button[aria-busy=true] svg { animation:pulse .6s infinite alternate }
+  @keyframes pulse { to { opacity:.25 } }
+}
+@media(forced-colors:active) {
+  button { border:1px solid ButtonText }
+  #passkeyState::after { display:none }
+}

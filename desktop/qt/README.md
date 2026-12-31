@@ -51,3 +51,9 @@ ctest --test-dir build/qt --output-on-failure
 Use a private, trusted `TMPDIR` and a working session keyring for linked tests. Set `MYPASS_RENDER_DIR` to a private output directory for synthetic editor screenshots. The Arch recipe requires explicit maintainer approval with `MYPASS_PEER_APPROVED=1` and an offline Rust cache. Tests use synthetic fixtures. They do not certify live sync, credentials or websites.
 
 Authors: ItsMeSamey and Codex.
+
+### Verify local vault discovery after a package update
+
+Run `/usr/bin/mypass registry list >/dev/null` as the desktop user in the same session. This checks the locator without printing the catalog or unlocking a vault. An active socket alone does not prove the locator is reachable.
+
+If the command fails and the user journal for `mypass.socket` reports that the unit has no open socket file descriptors after a configuration change, wait for the on-demand `mypass.service` to be inactive. Run `systemctl --user restart mypass.socket` and repeat the catalog check. Choose **Check for vaults** in an already-open error window. A successful check verifies local discovery only. Do not create a replacement vault to resolve a locator failure.
