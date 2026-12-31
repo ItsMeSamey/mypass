@@ -1,14 +1,14 @@
 # Maintainer: ItsMeSamey
 pkgname=itsmesamey.mypass
 pkgver=0.1.0
-pkgrel=44
+pkgrel=45
 pkgdesc='Local personal password manager with encrypted Rust vault and Qt desktop'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
 license=('MIT')
 depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'hicolor-icon-theme' 'zint' 'libmysync' 'mysync-client-vault=1')
 makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf' 'openssl')
-checkdepends=('systemd')
+checkdepends=('systemd' 'openssh')
 _ui_pin=b70dfc474b8cca1abb09a919369a6d102a83270f
 # Immutable public UI source; verify the official archive before building.
 source=("smallthingz-ui-${_ui_pin}.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/${_ui_pin}")
@@ -65,7 +65,7 @@ check(){
     # and locator. Exercise the actual lib + integration + daemon tests in one
     # release-profile invocation, reusing the same dependency target.
     # Match the desktop entry point when creating private subprocess fixtures.
-    (umask 077; cargo test --features mysync-api --manifest-path "$startdir/core/Cargo.toml" --release --lib --test local --locked --offline -- --test-threads=1) || return 1
+    (umask 077; MYPASS_TEST_SSH_UI="$srcdir/qt/bin/mypass-qt-check" cargo test --features mysync-api --manifest-path "$startdir/core/Cargo.toml" --release --lib --test local --locked --offline -- --test-threads=1) || return 1
     XDG_RUNTIME_DIR="$registry_fixture/runtime" XDG_DATA_HOME="$registry_fixture/data" \
       python3 -I -B "$startdir/packaging/test-registry.py" "$srcdir/qt/bin/mypass" "$registry_fixture" || return 1
     python3 -I -B "$startdir/browser/tests/unified-native-host.py" "$srcdir/qt/bin/mypass" || return 1

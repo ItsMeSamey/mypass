@@ -12,6 +12,8 @@ mod totp;
 mod supplemental;
 mod portable_import;
 mod portable_local;
+#[cfg(target_os="linux")]
+mod ssh;
 mod portable_edit;
 mod portable_ceremony;
 mod portable_web_login;

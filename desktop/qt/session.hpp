@@ -323,6 +323,8 @@ public:
     case MYPASS_DESKTOP_PASSKEY_CREATE:
     case MYPASS_DESKTOP_PASSKEY_ASSERT:
     case MYPASS_DESKTOP_FILL_DISCOVER:
+    case MYPASS_SSH_IDENTITIES:
+    case MYPASS_SSH_SIGN:
     case MYPASS_DESKTOP_FILL_SELECTED:
     case MYPASS_RECONCILE:
       break;
@@ -588,7 +590,7 @@ public:
                             op == MYPASS_SUPPLEMENTAL_FIELD || op == MYPASS_SUPPLEMENTAL_EDIT_PREVIEW ||
                             op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_EDIT_FORM||op==MYPASS_PORTABLE_EDIT_PREPARE||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
                             op==MYPASS_PREVIEW_PORTABLE_LIVE||op==MYPASS_PREVIEW_PORTABLE_TRASH||
-                            op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_PASSKEY_CREATE||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED;
+                            op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_PASSKEY_CREATE||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED||op==MYPASS_SSH_IDENTITIES||op==MYPASS_SSH_SIGN;
     // Rust Reply.deadline is nonzero only for promotion or successful
     // disclosure. Keep exact nonpromotion COMMITTED receipts after a clock
     // boundary; do not use a late promotion or display a late disclosure.

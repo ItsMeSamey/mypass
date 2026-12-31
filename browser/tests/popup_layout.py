@@ -8,6 +8,10 @@ RESOURCES = {"popup.html", "popup.css", "popup.mjs", "fill.mjs", "generate.mjs",
 
 
 def serve(route):
+    if route.request.url.startswith("https://popup.test/_favicon/?"):
+        assert "private" not in route.request.url
+        route.fulfill(path=ROOT / "mypass.png", content_type="image/png")
+        return
     name = route.request.url.split("/")[-1]
     if name not in RESOURCES:
         route.abort()
@@ -23,13 +27,14 @@ with sync_playwright() as pw:
         page.route("**/*", serve)
         page.add_init_script("""
             window.chrome = {
+              runtime:{getURL:path=>new URL(path,location.origin).href},
               permissions:{contains:async()=>true},
               scripting:{getRegisteredContentScripts:async()=>['isolated','main'].map(name=>({
                 id:'mypass-passkey-'+name, js:['passkeys-'+name+'.js'],world:name.toUpperCase(),
                 matches:['https://*/*'],runAt:'document_start'}))},
               tabs:{
                 onUpdated:{addListener:listener=>window.updateTab=listener},
-                query:async()=>[{id:1,url:innerWidth===320?'https://accounts.example.org':'about:blank',
+                query:async()=>[{id:1,favIconUrl:'https://accounts.example.org/private.ico',url:innerWidth===320?'https://accounts.example.org/private':'about:blank',
                   status:window.loaded?'complete':'loading'}]}
             }
         """)
@@ -39,6 +44,11 @@ with sync_playwright() as pw:
         page.evaluate("window.loaded=true; window.updateTab(1,{status:'complete'})")
         if site:
             page.locator("#fill").wait_for(state="visible", timeout=3000)
+            mark = page.locator("#siteIcon")
+            page.wait_for_function("document.querySelector('#siteIcon img')?.naturalWidth > 0", timeout=3000)
+            assert mark.locator("img").bounding_box()["width"] == 21
+            page.evaluate("window.updateTab(1,{favIconUrl:'https://unrelated.example.net/icon'})")
+            assert mark.inner_text() == "A"
         assert page.locator("#fill").is_visible() == site
         assert not page.locator("#preferences").is_visible()
         assert page.locator("#password").get_attribute("type") == "password"

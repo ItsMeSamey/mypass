@@ -107,6 +107,13 @@ internal object Favicon {
 
         fun visible(image: ImageView) = image.isShown && image.getGlobalVisibleRect(visibleBounds)
 
+        fun settled(entry: Entry) {
+            removeObserver()
+            // Retry a transient miss even if the row never moves or rebinds.
+            val delay = entry.expires - SystemClock.elapsedRealtime()
+            if (delay in 1..RETRY) pending = main.postDelayed(dispatch, delay)
+        }
+
         fun removeObserver() {
             if (pending) {
                 main.removeCallbacks(dispatch)
@@ -221,12 +228,20 @@ internal object Favicon {
     private fun ByteArray.u16(i: Int) = u8(i) or (u8(i + 1) shl 8)
     private fun ByteArray.i32(i: Int) = u16(i) or (u16(i + 2) shl 16)
 
-    private fun png(data: ByteArray): Bitmap? {
-        if (data.size < 24 || data.i32(0) != 0x474e_5089 || data.i32(4) != 0x0a1a_0a0d) return null
+    private fun raster(data: ByteArray, embedded: Boolean = false): Bitmap? {
+        val png = data.size >= 24 && data.i32(0) == 0x474e_5089 && data.i32(4) == 0x0a1a_0a0d
+        // Decode only bounded raster formats supported by the platform. Never render HTML or SVG.
+        if (!png && (embedded || data.size < 12 || !(data.u16(0) == 0xd8ff ||
+                (data.i32(0) == 0x4646_4952 && data.i32(8) == 0x5042_4557) ||
+                (data.i32(0) == 0x3846_4947)))) return null
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(data, 0, data.size, opts)
-        if (opts.outWidth !in 1..512 || opts.outHeight !in 1..512) return null
-        return BitmapFactory.decodeByteArray(data, 0, data.size)
+        if (opts.outWidth !in 1..1024 || opts.outHeight !in 1..1024) return null
+        opts.inSampleSize = 1
+        if (!embedded) while (minOf(opts.outWidth, opts.outHeight) / opts.inSampleSize >= 96)
+            opts.inSampleSize *= 2
+        opts.inJustDecodeBounds = false
+        return BitmapFactory.decodeByteArray(data, 0, data.size, opts)
     }
 
     // ICO DIBs store bottom-up rows followed by a separate transparency mask.
@@ -284,7 +299,7 @@ internal object Favicon {
             val frame = copyOfRange(offset, offset + length)
             val w = dimension(pos)
             val h = dimension(pos + 1)
-            val image = png(frame) ?: dib(frame, w, h) ?: continue
+            val image = raster(frame, embedded = true) ?: dib(frame, w, h) ?: continue
             if (image.width == w && image.height == h) return image
         }
         null
@@ -292,65 +307,77 @@ internal object Favicon {
 
     internal fun decode(bytes: ByteArray): Bitmap? {
         if (bytes.size > LIMIT) return null
-        val image = png(bytes) ?: ico(bytes) ?: return null
+        val image = raster(bytes) ?: ico(bytes) ?: return null
         return Bitmap.createScaledBitmap(image, 48, 48, true)
     }
 
-    internal fun redirect(original: HttpUrl, current: HttpUrl, location: String): HttpUrl? {
-        if (location.length !in 1..1024 || '\\' in location) return null
+    private val imagePath = Regex("""/[A-Za-z0-9_./-]+[.](ico|png|webp|jpe?g|gif)""", RegexOption.IGNORE_CASE)
+    private val version = Regex("""(?:v|ver|version)=[a-zA-Z0-9_.-]{1,48}""")
+    internal fun redirect(original: HttpUrl, current: HttpUrl, location: String, page: Boolean = false): HttpUrl? {
+        if (location.length !in 1..1024 || '\\' in location || location.any { it.isISOControl() }) return null
         val target = current.resolve(location) ?: return null
         val site = original.topPrivateDomain() ?: return null
         if (!target.isHttps || target.port != 443 || host(target.toString()) != target.host ||
-            target.host !in setOf(original.host, site, "www.$site") ||
-            target.query != null || target.fragment != null ||
-            !target.encodedPath.matches(Regex("""/[A-Za-z0-9_./-]+[.](ico|png)""", RegexOption.IGNORE_CASE))) return null
-        return target
+            target.host !in setOf(original.host, site, "www.$site") || target.fragment != null) return null
+        if (page) return target.takeIf { it.encodedPath == "/" && it.query == null }
+        if (!imagePath.matches(target.encodedPath)) return null
+        // Cache-busting versions are common. Never send a query, even a version.
+        val query = target.encodedQuery ?: return target
+        return if (version.matches(query)) target.newBuilder().query(null).build() else null
     }
 
     private val links = Regex("<link\\b[^>]{0,2048}>", RegexOption.IGNORE_CASE)
-    private val attrs = Regex("""([a-zA-Z][-a-zA-Z0-9]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
-    internal fun declared(original: HttpUrl, html: String): HttpUrl? {
-        for (link in links.findAll(html)) {
+    private val attrs = Regex("""(?:^|\s)([a-zA-Z][-a-zA-Z0-9]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+    private val words = Regex("""\s+""")
+    private fun candidates(original: HttpUrl, page: HttpUrl, html: String): Sequence<HttpUrl> = sequence {
+        for (link in links.findAll(html.substringBefore("</head>")).take(128)) {
             val fields = attrs.findAll(link.value).associate { match ->
                 match.groupValues[1].lowercase() to (match.groups[2]?.value ?: match.groups[3]?.value ?: match.groupValues[4])
             }
-            val rel = fields["rel"]?.lowercase()?.split(Regex("\\s+")).orEmpty()
-            if ("icon" !in rel && "apple-touch-icon" !in rel) continue
-            val target = fields["href"]?.let { redirect(original, original.resolve("/") ?: original, it) }
-            if (target != null && target.encodedPath != "/favicon.ico") return target
+            val rel = fields["rel"]?.lowercase()?.split(words).orEmpty()
+            if (rel.none { it == "icon" || it == "apple-touch-icon" || it == "apple-touch-icon-precomposed" }) continue
+            val target = fields["href"]?.let { redirect(original, page, it) } ?: continue
+            if (target != original) yield(target)
         }
-        return null
     }
 
-    private fun fetch(job: Job): Bitmap? {
+    internal fun declared(original: HttpUrl, html: String) =
+        candidates(original, original.resolve("/") ?: original, html).firstOrNull()
+
+    internal fun fetch(job: Job, calls: Call.Factory = client): Bitmap? {
         val original = "https://${job.host}/favicon.ico".toHttpUrlOrNull() ?: return null
         if (original.host != job.host || original.topPrivateDomain() == null) return null
-        val deadline = SystemClock.elapsedRealtime() + 7000L
+        val deadline = SystemClock.elapsedRealtime() + 9000L
+        val seen = hashSetOf<HttpUrl>()
+        var page = original.resolve("/") ?: return null
         fun get(start: HttpUrl, html: Boolean = false): ByteArray? {
-            if (job.stopped.get()) return null
             var url = start
-            val seen = hashSetOf<HttpUrl>()
-            repeat(2) {
+            repeat(3) {
                 val remaining = deadline - SystemClock.elapsedRealtime()
-                if (remaining <= 0 || job.stopped.get() || !seen.add(url)) return null
-                val request = Request.Builder().url(url).header("Accept-Encoding", "identity")
-                    .header("Accept", if (html) "text/html" else "image/*").build()
-                val call = client.newCall(request)
-                call.timeout().timeout(remaining, TimeUnit.MILLISECONDS)
+                if (remaining <= 0 || job.stopped.get() || seen.size >= 8 || !seen.add(url)) return null
+                // Let OkHttp transparently decompress gzip. Bound the decoded stream below.
+                val request = Request.Builder().url(url).header("Accept", if (html) "text/html" else "image/*").build()
+                val call = calls.newCall(request)
+                call.timeout().timeout(minOf(remaining, 3500L), TimeUnit.MILLISECONDS)
                 if (!job.admit(call)) return null
                 try {
                     call.execute().use { response ->
-                        if (response.code in listOf(301, 302, 303, 307, 308)) {
-                            if (html) return null // Never follow an arbitrary HTML-page redirect.
-                            url = redirect(original, url, response.header("Location") ?: return null) ?: return null
+                        if (response.isRedirect) {
+                            url = redirect(original, url, response.header("Location") ?: return null, html) ?: return null
                             return@use
                         }
                         if (response.code != 200 || job.stopped.get() ||
                             !response.header("Content-Encoding", "identity").equals("identity", true)) return null
                         val body = response.body ?: return null
-                        if (body.contentLength() > LIMIT) return null
                         val source = body.source()
-                        if (source.request(LIMIT + 1L)) return null
+                        if (html) {
+                            page = url
+                            // A large document can still have a small, useful head.
+                            val limit = 128L * 1024
+                            source.request(limit)
+                            return source.readByteArray(minOf(limit, source.buffer.size))
+                        }
+                        if (body.contentLength() > LIMIT || source.request(LIMIT + 1L)) return null
                         return source.readByteArray().takeUnless { job.stopped.get() }
                     }
                 } finally { job.call.compareAndSet(call, null) }
@@ -359,9 +386,14 @@ internal object Favicon {
         }
         fun icon(url: HttpUrl): Bitmap? = runCatching { get(url)?.let(::decode) }.getOrNull()
         icon(original)?.let { return it }
-        val page = runCatching { original.resolve("/")?.let { get(it, true) } }.getOrNull()
-        page?.let { declared(original, it.toString(Charsets.UTF_8)) }?.let { icon(it)?.let { image -> return image } }
-        return original.resolve("/favicon.png")?.let(::icon)
+        val html = runCatching { get(page, true)?.toString(Charsets.UTF_8) }.getOrNull()
+        if (html != null) for (url in candidates(original, page, html).distinct().take(4)) {
+            icon(url)?.let { return it }
+        }
+        for (path in listOf("/favicon.ico", "/favicon.png", "/apple-touch-icon.png")) {
+            page.resolve(path)?.let(::icon)?.let { return it }
+        }
+        return null
     }
 
     private class Cached(val file: File, val entry: Entry, val modified: Long)
@@ -470,7 +502,7 @@ internal object Favicon {
      * case, so showing the same attached row can use the cached icon. */
     internal fun publishTargets(host: String, entry: Entry, recipients: Collection<Target>, final: Boolean) {
         memory.put(host, entry)
-        recipients.forEach { if (show(it, entry.bitmap) && final) it.removeObserver() }
+        recipients.forEach { if (show(it, entry.bitmap) && final) it.settled(entry) }
     }
 
     fun bind(image: ImageView, origin: String, fallback: Drawable? = null) {
@@ -503,7 +535,7 @@ internal object Favicon {
         memory.get(host)?.let {
             val shown = show(target, it.bitmap)
             if (it.expires > SystemClock.elapsedRealtime()) {
-                if (shown) target.removeObserver()
+                if (shown) target.settled(it)
                 return
             }
         }

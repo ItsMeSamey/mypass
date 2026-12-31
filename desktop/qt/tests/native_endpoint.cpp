@@ -91,6 +91,13 @@ int main(int argc,char **argv) {
         if (client.state()!=QLocalSocket::UnconnectedState) CHECK(client.waitForDisconnected(2000));
         CHECK(client.bytesAvailable()==0);
       }
+      // A cold or restarted desktop must replace a stale agent socket
+      // without publishing any identities before opt-in and unlock.
+      QLocalSocket agent;
+      agent.connectToServer(runtime.filePath("mypass-ssh-agent.socket"));
+      CHECK(agent.waitForConnected(2000));
+      if (agent.state()!=QLocalSocket::UnconnectedState) CHECK(agent.waitForDisconnected(2000));
+      CHECK(agent.bytesAvailable()==0);
       qInfo()<<"Both desktop listeners and caller rejection ms"<<elapsed.elapsed();
       desktop.kill();
       CHECK(desktop.waitForFinished(2000));

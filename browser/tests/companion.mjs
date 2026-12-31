@@ -23,7 +23,7 @@ test('one approved origin, no permanent tab access', () => {
   const host = JSON.parse(readFileSync('native/dev.itsmesamey.mypass.json'))
   const id = createHash('sha256').update(Buffer.from(manifest.key,'base64')).digest('hex')
     .slice(0,32).replace(/./g,c=>String.fromCharCode(97+parseInt(c,16)))
-  assert.deepEqual(manifest.permissions,['nativeMessaging','activeTab','scripting'])
+  assert.deepEqual(manifest.permissions,['nativeMessaging','activeTab','scripting','favicon'])
   for(const prop of ['host_permissions','content_scripts','optional_permissions','externally_connectable'])
     assert.equal(manifest[prop],undefined)
   assert.deepEqual(host.allowed_origins,['chrome-extension://'+id+'/'])

@@ -254,3 +254,34 @@ test('a late initial query pins the opening tab before processing navigation', a
   assert.equal(get('fill').hidden, true)
   assert.equal(get('fill').onclick, null)
 })
+
+test('the popup uses only the local origin icon and rejects late or foreign artwork', async t => {
+  const get = setup()
+  const images = []
+  let update
+  const tab = {id:1, windowId:2, status:'complete',
+    url:'https://www.example.org/login/private?token=never',
+    favIconUrl:'https://www.example.org/icon.png?token=never'}
+  chrome.tabs = {onUpdated:{addListener:cb=>{update=cb}},query:async()=>[tab]}
+  chrome.runtime.getURL = path => 'chrome-extension://mock'+path
+  globalThis.Image = class { constructor(){this.naturalWidth=32;images.push(this)} }
+  t.after(()=>{delete globalThis.Image})
+  const icon = get('siteIcon')
+  icon.replaceChildren = image => {icon.rendered = image}
+  await import('../companion/popup.mjs?icons')
+  await new Promise(setImmediate)
+  assert.equal(icon.textContent,'E')
+  const url = new URL(images[0].src)
+  assert.equal(url.protocol,'chrome-extension:')
+  assert.equal(url.pathname,'/_favicon/')
+  assert.equal(url.searchParams.get('pageUrl'),'https://www.example.org/')
+  assert.ok(!url.href.includes('never'))
+  update(1,{favIconUrl:'https://cdn.example.org/icon.png'})
+  images[0].onload()
+  assert.equal(images.length,1)
+  assert.equal(icon.rendered,undefined)
+  update(1,{favIconUrl:tab.favIconUrl})
+  images[1].onload()
+  assert.equal(icon.rendered,images[1])
+  assert.equal(get('site').textContent,'www.example.org')
+})

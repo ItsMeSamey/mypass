@@ -8,7 +8,11 @@
 #define MYPASS_LOCAL_FILE_FRAME 1572864u
 #define MYPASS_LOCAL_MAX_REQUEST 524288u
 #define MYPASS_LOCAL_PASSKEY 0
+#if defined(__linux__) && !defined(__ANDROID__)
+#define MYPASS_LOCAL_SSH 1
+#else
 #define MYPASS_LOCAL_SSH 0
+#endif
 #define MYPASS_LOCAL_TOTP 1
 #define MYPASS_LOCAL_SYNC 0
 enum mypass_local_op {
@@ -32,7 +36,13 @@ enum mypass_local_op {
     MYPASS_ATTACHMENTS=39, MYPASS_ATTACH=40, MYPASS_READ_ATTACHMENT=41, MYPASS_ARCHIVE=42, MYPASS_DUPLICATES=43, MYPASS_TRASH_BATCH=44, MYPASS_CLEAN_DUPLICATES=45, MYPASS_LOGIN_NOTES=46,
     MYPASS_DESKTOP_PASSKEY_CREATE=47,
     MYPASS_PORTABLE_EDIT_FORM=48, MYPASS_PORTABLE_EDIT_BATCH=49,
-    MYPASS_TOTP_OPTIONS=50, MYPASS_EDIT_TOTP_METADATA=51
+    MYPASS_TOTP_OPTIONS=50, MYPASS_EDIT_TOTP_METADATA=51,
+    /* Linux only, no durable ID. Empty identities request returns JSON rows
+       with lowercase hex ref and standard base64 SSH public key blob.
+       Sign takes raw ref[32], LE32 flags, LE32 length, data, then a fresh
+       UTF-8 vault password (1..1024 bytes). Reply is two SSH strings
+       (algorithm, signature). Ed25519 flags 0, RSA SHA-2 flags 2 or 4. */
+    MYPASS_SSH_IDENTITIES=52, MYPASS_SSH_SIGN=53
 };
 enum mypass_local_status {
     MYPASS_OK = 0, MYPASS_PENDING = 1, MYPASS_COMMITTED = 2,

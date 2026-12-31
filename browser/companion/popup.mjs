@@ -98,7 +98,27 @@ let fillRevision = 0
 let fillNotice = -1
 let originalTab
 let updatedDuringOpen = false
+// Use only Chromium's local icon cache. Never fetch tab.favIconUrl or
+// provide a login path, credentials or query to the favicon endpoint.
+let iconRevision = 0
+function showSiteIcon(origin, icon) {
+  const mark = el('siteIcon')
+  const stamp = ++iconRevision
+  mark.textContent = origin.slice(8).replace(/^www\./,'')[0].toUpperCase()
+  if (site(icon) !== origin || !chrome.runtime.getURL) return
+  const url = new URL(chrome.runtime.getURL('/_favicon/'))
+  url.searchParams.set('pageUrl', origin + '/')
+  url.searchParams.set('size','32')
+  url.searchParams.set('fallbackToHost','true')
+  const image = new Image()
+  image.alt = ''
+  image.onload = () => {
+    if (stamp === iconRevision && image.naturalWidth > 0) mark.replaceChildren(image)
+  }
+  image.src = url.href
+}
 async function prepareFill() {
+  ++iconRevision
   const revision = ++fillRevision
   if (fillNotice === noticeRevision) beginNotice()
   const button = el('fill')
@@ -114,6 +134,7 @@ async function prepareFill() {
   if (tab.id !== originalTab || !origin || tab.incognito || tab.discarded ||
       tab.pendingUrl || tab.status !== 'complete') return
   el('site').textContent = origin.slice(8)
+  showSiteIcon(origin,tab.favIconUrl)
   button.hidden = false
   button.onclick = async event => {
     if (revision !== fillRevision || button.disabled || !event.isTrusted || !document.hasFocus() || !navigator.userActivation.isActive ||
@@ -136,6 +157,9 @@ async function prepareFill() {
 // A popup opened during navigation otherwise loses Fill until it is reopened.
 // Only a fresh query may enable the action. The worker checks the document again.
 chrome.tabs?.onUpdated?.addListener((id, change) => {
+  if (id === originalTab && 'favIconUrl' in change && !el('fill').hidden) {
+    showSiteIcon('https://' + el('site').textContent,change.favIconUrl)
+  }
   if (!('status' in change || 'url' in change || 'discarded' in change || 'pendingUrl' in change)) return
   if (originalTab === undefined) {
     updatedDuringOpen = true

@@ -15,7 +15,8 @@
 #include <mutex>
 
 namespace mp::site_icons {
-constexpr int Limit=128*1024, Count=512, Parallel=4, Pending=64;
+constexpr int Limit=256*1024, Count=512, Parallel=4, Pending=64;
+constexpr qint64 Retry=60000;
 constexpr qint64 Week=7LL*24*60*60*1000;
 
 inline QString singleHostname(const QString &origin,const QUrl &url) {
@@ -62,28 +63,41 @@ inline bool publicAddress(const QHostAddress &ip) {
 inline QImage decode(const QByteArray &bytes) {
   if(bytes.size()>Limit)return {};
   const bool png=bytes.startsWith(QByteArrayLiteral("\x89PNG\r\n\x1a\n"));
-  if(!png && !bytes.startsWith(QByteArray("\0\0\1\0",4)))return {};
+  QByteArray format;
+  if(png)format="png";
+  else if(bytes.startsWith(QByteArray("\0\0\1\0",4)))format="ico";
+  else if(bytes.startsWith(QByteArrayLiteral("\xff\xd8\xff")))format="jpeg";
+  else if(bytes.startsWith("GIF87a")||bytes.startsWith("GIF89a"))format="gif";
+  else if(bytes.startsWith("RIFF") && bytes.mid(8,4)=="WEBP")format="webp";
+  else return {};
   QBuffer buffer;
   buffer.setData(bytes);
   if(!buffer.open(QIODevice::ReadOnly))return {};
-  QImageReader reader(&buffer,png?"png":"ico");
+  QImageReader reader(&buffer,format);
   reader.setAutoDetectImageFormat(false);
   const auto size=reader.size();
-  if(size.isEmpty() || size.width()>512 || size.height()>512)return {};
+  if(size.isEmpty() || size.width()>1024 || size.height()>1024)return {};
   const auto image=reader.read();
   if(image.isNull() || image.size()!=size)return {};
   return image.scaled(48,48,Qt::KeepAspectRatio,Qt::SmoothTransformation);
 }
 
-// Only one HTTPS hop, with the original host or its www alias.
-inline QUrl redirect(const QUrl &origin,const QByteArray &location) {
+// Authorize every hop against the original hostname, never a chain of aliases.
+inline QUrl redirect(const QUrl &origin,const QByteArray &location,bool html=false,const QString &owner={}) {
   if(location.isEmpty() || location.size()>2048 || location.contains('\\'))return {};
-  const auto next=origin.resolved(QUrl::fromEncoded(location,QUrl::StrictMode));
-  const auto host=hostname(next.toString(QUrl::FullyEncoded));
-  static const QRegularExpression imagePath(R"(^/[A-Za-z0-9_./-]+[.](ico|png)$)",QRegularExpression::CaseInsensitiveOption);
+  const auto relative=QUrl::fromEncoded(location,QUrl::StrictMode);
+  if(!relative.isValid())return {};
+  auto next=origin.resolved(relative);
+  // Strip public asset version stamps. Other queries remain ineligible.
+  static const QRegularExpression version(R"(^(?:v|ver|version)=[a-zA-Z0-9._-]{1,64}$)");
+  if(!html && next.hasQuery() && version.match(next.query(QUrl::FullyEncoded)).hasMatch())
+    next.setQuery(QString{});
+  const auto host=singleHostname(next.toString(QUrl::FullyEncoded),next);
+  static const QRegularExpression imagePath(R"(^/[A-Za-z0-9_./-]+[.](ico|png|jpe?g|webp|gif)$)",QRegularExpression::CaseInsensitiveOption);
   if(host.isEmpty() || next.scheme()!="https" || next.port(443)!=443 || next.hasQuery() || next.hasFragment() ||
-     !imagePath.match(next.path(QUrl::FullyEncoded)).hasMatch())return {};
-  const auto original=origin.host();
+     (html ? (!next.path().isEmpty() && next.path()!="/") :
+             !imagePath.match(next.path(QUrl::FullyEncoded)).hasMatch()))return {};
+  const auto original=owner.isEmpty()?origin.host(QUrl::EncodeUnicode):owner;
   const auto alias=original.startsWith("www.")?original.mid(4):"www."+original;
   return host==original || host==alias ? next : QUrl{};
 }
@@ -100,11 +114,12 @@ struct Cancellation {
   }
 };
 using Cancel = std::shared_ptr<Cancellation>;
-inline QUrl declared(const QUrl &origin,const QByteArray &html) {
+inline QList<QUrl> candidates(const QUrl &origin,const QByteArray &html,const QString &owner={}) {
+  QList<QUrl> result;
   static const QRegularExpression links(R"(<link\b[^>]{0,2048}>)",QRegularExpression::CaseInsensitiveOption);
   static const QRegularExpression attrs(R"ATTR(([a-zA-Z][-a-zA-Z0-9]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))ATTR");
   auto matches=links.globalMatch(QString::fromUtf8(html));
-  while(matches.hasNext()) {
+  while(matches.hasNext() && result.size()<4) {
     QHash<QString,QString> fields;
     auto attributes=attrs.globalMatch(matches.next().captured());
     while(attributes.hasNext()) {
@@ -113,35 +128,62 @@ inline QUrl declared(const QUrl &origin,const QByteArray &html) {
       fields.insert(a.captured(1).toLower(),value);
     }
     const auto rel=fields.value("rel").toLower().split(QRegularExpression(R"(\s+)"),Qt::SkipEmptyParts);
-    if(!rel.contains("icon")&&!rel.contains("apple-touch-icon"))continue;
-    const auto target=redirect(origin,fields.value("href").toUtf8());
-    if(!target.isEmpty() && target.path()!="/favicon.ico" &&
-       (target.path().endsWith(".png",Qt::CaseInsensitive)||target.path().endsWith(".ico",Qt::CaseInsensitive)))return target;
+    if(!rel.contains("icon")&&!rel.contains("apple-touch-icon")&&!rel.contains("apple-touch-icon-precomposed"))continue;
+    const auto target=redirect(origin,fields.value("href").toUtf8(),false,owner);
+    if(!target.isEmpty() && !result.contains(target))result.append(target);
   }
-  return {};
+  return result;
+}
+inline QUrl declared(const QUrl &origin,const QByteArray &html) {
+  return candidates(origin,html).value(0);
 }
 
+#ifdef MYPASS_FAVICON_LOOPBACK_TEST
+inline quint16 fixturePort=0;
+#endif
 // Pin the transport to an already validated address. TLS SNI, certificate
 // validation and HTTP Host still use the original hostname. No proxy/cookies.
-inline QByteArray requestBytes(QUrl url,bool follow,bool html,const Cancel &cancel,QDeadlineTimer deadline) {
+inline QByteArray requestBytes(QUrl url,bool html,const Cancel &cancel,QDeadlineTimer deadline,QByteArray &location) {
   if(cancel->load() || deadline.hasExpired())return {};
   const auto host=url.host(QUrl::EncodeUnicode);
-  const auto ips=QHostInfo::fromName(host).addresses();
-  if(ips.isEmpty())return {};
+#ifdef MYPASS_FAVICON_LOOPBACK_TEST
+  const QHostAddress chosen(QHostAddress::LocalHost);
+  url.setPort(fixturePort);
+#else
+  // A slow resolver must not occupy a worker after the viewport retires.
+  QList<QHostAddress> ips;
+  {
+    QEventLoop resolving;
+    QTimer timeout;
+    const int lookup=QHostInfo::lookupHost(host,&resolving,[&](const QHostInfo &info){
+      ips=info.addresses();
+      resolving.quit();
+    });
+    if(lookup<0)return {};
+    QObject::connect(&timeout,&QTimer::timeout,&resolving,[&]{
+      if(cancel->load() || deadline.hasExpired())resolving.quit();
+    });
+    timeout.start(100);
+    resolving.exec();
+    if(ips.isEmpty())QHostInfo::abortHostLookup(lookup);
+  }
+  if(ips.isEmpty() || cancel->load() || deadline.hasExpired())return {};
   QHostAddress chosen=ips.first();
   for(const auto &ip:ips){
     if(!publicAddress(ip))return {};
     if(ip.protocol()==QAbstractSocket::IPv4Protocol)chosen=ip;
   }
+#endif
   QNetworkAccessManager manager;
   manager.setProxy(QNetworkProxy::NoProxy);
   if(cancel->load()||deadline.hasExpired())return {};
-  const auto origin=url;
   url.setHost(chosen.toString());
   QNetworkRequest request(url);
   request.setPeerVerifyName(host);
   request.setRawHeader("Host",host.toLatin1());
-  request.setRawHeader("Accept-Encoding","identity");
+  // Let Qt negotiate and stream-decompress gzip/deflate. Apply the body
+  // cap to decoded bytes as well as Qt's decompression ratio guard.
+  request.setDecompressedSafetyCheckThreshold(Limit);
   request.setRawHeader("Accept",html?"text/html":"image/*");
   request.setAttribute(QNetworkRequest::Http2AllowedAttribute,false);
   request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
@@ -151,7 +193,14 @@ inline QByteArray requestBytes(QUrl url,bool follow,bool html,const Cancel &canc
   QEventLoop loop;
   auto reply=manager.get(request);
   reply->setReadBufferSize(Limit+1);
-  QObject::connect(reply,&QNetworkReply::readyRead,&loop,[reply]{
+  // Read only the head of a large public landing page. A large declared
+  // Content-Length must not discard an otherwise valid icon declaration.
+  bool prefix=false;
+  QObject::connect(reply,&QNetworkReply::readyRead,&loop,[reply,html,&prefix,&loop]{
+    if(html){
+      if(reply->bytesAvailable()>=Limit){prefix=true;loop.quit();}
+      return;
+    }
     if(reply->bytesAvailable()>Limit || reply->header(QNetworkRequest::ContentLengthHeader).toLongLong()>Limit)
       reply->abort();
   });
@@ -163,29 +212,54 @@ inline QByteArray requestBytes(QUrl url,bool follow,bool html,const Cancel &canc
     if(cancel->load()||deadline.hasExpired())reply->abort();
   });
   cancelCheck.start(100);
-  if(!reply->isFinished())loop.exec();
+  if(!prefix && !reply->isFinished())loop.exec();
   if(reply->error()!=QNetworkReply::NoError || cancel->load() || deadline.hasExpired())return {};
   const auto status=reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-  if(follow && !html && (status==301 || status==302 || status==303 || status==307 || status==308)){
-    const auto next=redirect(origin,reply->rawHeader("Location"));
-    if(!next.isEmpty())return requestBytes(next,false,false,cancel,deadline);
+  if(status==301 || status==302 || status==303 || status==307 || status==308){
+    location=reply->rawHeader("Location");
+    return {};
   }
-  const auto encoding=reply->rawHeader("Content-Encoding").toLower();
-  if(status!=200 || (!encoding.isEmpty() && encoding!="identity") || reply->bytesAvailable()>Limit)return {};
-  return reply->read(Limit+1);
+  if(status!=200 || (!html && reply->bytesAvailable()>Limit))return {};
+  const auto bytes=reply->read(Limit);
+  if(prefix)reply->abort();
+  return bytes;
+}
+
+template<class Get>
+inline QImage discover(const QString &host,Get get) {
+  QSet<QUrl> visited;
+  auto load=[&](QUrl &url,bool html){
+    for(int hop=0;hop<=2 && visited.size()<8 && !visited.contains(url);++hop){
+      visited.insert(url);
+      QByteArray location;
+      auto bytes=get(url,html,location);
+      if(location.isEmpty())return bytes;
+      const auto next=redirect(url,location,html,host);
+      if(next.isEmpty())break;
+      url=next;
+    }
+    return QByteArray{};
+  };
+  QUrl page("https://"+host+"/");
+  auto ico=page.resolved(QUrl("/favicon.ico"));
+  auto image=decode(load(ico,false));
+  if(!image.isNull())return image;
+  const auto html=load(page,true);
+  auto links=candidates(page,html,host);
+  links.append(page.resolved(QUrl("/favicon.ico")));
+  links.append(page.resolved(QUrl("/favicon.png")));
+  for(auto link:links){
+    image=decode(load(link,false));
+    if(!image.isNull())return image;
+  }
+  return {};
 }
 
 inline QImage fetch(const QString &host,const Cancel &cancel) {
-  const QUrl origin("https://"+host+"/favicon.ico");
-  const QDeadlineTimer deadline(7000);
-  auto image=decode(requestBytes(origin,true,false,cancel,deadline));
-  if(!image.isNull())return image;
-  const auto page=requestBytes(origin.resolved(QUrl("/")),false,true,cancel,deadline);
-  if(const auto link=declared(origin,page);!link.isEmpty()) {
-    image=decode(requestBytes(link,true,false,cancel,deadline));
-    if(!image.isNull())return image;
-  }
-  return decode(requestBytes(origin.resolved(QUrl("/favicon.png")),true,false,cancel,deadline));
+  const QDeadlineTimer deadline(9000);
+  return discover(host,[&](const QUrl &url,bool html,QByteArray &location){
+    return requestBytes(url,html,cancel,deadline,location);
+  });
 }
 
 inline QString cacheRoot() {
@@ -359,7 +433,7 @@ struct Loader final: QObject {
         if(!cancel->load() && !image.isNull() && !path.isEmpty())store(path,image,cancel);
         QMetaObject::invokeMethod(this,[this,host,cancel,image]{
           --networkCount;
-          publish(host,cancel,{image,QDateTime::currentMSecsSinceEpoch()+(image.isNull()?900000:Week)});
+          publish(host,cancel,{image,QDateTime::currentMSecsSinceEpoch()+(image.isNull()?Retry:Week)});
           pump();
         },Qt::QueuedConnection);
       });

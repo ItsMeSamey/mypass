@@ -516,6 +516,11 @@ impl Worker<'_> {
                         let count=engine.import_portable(self.path,&plan,fence)?;
                         Zeroizing::new((count as u64).to_le_bytes().to_vec())
                     }
+                    #[cfg(target_os="linux")]
+                    Op::SshIdentities => crate::ssh::identities(engine)?,
+                    #[cfg(target_os="linux")]
+                    Op::SshSign(item,flags,data,password) =>
+                        crate::ssh::sign(engine,self.path,item,flags,&data,&password)?,
                     Op::List(view) => wire::summaries(engine.history().summaries(view)),
                     Op::Preview(view, offset) => wire::previews(engine.history().preview_heads(view), offset)?,
                     Op::PreviewTotp(view, offset) => wire::previews_with_totp(engine.history().preview_heads(view), offset,true)?,
@@ -712,8 +717,12 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let deadline = r.deadline;
         let skip = s.canceled || r.expected != s.session || deadline <= wire::now();
         let registration=matches!(&r.op,Op::DesktopPasskeyCreate(..));
-        let needs_snapshot = registration || matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::LoginNotes(_) | Op::Duplicates | Op::Attachments(_) | Op::ReadAttachment(..) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::TotpOptions(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::ImportPlan(_) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableEditForm(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
-        let disclosure = matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::LoginNotes(_) | Op::Duplicates | Op::Attachments(_) | Op::ReadAttachment(..) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::TotpOptions(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableEditForm(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
+        #[cfg(target_os="linux")]
+        let ssh = matches!(&r.op,Op::SshIdentities | Op::SshSign(..));
+        #[cfg(not(target_os="linux"))]
+        let ssh = false;
+        let needs_snapshot = ssh || registration || matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::LoginNotes(_) | Op::Duplicates | Op::Attachments(_) | Op::ReadAttachment(..) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::TotpOptions(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::ImportPlan(_) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableEditForm(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
+        let disclosure = ssh || matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::LoginNotes(_) | Op::Duplicates | Op::Attachments(_) | Op::ReadAttachment(..) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::TotpOptions(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableEditForm(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
         drop(s);
         let result = if skip { Err(Error::Canceled) } else {
             w.execute(r, || shared.fence(generation,deadline), || {

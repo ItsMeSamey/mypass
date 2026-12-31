@@ -912,11 +912,13 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
   std::fprintf(stderr,"Portable native passkey registration, exclusion and sign-in: %d\n",int(registered));
   window->deactivate();return ordinary&&imported&&finished&&passed&&registered&&wait([&]{return window->canSwitch();});
 }
+#include "ssh_linked.hpp"
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
   if (app.platformName() != "offscreen")
     return 2;
   smallthingz::DesktopUi uiTheme(app, mp::desktopThemeOptions());
+  if (app.arguments().contains("--ssh-agent")) return testSshLinked()?0:1;
   if (qEnvironmentVariableIsSet("MYPASS_LAYOUT_DIR")) {
     auto font=app.font();
     font.setPixelSize(qBound(12,qEnvironmentVariableIntValue("MYPASS_TEST_PIXELS"),26));

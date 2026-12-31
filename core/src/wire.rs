@@ -15,6 +15,10 @@ pub fn now() -> u64 {
 }
 
 pub enum Op {
+    #[cfg(target_os="linux")]
+    SshIdentities,
+    #[cfg(target_os="linux")]
+    SshSign(ItemRef,u32,Secret,Secret),
     Create(Secret), Unlock(Secret,Option<(String,Id)>), List(View), Read(ItemRef), Preview(View, usize),
     Edit(Change), Receipt(Id), Backup(PathBuf),
     LoginNotes(ItemRef), CleanDuplicates, TrashBatch(Vec<ItemRef>), Duplicates, Archive(ItemRef,bool), Attachments(ItemRef), Attach(ItemRef,crate::attachments::Upload), ReadAttachment(ItemRef,ItemRef),
@@ -170,6 +174,19 @@ impl Request {
                 Op::Preview(if b[42] == 13 { View::Live } else { View::Trash }, offset)
             }
             15 => Op::TotpCode(reference(p)?),
+            #[cfg(target_os="linux")]
+            52 if p.is_empty() => Op::SshIdentities,
+            #[cfg(target_os="linux")]
+            53 if p.len() >= 41 => {
+                let flags = u32::from_le_bytes(p[32..36].try_into().unwrap());
+                let n = u32::from_le_bytes(p[36..40].try_into().unwrap()) as usize;
+                if !matches!(flags,0|2|4) || n > p.len()-40 {return Err(Error::Invalid);}
+                let (data,password) = p[40..].split_at(n);
+                if !(1..=1024).contains(&password.len()) || std::str::from_utf8(password).is_err() {
+                    return Err(Error::Invalid);
+                }
+                Op::SshSign(reference(&p[..32])?,flags,Zeroizing::new(data.to_vec()),Zeroizing::new(password.to_vec()))
+            }
             50 => Op::TotpOptions(reference(p)?),
             51 if p.len()>32=>{
                 let (metadata,seed)=totp_fields(&p[32..])?;
@@ -605,6 +622,8 @@ mod tests {
             b[42]=opcode;
             if opcode==45 { assert!(matches!(Request::parse(&b).unwrap().op,Op::CleanDuplicates)); continue; }
             if opcode==43 { assert!(matches!(Request::parse(&b).unwrap().op,Op::Duplicates)); continue; }
+            #[cfg(target_os="linux")]
+            if opcode==52 { assert!(matches!(Request::parse(&b).unwrap().op,Op::SshIdentities)); continue; }
             assert!(Request::parse(&b).is_err());
         }
         b[42]=4;

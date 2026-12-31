@@ -6,6 +6,8 @@ Use **companion/** as the extension root. The earlier site-specific preview unde
 
 The Linux package installs the files and native host manifests. Enable the extension in each browser profile where you want to use it.
 
+The **favicon** permission reads the active site’s icon from the browser’s local cache. The popup sends only the HTTPS origin to that cache. It keeps a letter when the site has no eligible icon. After a package update, reload the unpacked extension and review its permissions.
+
 1. Open `brave://extensions` in Brave or `chrome://extensions` in Chromium or Chrome.
 2. Turn on **Developer mode**, choose **Load unpacked** and select `/usr/share/mypass/companion`.
 3. Check that the extension ID is `oheopgkmpamjmcmembcoineijcmpblhc`. If it differs, check the package and directory before continuing. Keep the native host origin restriction intact.

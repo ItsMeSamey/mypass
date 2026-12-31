@@ -9,6 +9,7 @@ import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -21,6 +22,54 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [35])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FaviconTest {
+    @Test fun largeRedirectedHomepageTriesMultipleDeclaredIconsWithoutSendingPrivateData() {
+        val bitmap = Bitmap.createBitmap(48,48,Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+        val webp = ByteArrayOutputStream().apply {
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, this))
+        }.toByteArray()
+        val html = """<html><head>
+            <link rel="icon" href="https://other.example.org/icon.png">
+            <link rel="icon" href="/broken.png">
+            <link href="assets/brand.webp?v=3" rel="apple-touch-icon">
+            </head>""" + "x".repeat(300000)
+        val requests = mutableListOf<String>()
+        val calls = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            requests.add(req.url.toString())
+            assertNull(req.header("Cookie"))
+            assertNull(req.header("Authorization"))
+            assertNull(req.header("Referer"))
+            assertNull(req.header("Accept-Encoding"))
+            val response = okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("fixture")
+            val body = when (req.url.toString()) {
+                "https://example.org/" -> {
+                    response.code(302).header("Location","https://www.example.org/")
+                    byteArrayOf()
+                }
+                "https://www.example.org/" -> html.toByteArray()
+                "https://www.example.org/assets/brand.webp" -> webp
+                else -> { response.code(404); byteArrayOf() }
+            }
+            response.body(body.toResponseBody()).build()
+        }.build()
+        val host = requireNotNull(Favicon.host("android://ignored\nhttps://example.org/private?never=send\nother.example.org"))
+        val icon = requireNotNull(Favicon.fetch(Favicon.Job(host),calls))
+        assertEquals(Color.BLUE, icon.getPixel(0,0))
+        assertEquals(listOf("https://example.org/favicon.ico","https://example.org/","https://www.example.org/",
+            "https://www.example.org/broken.png","https://www.example.org/assets/brand.webp"), requests)
+    }
+
+    @Test fun pageRedirectsNeverFollowLoginPathsAndRejectForeignSites() {
+        val root = "https://example.org/".toHttpUrl()
+        for (bad in listOf("/private/login","/?token=value","https://user@example.org/","https://example.net/",
+                "http://example.org/","https://sub.example.org/")) {
+            assertNull(Favicon.redirect(root, root, bad, page = true))
+        }
+        assertNull(Favicon.decode("<svg/>".toByteArray()))
+        assertNull(Favicon.decode(ByteArray(256 * 1024 + 1)))
+    }
+
     @Test fun unrelatedHostsCanLoadInParallel() {
         val started = java.util.concurrent.CountDownLatch(Favicon.PARALLEL)
         val release = java.util.concurrent.CountDownLatch(1)

@@ -4,6 +4,7 @@
 #include "vault_shell.hpp"
 #include "browser_server.hpp"
 #include "passkey_server.hpp"
+#include "ssh_server.hpp"
 #include "bitwarden_import.hpp"
 #include "native_host.hpp"
 #if !defined(MYPASS_PEER_APPROVED) && !defined(MYPASS_SYNC_FIXTURE)
@@ -40,6 +41,8 @@ extern "C" __attribute__((visibility("default"))) int mypass_ui_entry(int argc,c
   mp::VaultShell shell;
   mp::BrowserServer browser(shell);
   mp::PasskeyServer passkeys(shell);
+  mp::SshServer ssh(shell);
+  shell.revokeSsh = [&ssh] { ssh.revokeConnections(); };
   auto clear = [&] { shell.deactivate(); };
 #if QT_CONFIG(sessionmanager)
   QObject::connect(
@@ -52,6 +55,8 @@ extern "C" __attribute__((visibility("default"))) int mypass_ui_entry(int argc,c
 #endif
   shell.show();
   int status = app.exec();
+  shell.revokeSsh = {};
+  ssh.shutdown();
   QObject::disconnect(&app, nullptr, &shell, nullptr);
   return status;
 }

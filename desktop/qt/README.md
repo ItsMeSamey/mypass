@@ -59,3 +59,15 @@ Run `/usr/bin/mypass registry list >/dev/null` as the desktop user in the same s
 If the command fails and the user journal for `mypass.socket` reports that the unit has no open socket file descriptors after a configuration change, wait for the on-demand `mypass.service` to be inactive. Run `systemctl --user restart mypass.socket` and repeat the catalog check. Choose **Check for vaults** in an already-open error window. A successful check verifies local discovery only. Do not create a replacement vault to resolve a locator failure.
 
 For a disposable regression test, run `bash packaging/test-registry-uml.sh /absolute/path/to/staged/mypass` from the checkout as an unprivileged user. Use a trusted executable with resolvable dependencies on Debian 13 x86_64 with systemd 257, dbus-daemon, user-mode-linux, busybox-static and cpio. The guest exercises cold activation, identical unit replacements and idle reloads. It also changes and restores the listen address to test recovery if the manager loses the listener. Never run the inner guest script directly. Identical unit replacements preserved the listener in this test, so a routine package refresh needs no unconditional socket restart.
+
+## SSH agent
+
+Unlock the vault that contains your imported keys. In vault settings, turn on **SSH agent**. The setting is off by default and remembered separately for each vault. Keep MyPass open. To list public keys for one command, run
+
+```sh
+SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/mypass-ssh-agent.socket" ssh-add -L
+```
+
+Use the same prefix with your SSH client. MyPass leaves your existing shell and agent settings alone. The agent supports unencrypted OpenSSH-format Ed25519 and RSA keys (2048 to 8192 bits, SHA-2 signatures). The vault remains encrypted on disk. Use MyPass to manage keys. Agent commands to add, remove or export private keys are unavailable.
+
+Processes running as your user can list public keys while the agent is enabled and the vault is unlocked. For every signature, verify the requesting local process ID and public key fingerprint, enter your vault password and select **Sign once**. Cancel unexpected requests. The local process ID cannot authenticate the destination. Avoid agent forwarding. Requests expire after one minute. Locking, switching vaults or turning off the agent cancels pending requests.

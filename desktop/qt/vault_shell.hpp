@@ -123,6 +123,7 @@ class VaultShell final : public QWidget {
     slot = ownedName; origin = expected;
     current = new Window(std::move(directory), fresh, expected);
     current->setVaultName(title(slot));
+    current->revokeSsh = [this]{ if (revokeSsh) revokeSsh(); };
     current->anotherVault = [this]{ startCreate(); };
     current->switchState = [this](bool) { controls(); };
     current->authenticatedVault = [this](Id authenticated) {
@@ -320,6 +321,8 @@ public:
   }
   Window *browserWindow() const { return ready && current && current->canOfferBrowser() ? current : nullptr; }
   Window *passkeyWindow() const { return browserWindow(); }
+  std::function<void()> revokeSsh;
+  Window *sshWindow() const { return ready && current && current->canOfferSsh() ? current : nullptr; }
   void deactivate() { if (current) current->deactivate(); }
 #ifdef MYPASS_TEST_HARNESS
   void fixtureCatalog(Catalog next) { apply(std::move(next), false); }

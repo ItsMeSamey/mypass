@@ -806,6 +806,13 @@ class Window final : public QWidget {
   std::optional<BrowserFillRequest> nativeFillRequest;
   std::function<void(const QByteArray*)> nativeFillReply;
   QPointer<QDialog> nativeFillDialog;
+  QAction *sshAgent=nullptr;
+  QPointer<QDialog> sshPrompt;
+  std::function<void(const QByteArray*)> sshReply;
+  QByteArray sshPublic;
+  Buffer sshData;
+  quint32 sshFlags=0;
+  qint64 sshPid=0;
   static bool browserEligible(const Row &row,const QString &site) {
     return row.kind==1 && !row.trashed && !row.conflict && !row.username.isEmpty() &&
            websiteMatches(row.origin,site);
@@ -881,6 +888,30 @@ class Window final : public QWidget {
   }
   QIcon glyph(const QString &name) const {
     return smallthingz::systemIcon(*this,name,QStyle::SP_FileIcon);
+  }
+  // Only ASCII initials are cached, never a mapping of sites to items.
+  QHash<QChar,QIcon> initials;
+  QIcon loginIcon(const QString &host) {
+    const int offset=host.startsWith("www.")?4:0;
+    if (host.size()<=offset) return glyph(typeSymbol(1));
+    const auto ch=host.at(offset).toUpper();
+    if (!(ch>='A' && ch<='Z') && !(ch>='0' && ch<='9')) return glyph(typeSymbol(1));
+    if (initials.contains(ch)) return initials.value(ch);
+    QPixmap image(64,64);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(palette().color(QPalette::AlternateBase));
+    painter.drawRoundedRect(image.rect(),16,16);
+    painter.setPen(palette().color(QPalette::Text));
+    auto face=font();
+    face.setPixelSize(40);
+    face.setWeight(QFont::DemiBold);
+    painter.setFont(face);
+    painter.drawText(image.rect(),Qt::AlignCenter,QString(ch));
+    painter.end();
+    return initials.insert(ch,QIcon(image)).value();
   }
   QStackedWidget *detailStack=nullptr;
   QWidget *listPane=nullptr;
@@ -1611,7 +1642,9 @@ class Window final : public QWidget {
     const auto &r = rows.at(i);
     detailTitle.setText(categoryIndex(r.kind)==1 ? loginDisplay(r.origin,r.username) :
                         r.title.isEmpty() ? kindName(r.kind) : r.title);
-    detailMark->setPixmap(glyph(typeSymbol(categoryIndex(r.kind))).pixmap(26));
+    const auto mark=categoryIndex(r.kind)==1 && tree.currentItem() ?
+        tree.currentItem()->icon(0) : glyph(typeSymbol(categoryIndex(r.kind)));
+    detailMark->setPixmap(mark.pixmap(26));
     const bool login = r.kind == 1 && !r.conflict;
     auto slot = login ? passwordSlot : codeSlot;
     if (slot->indexOf(&revealed) < 0) {
@@ -1777,6 +1810,74 @@ class Window final : public QWidget {
     }else cancelRegistration=false;
     body.bytes.append(localPassword.bytes);
     request(create?MYPASS_DESKTOP_PASSKEY_CREATE:MYPASS_DESKTOP_PASSKEY_ASSERT,std::move(body.bytes));
+  }
+  // Match a fresh public key, never a display name. The actor rechecks
+  // this exact revision and the vault password before each signature.
+  void approveSsh(const QByteArray &identities) {
+    if (!sshReply || !active || stop || editor || !sshAgent->isChecked()) return finishSsh(nullptr);
+    if (sshPublic.isEmpty()) return finishSsh(&identities);
+    const auto key=QString::fromLatin1(sshPublic.toBase64());
+    QByteArray ref;
+    for (const auto &value:QJsonDocument::fromJson(identities).array()) {
+      auto row=value.toObject();
+      if (row["key"].toString()!=key) continue;
+      auto hex=row["ref"].toString().toLatin1();
+      if (!ref.isEmpty() || hex.size()!=64 || QByteArray::fromHex(hex).toHex()!=hex) return finishSsh(nullptr);
+      ref=QByteArray::fromHex(hex);
+    }
+    if (ref.size()!=32) return finishSsh(nullptr);
+    const auto digest=QCryptographicHash::hash(sshPublic,QCryptographicHash::Sha256)
+        .toBase64(QByteArray::OmitTrailingEquals);
+    auto *dialog=new QDialog(this);
+    sshPrompt=dialog;
+    setVaultEditor(dialog);
+    dialog->setWindowTitle("Sign with SSH key");
+    dialog->setObjectName("sshApproval");
+    dialog->setAttribute(Qt::WA_ShowWithoutActivating);
+    auto *layout=new QVBoxLayout(dialog);
+    layout->addWidget(new QLabel(QString("Allow process %1 to sign %2 bytes?").arg(sshPid).arg(sshData.bytes.size()),dialog));
+    auto *fingerprint=new QLabel("SHA256:"+QString::fromLatin1(digest),dialog);
+    fingerprint->setTextFormat(Qt::PlainText);
+    fingerprint->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(fingerprint);
+    auto *proof=new SecretLineEdit(QString{});
+    proof->setEchoMode(QLineEdit::Password);
+    proof->setPlaceholderText("MyPass password");
+    proof->setAccessibleName(proof->placeholderText());
+    proof->setMaxLength(1024);
+    layout->addWidget(proof);
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel|QDialogButtonBox::Ok,dialog);
+    auto *sign=buttons->button(QDialogButtonBox::Ok);
+    sign->setText("Sign once");
+    sign->setEnabled(false);
+    connect(proof,&QLineEdit::textChanged,sign,[sign](const QString &s){sign->setEnabled(!s.isEmpty());});
+    layout->addWidget(buttons);
+    connect(buttons,&QDialogButtonBox::accepted,dialog,&QDialog::accept);
+    connect(buttons,&QDialogButtonBox::rejected,dialog,&QDialog::reject);
+    connect(new QShortcut(QKeySequence("Ctrl+L"),dialog),&QShortcut::activated,this,[this]{seal();});
+    connect(dialog,&QDialog::finished,this,[this,dialog,proof,ref](int code){
+      auto text=proof->text();
+      proof->clear();
+      Buffer passwordBytes;
+      if (code==QDialog::Accepted) passwordBytes.bytes=text.toUtf8();
+      wipeText(text);
+      dialog->deleteLater();
+      if (sshPrompt!=dialog) return;
+      sshPrompt.clear();
+      setVaultEditor(nullptr);
+      if (!sshReply || !active || stop || busy || !sshAgent->isChecked() ||
+          passwordBytes.bytes.isEmpty() || passwordBytes.bytes.size()>1024) return finishSsh(nullptr);
+      Buffer body;
+      body.bytes.resize(40);
+      memcpy(body.bytes.data(),ref.constData(),32);
+      qToLittleEndian<quint32>(sshFlags,body.bytes.data()+32);
+      qToLittleEndian<quint32>(quint32(sshData.bytes.size()),body.bytes.data()+36);
+      body.bytes.append(sshData.bytes).append(passwordBytes.bytes);
+      wipe(sshData.bytes);
+      request(MYPASS_SSH_SIGN,std::move(body.bytes));
+    });
+    dialog->open();
+    QApplication::alert(window());
   }
   void chooseNativeFill(const QByteArray &bytes){
 #ifdef MYPASS_TEST_HARNESS
@@ -2465,6 +2566,7 @@ class Window final : public QWidget {
     QList<QPair<QTreeWidgetItem*,QString>> targets;
     const int bottom=tree.viewport()->height();
     for (auto *item=tree.itemAt(1,0); item && tree.visualItemRect(item).top()<bottom; item=tree.itemBelow(item)) {
+      if (!item->data(0,Qt::UserRole).isValid()) continue;
       const int i=item->data(0,Qt::UserRole).toInt();
       if (i<0 || i>=rows.size()) continue;
       const auto &row=rows.at(i);
@@ -2569,7 +2671,7 @@ class Window final : public QWidget {
         item->setText(0,login ? loginLabel(primaryHost,r.username) :
                         r.title.isEmpty() ? kindName(r.kind) : r.title);
         item->setText(2,r.username);
-        item->setIcon(0,glyph(typeSymbol(categoryIndex(r.kind))));
+        item->setIcon(0,login ? loginIcon(primaryHost) : glyph(typeSymbol(categoryIndex(r.kind))));
       }
       item->setText(1,r.conflict ? "Conflict" : kindName(r.kind));
       item->setData(0,Qt::UserRole,i);
@@ -2628,6 +2730,8 @@ class Window final : public QWidget {
     finishBrowser(nullptr);
     finishPasskey(nullptr);
     finishNativeFill(nullptr);
+    if (revokeSsh) revokeSsh();
+    finishSsh(nullptr);
     ++generation;
     moves.clear();movingOp=dispatchedMoves=0;refreshAfterMove=false;
     hiddenMoves.clear();moveWarning.clear();cleanupRequested=false;
@@ -3295,6 +3399,18 @@ class Window final : public QWidget {
         a.status==MYPASS_IMPORT_CONFLICT||a.status==MYPASS_TOO_LARGE||a.status==MYPASS_BUSY)){
       wipe(a.payload.bytes);busy=false;finishPasskey(nullptr,a.status==MYPASS_UNAVAILABLE&&op!=MYPASS_DESKTOP_PASSKEY_CREATE);controls();return;
     }
+    if ((op==MYPASS_SSH_IDENTITIES || op==MYPASS_SSH_SIGN) &&
+        (a.status==MYPASS_AUTHENTICATION || a.status==MYPASS_UNAVAILABLE || a.status==MYPASS_MISSING ||
+         a.status==MYPASS_STALE_ITEM || a.status==MYPASS_CANCELED || a.status==MYPASS_TOO_LATE ||
+         a.status==MYPASS_INVALID || a.status==MYPASS_TOO_LARGE || a.status==MYPASS_BUSY)) {
+      wipe(a.payload.bytes);
+      busy=false;
+      if (sshReply && op==MYPASS_SSH_SIGN) status.setText(a.status==MYPASS_AUTHENTICATION ?
+          "SSH verification failed." : "SSH signing failed.");
+      finishSsh(nullptr);
+      controls();
+      return;
+    }
     if((op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED)&&
        (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_MISSING||a.status==MYPASS_STALE_ITEM||a.status==MYPASS_CANCELED||a.status==MYPASS_TOO_LATE||a.status==MYPASS_INVALID)){
       wipe(a.payload.bytes);busy=false;finishNativeFill(nullptr);controls();return;
@@ -3321,7 +3437,7 @@ class Window final : public QWidget {
                                  op == MYPASS_PREVIEW_TOTP_LIVE || op == MYPASS_PREVIEW_TOTP_TRASH ||
                                  op==MYPASS_PREVIEW_PORTABLE_LIVE||op==MYPASS_PREVIEW_PORTABLE_TRASH||
                                  op==MYPASS_PORTABLE_PREVIEW||op==MYPASS_PORTABLE_EDIT_FORM||op==MYPASS_PORTABLE_FIELD||op==MYPASS_PORTABLE_TOTP||
-                                 op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_PASSKEY_CREATE||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED;
+                                 op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_PASSKEY_CREATE||op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED||op==MYPASS_SSH_IDENTITIES||op==MYPASS_SSH_SIGN;
     if (expiringSuccess && mypass_local_v2_now_ms() >= a.deadline) {
       wipe(a.payload.bytes);
       if (op == MYPASS_CREATE)
@@ -3447,6 +3563,11 @@ class Window final : public QWidget {
         status.setText(withRetirementWarning("Entry changed. Open it again.",sessionWarning));
       if (!moveWarning.isEmpty()) status.setText(withRetirementWarning(std::exchange(moveWarning,QString{}),sessionWarning));
       return;
+    case MYPASS_SSH_IDENTITIES:
+      controls();approveSsh(b);wipe(a.payload.bytes);return;
+    case MYPASS_SSH_SIGN:
+      finishSsh(active && !stop && sshAgent->isChecked() ? &b : nullptr);
+      wipe(a.payload.bytes);controls();return;
     case MYPASS_DESKTOP_FILL_DISCOVER:{controls();chooseNativeFill(b);wipe(a.payload.bytes);return;}
     case MYPASS_DESKTOP_FILL_SELECTED:{
       controls();const auto value=QJsonDocument::fromJson(b).object();
@@ -4253,7 +4374,8 @@ public:
   std::function<void(bool)> switchState;
   std::function<void(Id)> authenticatedVault;
 #ifdef MYPASS_TEST_HARNESS
-  explicit Window(QByteArray fixturePath) : path(std::move(fixturePath)) {
+  explicit Window(QByteArray fixturePath, Id origin={}) : path(std::move(fixturePath)), expectedOrigin(origin) {
+    requiresUnlock=origin!=Id{};
     setup();
   }
 #endif
@@ -4277,7 +4399,28 @@ public:
   }
   bool canOfferBrowser() const {
     return active && !busy && !stop && !failed && !recovering() && !editor &&
-           !browserReply && !passkeyReply && !nativeFillReply && !QApplication::activeModalWidget();
+           !browserReply && !passkeyReply && !nativeFillReply && !sshReply && !QApplication::activeModalWidget();
+  }
+  std::function<void()> revokeSsh;
+  bool canOfferSsh() const { return sshAgent && sshAgent->isChecked() && canOfferBrowser() && !unsafe; }
+  void finishSsh(const QByteArray *result) {
+    auto reply=std::exchange(sshReply,{});
+    wipe(sshData.bytes);
+    sshPublic.clear();
+    if (sshPrompt) sshPrompt->reject();
+    if (reply) reply(result);
+  }
+  bool offerSsh(const QByteArray &key,const QByteArray &data,quint32 flags,qint64 pid,
+                std::function<void(const QByteArray*)> reply) {
+    if (!canOfferSsh() || !reply || pid<=0 || key.size()>8192 || data.size()>262144) return false;
+    sshPublic=key;
+    sshData.bytes=data;
+    sshPid=pid;
+    sshFlags=flags;
+    sshReply=std::move(reply);
+    if (!key.isEmpty()) hideReveal();
+    request(MYPASS_SSH_IDENTITIES);
+    return true;
   }
   void finishBrowser(const LoginData *login) {
     if (!browserReply) return;
@@ -4522,8 +4665,12 @@ private:
       for (QTreeWidgetItemIterator it(&tree,QTreeWidgetItemIterator::NoChildren); *it; ++it) {
         const int i=(*it)->data(0,Qt::UserRole).toInt();
         if (i>=0 && i<rows.size() && categoryIndex(rows.at(i).kind)==1)
-          (*it)->setIcon(0,glyph(typeSymbol(1)));
+          (*it)->setIcon(0,loginIcon(loginHosts(rows.at(i).origin).value(0)));
       }
+    });
+    connect(&tree,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem *item,int column){
+      if (column==0 && item==tree.currentItem() && active && detailMark)
+        detailMark->setPixmap(item->icon(0).pixmap(26));
     });
     iconRefresh.setSingleShot(true);
     iconRefresh.setInterval(70);
@@ -4531,6 +4678,17 @@ private:
     connect(tree.verticalScrollBar(),&QScrollBar::valueChanged,this,[this]{scheduleIconRefresh();});
     connect(&tree,&QTreeWidget::itemExpanded,this,[this]{scheduleIconRefresh();});
     connect(&tree,&QTreeWidget::itemCollapsed,this,[this]{scheduleIconRefresh();});
+    sshAgent=vaultMenu->addAction("SSH agent");
+    sshAgent->setObjectName("sshAgent");
+    sshAgent->setCheckable(true);
+    sshAgent->setToolTip("Use $XDG_RUNTIME_DIR/mypass-ssh-agent.socket while unlocked. Approve each signature.");
+    const auto sshKey="sshAgent/"+stayKey();
+    sshAgent->setChecked(QSettings("ItsMeSamey","MyPass").value(sshKey,false).toBool());
+    connect(sshAgent,&QAction::triggered,this,[this,sshKey](bool on){
+      QSettings("ItsMeSamey","MyPass").setValue(sshKey,on);
+      if (revokeSsh) revokeSsh();
+      finishSsh(nullptr);
+    });
     fuzzySearch=vaultMenu->addAction("Fuzzy search");
     fuzzySearch->setObjectName("fuzzySearch");
     fuzzySearch->setCheckable(true);
