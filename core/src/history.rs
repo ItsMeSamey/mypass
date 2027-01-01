@@ -9,6 +9,7 @@
 #[cfg(feature="centeral")]
 mod converge;
 pub(crate) mod attachments;
+pub(crate) mod operation;
 mod archive;
 mod duplicates;
 pub(crate) use duplicates::CleanupPlan;

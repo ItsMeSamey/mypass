@@ -14,6 +14,8 @@ use std::process::{Command, Stdio};
 #[cfg(target_os="linux")]
 mod bridge;
 mod vault;
+#[cfg(test)]
+pub(crate) use vault::legacy_fixture_ciphertext;
 const MAX: usize = crate::SYNC_LIMIT;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

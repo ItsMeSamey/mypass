@@ -1,6 +1,9 @@
+// Source-held journal integration primitive; no existing storage behavior changed.
 //! Encrypted bytes only. Callers supply a stable path in a trusted private
 //! local directory. Every writer must use the same directory lock. Readers
 //! get a consistent inode from open even if a writer replaces the name.
+pub(crate) mod journal;
+pub(crate) mod generation;
 use crate::{Error, Result};
 use std::{
     fs::{self, File, OpenOptions},

@@ -64,6 +64,10 @@ fn seal_snapshot(
     Ok((doc.records, bytes))
 }
 
+#[cfg(test)]
+pub(crate) fn legacy_fixture_ciphertext(account:&str,session:&Session,vault:Id,owner:&str,history:History)->Result<Vec<u8>>{
+    Ok(seal_snapshot(account,session,vault,owner,history,MAX)?.1)
+}
 pub(super) fn prepare(
     account: &str,
     session: &Session,

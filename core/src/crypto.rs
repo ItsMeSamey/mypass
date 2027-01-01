@@ -1,4 +1,5 @@
 mod columns;
+pub(crate) mod operation;
 use crate::{Error, Result};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{AeadInPlace, KeyInit, Tag, XChaCha20Poly1305, XNonce};
