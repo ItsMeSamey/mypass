@@ -571,6 +571,50 @@ impl History {
         self.apply_inner(request,change,true)
     }
 
+    // Shared optional Login semantics for the ordinary mutation and the
+    // read-only unchanged check: omission preserves, explicit empty clears.
+    fn inherit_login_optional(&self, base: Option<ItemRef>, item: &mut Item) -> Result<()> {
+        if let (Some(base), Item::Login{notes,totp,..})=(base,item) {
+            if let Item::Login{notes:prior_notes,totp:prior_totp,..}=&self.find(base)?.record.item {
+                if notes.is_none(){notes.clone_from(prior_notes);}
+                if totp.is_none(){totp.clone_from(prior_totp);}
+            }
+        }
+        Ok(())
+    }
+    fn clear_empty_login_optional(item:&mut Item){
+        if let Item::Login{notes,totp,..}=item {
+            if notes.as_deref()==Some(""){*notes=None;}
+            if totp.as_deref()==Some(""){*totp=None;}
+        }
+    }
+    /// Ordinary local authenticated Save only. Exact current unconflicted
+    /// base, no durable mutation request issued, no clone of whole History.
+    /// A stale/offline sibling or submitted nonempty setup key is never
+    /// treated as unchanged; protected typed replay semantics are untouched.
+    pub(crate) fn unchanged_local_replace(&self,change:&Change)->Result<bool>{
+        let Change::Replace(base,proposed)=change else{return Ok(false);};
+        require_local_access(proposed)?;
+        let Some(prior)=self.current_head(*base,View::Live) else{return Ok(false);};
+        require_local_access(prior)?;
+        if matches!(proposed,Item::Login{totp:Some(key),..} if !key.is_empty()) {return Ok(false);}
+        match (prior,proposed){
+            (Item::Login{..},Item::Login{..})=>{
+                let mut effective=proposed.clone();
+                self.inherit_login_optional(Some(*base),&mut effective)?;
+                Self::clear_empty_login_optional(&mut effective);
+                effective.validate()?;
+                let (Item::Login{title:a,origin:b,username:c,password:d,notes:e,totp:f},
+                     Item::Login{title:x,origin:y,username:z,password:w,notes:v,totp:u})=(prior,&effective) else{return Ok(false);};
+                // The setup key is either inherited or explicitly cleared;
+                // compare presence only, never submitted key bytes.
+                Ok(a==x&&b==y&&c==z&&d==w&&e==v&&f.is_some()==u.is_some())
+            }
+            (Item::SecureNote{..},Item::SecureNote{..})=>{proposed.validate()?;Ok(prior==proposed)}
+            _=>Ok(false),
+        }
+    }
+
     fn apply_inner(&mut self, request: Id, mut change: Change, typed: bool) -> Result<Receipt> {
         if request == ZERO {
             return Err(Error::Invalid);
@@ -585,18 +629,14 @@ impl History {
         let replay = self.revisions.iter().find(|r| r.request == request);
         // A missing optional input means preserve the current value. Only an
         // explicit empty string removes one. Never compare submitted seeds on replay.
-        if let Change::Replace(_,Item::Login {notes,totp,..}) | Change::Insert(Item::Login {notes,totp,..}) = &mut change {
-            if let Some(base)=base {
-                if let Item::Login{notes:prior_notes,totp:prior_totp,..}=&self.find(base)?.record.item {
-                    if notes.is_none(){notes.clone_from(prior_notes);}
-                    if totp.is_none(){totp.clone_from(prior_totp);}
+        if let Change::Replace(_,item) | Change::Insert(item) = &mut change {
+            self.inherit_login_optional(base,item)?;
+            if let Item::Login{totp,..}=item {
+                if replay.is_some() && (totp.is_some() || matches!(replay.map(|r|&r.record.item),Some(Item::Login{totp:Some(_),..}))) {
+                    return Err(Error::Conflict);
                 }
             }
-            if replay.is_some() && (totp.is_some() || matches!(replay.map(|r|&r.record.item),Some(Item::Login{totp:Some(_),..}))) {
-                return Err(Error::Conflict);
-            }
-            if notes.as_deref()==Some(""){*notes=None;}
-            if totp.as_deref()==Some(""){*totp=None;}
+            Self::clear_empty_login_optional(item);
         }
         if let Some(r) = replay {
             // Seed-bearing mutations never compare submitted secrets against

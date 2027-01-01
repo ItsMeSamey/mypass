@@ -258,6 +258,16 @@ impl Engine {
         Ok(receipt)
     }
 
+    /// Read-only exact ordinary Save preflight, BEFORE a durable request is
+    /// issued. No clone/reseal/new revision or fabricated commit receipt.
+    pub(crate) fn unchanged_local_replace(&self,path:&Path,change:&Change,live:impl Fn()->Result<()>)->Result<bool>{
+        if !self.history().unchanged_local_replace(change)?{return Ok(false);}
+        live()?;
+        storage::confirm(path,&self.committed)?;
+        live()?;
+        Ok(true)
+    }
+
     pub fn change(&mut self, path: &Path, request: Id, change: Change,
                   fence: impl FnOnce() -> Result<()>) -> Result<Receipt> {
         self.change_inner(path,request,change,false,fence)
@@ -797,3 +807,79 @@ impl VaultRead for Engine{
     fn current_proof(&self)->CurrentProof{CurrentProof::Whole(self.snapshot())}
 }
 pub(crate) mod operation;
+
+#[cfg(test)]
+mod unchanged_save_tests {
+    use super::*;
+    use crate::{history::Change,Item,token};
+    use std::os::unix::fs::MetadataExt;
+    fn login(notes:Option<&str>,totp:Option<&str>)->Item{
+        Item::Login{title:"synthetic".into(),origin:"https://example.test".into(),username:"fixture".into(),password:"synthetic-only".into(),
+            notes:notes.map(str::to_owned),totp:totp.map(str::to_owned)}
+    }
+    fn disk(path:&Path)->(u64,u64,u64,i64,i64,i64,i64){
+        let m=std::fs::metadata(path).unwrap();(m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())
+    }
+    #[test]
+    fn ordinary_unchanged_save_exact_current_no_revision_or_new_file(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("synthetic");let pass=b"synthetic unchanged fixture";
+        let mut e=Engine::create(&path,pass,token().unwrap(),||Ok(())).unwrap();
+        let item=e.change(&path,token().unwrap(),Change::Insert(login(Some("note"),Some("JBSWY3DPEHPK3PXP"))),||Ok(())).unwrap().item;
+        let before=e.snapshot();let meta=disk(&path);let count=e.history().count();
+        assert!(e.unchanged_local_replace(&path,&Change::Replace(item,login(None,None)),||Ok(())).unwrap());
+        assert!(e.unchanged_local_replace(&path,&Change::Replace(item,login(Some("note"),None)),||Ok(())).unwrap());
+        assert_eq!(e.unchanged_local_replace(&path,&Change::Replace(item,login(None,None)),||Err(Error::Canceled)),Err(Error::Canceled));
+        assert!(std::sync::Arc::ptr_eq(&before,&e.snapshot()));assert_eq!(disk(&path),meta);assert_eq!(e.history().count(),count);
+        assert!(!e.unchanged_local_replace(&path,&Change::Replace(item,login(Some(""),None)),||Ok(())).unwrap());
+        assert!(!e.unchanged_local_replace(&path,&Change::Replace(item,login(None,Some("JBSWY3DPEHPK3PXP"))),||Ok(())).unwrap());
+        let updated=e.change(&path,token().unwrap(),Change::Replace(item,login(Some(""),None)),||Ok(())).unwrap().item;
+        assert!(!e.unchanged_local_replace(&path,&Change::Replace(item,login(None,None)),||Ok(())).unwrap());
+        assert!(e.unchanged_local_replace(&path,&Change::Replace(updated,login(Some(""),None)),||Ok(())).unwrap());
+        let note=Item::SecureNote{title:"note".into(),body:"synthetic".into()};
+        let id=e.change(&path,token().unwrap(),Change::Insert(note.clone()),||Ok(())).unwrap().item;
+        assert!(e.unchanged_local_replace(&path,&Change::Replace(id,note.clone()),||Ok(())).unwrap());
+        let mut other=Engine::unlock(&path,pass,None).unwrap();
+        other.change(&path,token().unwrap(),Change::Delete(id),||Ok(())).unwrap();
+        assert!(e.unchanged_local_replace(&path,&Change::Replace(id,note),||Ok(())).is_err());
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn clean_profile_create_reopen_and_unchanged_actual_process_writes(){
+        #[derive(Clone,Copy)]struct Io{logical:u64,syscalls:u64,physical:u64}
+        fn counters()->Io{
+            let raw=std::fs::read_to_string("/proc/self/io").unwrap();
+            let get=|name:&str|raw.lines().find_map(|line|{
+                let (k,v)=line.split_once(':')?;
+                (k==name).then(||v.trim().parse::<u64>().unwrap())
+            }).unwrap();
+            Io{logical:get("wchar"),syscalls:get("syscw"),physical:get("write_bytes")}
+        }
+        fn delta(before:Io,after:Io)->Io{Io{logical:after.logical-before.logical,syscalls:after.syscalls-before.syscalls,physical:after.physical-before.physical}}
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("synthetic");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),0);
+        let before=counters();let mut engine=Engine::create(&path,b"synthetic clean profile",token().unwrap(),||Ok(())).unwrap();
+        let created=delta(before,counters());
+        let empty=std::fs::metadata(&path).unwrap();let empty_size=empty.len();let empty_allocated=empty.blocks()*512;
+        drop(engine);
+        let before=counters();engine=Engine::unlock(&path,b"synthetic clean profile",None).unwrap();
+        let reopen=delta(before,counters());
+        assert_eq!((reopen.logical,reopen.syscalls,reopen.physical),(0,0,0));
+        let before=counters();
+        let item=engine.change(&path,token().unwrap(),Change::Insert(login(Some("synthetic note"),None)),||Ok(())).unwrap().item;
+        let inserted=delta(before,counters());
+        let prior=disk(&path);let prior_count=engine.history().count();let snapshot=engine.snapshot();
+        let before=counters();
+        assert!(engine.unchanged_local_replace(&path,&Change::Replace(item,login(None,None)),||Ok(())).unwrap());
+        let noop=delta(before,counters());
+        assert_eq!((noop.logical,noop.syscalls,noop.physical),(0,0,0));
+        assert_eq!(disk(&path),prior);assert_eq!(engine.history().count(),prior_count);
+        assert!(std::sync::Arc::ptr_eq(&snapshot,&engine.snapshot()));
+        let m=std::fs::metadata(&path).unwrap();assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),1);
+        assert!(created.logical>0&&created.syscalls>0&&inserted.logical>0&&inserted.syscalls>0);
+        eprintln!("mypass_clean_storage empty_apparent={} empty_allocated={} create_logical={} create_syscalls={} create_write_bytes={} reopen_logical={} reopen_syscalls={} reopen_write_bytes={} edit_apparent={} edit_allocated={} edit_logical={} edit_syscalls={} edit_write_bytes={} unchanged_logical={} unchanged_syscalls={} unchanged_write_bytes={} regular_files=1",
+            empty_size,empty_allocated,created.logical,created.syscalls,created.physical,
+            reopen.logical,reopen.syscalls,reopen.physical,m.len(),m.blocks()*512,
+            inserted.logical,inserted.syscalls,inserted.physical,noop.logical,noop.syscalls,noop.physical);
+    }
+}

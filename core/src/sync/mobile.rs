@@ -137,6 +137,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn android_native_login_and_note_unchanged_save_preserve_row_and_snapshot(){
+        use std::os::unix::fs::MetadataExt;
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("synthetic");
+        let mut engine=Engine::create(&path,b"synthetic save",[1;16],||Ok(())).unwrap();
+        let login=|p:&str,n:Option<&str>|Item::Login{title:"fixture".into(),origin:"https://example.invalid".into(),
+            username:"synthetic".into(),password:p.into(),notes:n.map(str::to_owned),totp:None};
+        let stamp=||{let m=std::fs::metadata(&path).unwrap();(m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())};
+        persist_local_change(&mut engine,&path,Change::Insert(login("old",Some("note")))).unwrap();
+        let row=engine.history().summaries(View::Live)[0].item;let snapshot=engine.snapshot();let before=stamp();
+        persist_local_change(&mut engine,&path,Change::Replace(row,login("old",None))).unwrap();
+        assert_eq!(engine.history().summaries(View::Live)[0].item,row);
+        assert!(std::sync::Arc::ptr_eq(&snapshot,&engine.snapshot()));assert_eq!(stamp(),before);
+        persist_local_change(&mut engine,&path,Change::Replace(row,login("new",None))).unwrap();
+        let updated=engine.history().summaries(View::Live)[0].item;
+        assert_eq!(row.id,updated.id);assert_ne!(row.revision,updated.revision);
+        let note=Item::SecureNote{title:"note".into(),body:"synthetic".into()};
+        persist_local_change(&mut engine,&path,Change::Insert(note.clone())).unwrap();
+        let note_row=engine.history().preview_heads(View::Live).into_iter().find_map(|(s,i)|
+            matches!(i,Item::SecureNote{..}).then_some(s.item)).unwrap();
+        let snapshot=engine.snapshot();let before=stamp();
+        persist_local_change(&mut engine,&path,Change::Replace(note_row,note)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&snapshot,&engine.snapshot()));assert_eq!(stamp(),before);
+    }
+
+    #[test]
     fn mobile_cleanup_and_restore_use_exact_heads_and_recover_after_stale_batch() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fixture");
@@ -493,6 +518,15 @@ fn note_files(engine:&mut Engine,path:&std::path::Path,cmd:&mut Command,out:&mut
     local_items::protected_send(engine,path,out,&rows)
 }
 
+// Shared native Android Login/Note path, including unchanged exact row ID.
+// A real new revision alone consumes a token or reseals the current file.
+fn persist_local_change(engine:&mut Engine,path:&std::path::Path,change:Change)->Result<()> {
+    if !engine.unchanged_local_replace(path,&change,||Ok(()))? {
+        engine.change(path,token()?,change,||Ok(()))?;
+    }
+    Ok(())
+}
+
 fn session() -> Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
@@ -701,7 +735,7 @@ fn session() -> Result<()> {
                             }
                             _ => return Err(Error::Invalid),
                         };
-                        engine.change(&path, token()?, change, || Ok(()))?;
+                        persist_local_change(&mut engine,&path,change)?;
                     }
                     let files=engine.history().attachment_parents();
                     let mut notes = Vec::new();
@@ -885,7 +919,7 @@ fn session() -> Result<()> {
                 }
                 _ => return Err(Error::Invalid),
             };
-            engine.change(&path, token()?, change, || Ok(()))?;
+            persist_local_change(&mut engine,&path,change)?;
             break;
         }
     }
