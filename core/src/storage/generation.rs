@@ -12,7 +12,10 @@ use crate::{
         Session, MAX_BODY,
     },
     history::{
-        operation::checkpoint::{self, Identity},
+        operation::{
+            checkpoint::{self, Identity},
+            progress::Frontier,
+        },
         History,
     },
     Error, Id, Result,
@@ -186,11 +189,59 @@ pub(crate) fn publish_generation<G>(
     owner: impl FnOnce() -> Result<G>,
     prove_current: impl Fn() -> Result<()>,
 ) -> Result<(Pointer, [u8; SIZE], Paths)> {
+    publish_generation_with_current(
+        vault,
+        session,
+        epoch,
+        identity,
+        expected,
+        checkpoint_bytes,
+        previous,
+        owner,
+        |_| prove_current(),
+    )
+}
+pub(crate) fn publish_generation_with_current<G>(
+    vault: &Path,
+    session: &Session,
+    epoch: [u8; 32],
+    identity: Identity,
+    expected: &History,
+    checkpoint_bytes: &[u8],
+    previous: Previous<'_>,
+    owner: impl FnOnce() -> Result<G>,
+    prove_current: impl Fn(&File) -> Result<()>,
+) -> Result<(Pointer, [u8; SIZE], Paths)> {
+    publish_generation_with_frontier(
+        vault,
+        session,
+        epoch,
+        identity,
+        expected,
+        &Frontier::default(),
+        checkpoint_bytes,
+        previous,
+        owner,
+        prove_current,
+    )
+}
+pub(crate) fn publish_generation_with_frontier<G>(
+    vault: &Path,
+    session: &Session,
+    epoch: [u8; 32],
+    identity: Identity,
+    expected: &History,
+    progress: &Frontier,
+    checkpoint_bytes: &[u8],
+    previous: Previous<'_>,
+    owner: impl FnOnce() -> Result<G>,
+    prove_current: impl Fn(&File) -> Result<()>,
+) -> Result<(Pointer, [u8; SIZE], Paths)> {
     let paths = Paths::new(vault, epoch)?;
     let directory = lock_directory(parent_dir(vault))?;
     previous.confirm(vault, &paths.pointer)?;
     let owner_guard = owner()?;
-    prove_current()?;
+    prove_current(&directory)?;
     let (prior_seq, predecessor) = match &previous {
         Previous::Fresh => (0, [0; 32]),
         Previous::Legacy(bytes) => (0, Sha256::digest(bytes).into()),
@@ -202,9 +253,12 @@ pub(crate) fn publish_generation<G>(
             (prior.seq, Sha256::digest(raw).into())
         }
     };
-    let (checkpoint_identity, reopened) =
-        checkpoint::open_local_session(session, epoch, checkpoint_bytes, Some(identity.vault))?;
-    if checkpoint_identity != identity || !reopened.history().identical(expected) {
+    let (checkpoint_identity, reopened, reopened_progress) =
+        checkpoint::open_local_progress(session, epoch, checkpoint_bytes, Some(identity.vault))?;
+    if checkpoint_identity != identity
+        || !reopened.history().identical(expected)
+        || reopened_progress.encode()? != progress.encode()?
+    {
         return Err(Error::Authentication);
     }
     let pointer = Pointer {
@@ -231,7 +285,7 @@ pub(crate) fn publish_generation<G>(
         exact(path, body)?;
     }
     let recheck = || {
-        prove_current()?;
+        prove_current(&directory)?;
         previous.confirm(vault, &paths.pointer)?;
         exact(&paths.checkpoint, checkpoint_bytes)?;
         exact(&paths.journal, &[])?;
@@ -376,3 +430,5 @@ mod tests {
         );
     }
 }
+
+pub(crate) mod current;

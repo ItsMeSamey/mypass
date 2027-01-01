@@ -336,6 +336,9 @@ pub(crate) enum Applied {
 }
 
 impl RevisionOperation {
+    pub(crate) fn request_id(&self) -> Id {
+        self.request
+    }
     /// Extract an already authenticated, exact committed source revision.
     /// No Change::apply, timestamp invention, or full vault serialization.
     pub(crate) fn from_history(history: &History, reference: ItemRef) -> Result<Self> {
@@ -798,3 +801,5 @@ pub(crate) mod checkpoint;
 
 #[cfg(all(test, feature = "centeral"))]
 mod pipeline_fixture;
+
+pub(crate) mod progress;

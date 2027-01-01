@@ -178,7 +178,7 @@ fn publish_anchor(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Stamp {
+pub(super) struct Stamp {
     dev: u64,
     ino: u64,
     len: u64,
@@ -212,7 +212,7 @@ impl Stamp {
             nlink: m.nlink(),
         })
     }
-    fn pair(path: &Path, file: &File) -> Result<Self> {
+    pub(super) fn pair(path: &Path, file: &File) -> Result<Self> {
         let fd = Self::checked(file.metadata().map_err(|_| Error::Io)?)?;
         let named = Self::checked(fs::symlink_metadata(path).map_err(|_| Error::Io)?)?;
         if fd != named {
@@ -231,6 +231,31 @@ pub(crate) struct Journal {
     anchor_path: PathBuf,
     anchor: [u8; ANCHOR_SIZE],
 }
+/// An exact previously authenticated, durably committed tail. No keys or
+/// cleartext. Cloned descriptors retain inode identity while a delayed
+/// actor reply remains outstanding. The caller must hold the same
+/// generation directory lock through check and actual disclosure.
+pub(super) struct CurrentTail {
+    path: PathBuf,
+    file: File,
+    stamp: Stamp,
+    anchor_path: PathBuf,
+    anchor: [u8; ANCHOR_SIZE],
+    tail: Tail,
+}
+impl CurrentTail {
+    pub(super) fn check_locked(&self) -> Result<()> {
+        if Stamp::pair(&self.path, &self.file)? != self.stamp {
+            return Err(Error::Conflict);
+        }
+        let anchor = matching_file(&self.anchor_path, &self.anchor)?;
+        Stamp::pair(&self.anchor_path, &anchor)?;
+        Ok(())
+    }
+    pub(super) fn tail(&self) -> Tail {
+        self.tail
+    }
+}
 impl Journal {
     /// Caller retains exact authenticated checkpoint/owner guard through
     /// replay and return; an uncertain tail produces no usable handle.
@@ -248,7 +273,32 @@ impl Journal {
         mut apply: impl FnMut(Tail, Tail, &[u8]) -> Result<()>,
         fence: impl FnOnce() -> Result<G>,
     ) -> Result<Self> {
+        Self::open_positioned_with_current(path, auth, apply, |_| Ok(()), |_| fence())
+    }
+    pub(crate) fn open_with_current<G>(
+        path: &Path,
+        auth: &JournalAuth,
+        mut apply: impl FnMut(&[u8]) -> Result<()>,
+        prove_current: impl Fn(&File) -> Result<()>,
+        fence: impl FnOnce(&File) -> Result<G>,
+    ) -> Result<Self> {
+        Self::open_positioned_with_current(
+            path,
+            auth,
+            |_, _, bytes| apply(bytes),
+            prove_current,
+            fence,
+        )
+    }
+    pub(crate) fn open_positioned_with_current<G>(
+        path: &Path,
+        auth: &JournalAuth,
+        mut apply: impl FnMut(Tail, Tail, &[u8]) -> Result<()>,
+        prove_current: impl Fn(&File) -> Result<()>,
+        fence: impl FnOnce(&File) -> Result<G>,
+    ) -> Result<Self> {
         let directory = lock_directory(parent_dir(path))?;
+        prove_current(&directory)?;
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -293,7 +343,8 @@ impl Journal {
         if Stamp::pair(path, &file)? != stamp {
             return Err(Error::Conflict);
         }
-        let _owner = fence()?;
+        let _owner = fence(&directory)?;
+        prove_current(&directory)?;
         if read_anchor(&anchor_path, auth)?.0 != anchor || Stamp::pair(path, &file)? != stamp {
             return Err(Error::Conflict);
         }
@@ -308,6 +359,7 @@ impl Journal {
                 .map_err(|_| Error::Uncertain)?;
             anchor = next;
         }
+        prove_current(&directory)?;
         let anchor_fd = matching_file(&anchor_path, &anchor).map_err(|_| Error::Uncertain)?;
         anchor_fd.sync_all().map_err(|_| Error::Uncertain)?;
         directory.sync_all().map_err(|_| Error::Uncertain)?;
@@ -378,11 +430,40 @@ impl Journal {
         }
         result
     }
+    pub(super) fn current_tail_locked(
+        &mut self,
+        auth: &JournalAuth,
+        expected_path: &Path,
+    ) -> Result<CurrentTail> {
+        if !self.valid || self.path != expected_path {
+            return Err(Error::Conflict);
+        }
+        if auth.sign(b"MyPass journal handle authorization v1\0") != self.auth_identity {
+            return Err(Error::Authentication);
+        }
+        self.check_current(auth)?;
+        Ok(CurrentTail {
+            path: self.path.clone(),
+            file: self.file.try_clone().map_err(|_| Error::Io)?,
+            stamp: self.stamp,
+            anchor_path: self.anchor_path.clone(),
+            anchor: self.anchor,
+            tail: self.tail,
+        })
+    }
     pub(crate) fn append<G>(
         &mut self,
         auth: &JournalAuth,
         body: &[u8],
         fence: impl FnOnce() -> Result<G>,
+    ) -> Result<Tail> {
+        self.append_with_current(auth, body, |_| fence())
+    }
+    pub(crate) fn append_with_current<G>(
+        &mut self,
+        auth: &JournalAuth,
+        body: &[u8],
+        fence: impl FnOnce(&File) -> Result<G>,
     ) -> Result<Tail> {
         if !self.valid {
             return Err(Error::Uncertain);
@@ -394,7 +475,7 @@ impl Journal {
         self.check_current(auth)?;
         let header = self.tail.header(auth, body)?;
         let next = self.tail.advance(&header, body)?;
-        let _owner = fence()?;
+        let _owner = fence(&directory)?;
         self.check_current(auth)?;
         // No further operation on this handle until durable exact reconciliation
         // if either write or sync fails. No optimistic tail/receipt.

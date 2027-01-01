@@ -1,0 +1,243 @@
+//! Compact exact native disclosure/current-generation proof. The actor keeps
+//! one authenticated checkpoint base per opened generation and clones only
+//! an Arc of it into delayed reply leases, never a full encrypted vault.
+//! Ordinary secret copies recheck named descriptors and small exact metadata
+//! under the original writer directory lock, retaining it through disclosure.
+//! Local owner/actor generation and request checks remain mandatory.
+use super::{
+    journal::{CurrentTail, Journal, Stamp},
+    *,
+};
+use crate::history::operation::indexed::IndexedHistory;
+use std::sync::Arc;
+
+fn dir_identity(f: &File) -> Result<(u64, u64)> {
+    let m = f.metadata().map_err(|_| Error::Io)?;
+    if !m.is_dir() {
+        return Err(Error::Io);
+    }
+    Ok((m.dev(), m.ino()))
+}
+pub(crate) struct Base {
+    vault: PathBuf,
+    paths: Paths,
+    directory: (u64, u64),
+    raw: [u8; SIZE],
+    checkpoint: File,
+    stamp: Stamp,
+}
+impl Base {
+    /// The one actual checkpoint read/decrypt per unlock (not per operation).
+    /// Pointer and checkpoint names are proven under the same lock, then
+    /// the caller replays the current journal and captures exact current tail.
+    pub(crate) fn open(
+        vault: &Path,
+        session: &Session,
+        raw: &[u8; SIZE],
+    ) -> Result<(Arc<Self>, Identity, IndexedHistory)> {
+        let (base, id, indexed, progress) = Self::open_progress(vault, session, raw)?;
+        if !progress.is_empty() {
+            return Err(Error::Authentication);
+        }
+        Ok((base, id, indexed))
+    }
+    pub(crate) fn open_progress(
+        vault: &Path,
+        session: &Session,
+        raw: &[u8; SIZE],
+    ) -> Result<(Arc<Self>, Identity, IndexedHistory, Frontier)> {
+        let pointer = Pointer::decode(session, raw)?;
+        let paths = Paths::new(vault, pointer.epoch)?;
+        let dir = lock_directory(parent_dir(vault))?;
+        exact(&paths.pointer, raw)?;
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&paths.checkpoint)
+            .map_err(|_| Error::Io)?;
+        let stamp = Stamp::pair(&paths.checkpoint, &f)?;
+        if f.metadata().map_err(|_| Error::Io)?.len() != pointer.checkpoint_len {
+            return Err(Error::Conflict);
+        }
+        let mut body = Vec::new();
+        (&mut f)
+            .take(pointer.checkpoint_len + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| Error::Io)?;
+        if body.len() as u64 != pointer.checkpoint_len
+            || <[u8; 32]>::from(Sha256::digest(&body)) != pointer.checkpoint_digest
+            || Stamp::pair(&paths.checkpoint, &f)? != stamp
+        {
+            return Err(Error::Authentication);
+        }
+        let (identity, history, frontier) =
+            checkpoint::open_local_progress(session, pointer.epoch, &body, Some(pointer.vault))?;
+        let base = Arc::new(Self {
+            vault: vault.into(),
+            paths,
+            directory: dir_identity(&dir)?,
+            raw: *raw,
+            checkpoint: f,
+            stamp,
+        });
+        base.check_locked(&dir)?;
+        Ok((base, identity, history, frontier))
+    }
+    /// Caller already holds original directory lock; this is also the
+    /// checkpoint/selector half of the append/rotation native owner fence.
+    pub(crate) fn check_locked(&self, dir: &File) -> Result<()> {
+        if dir_identity(dir)? != self.directory {
+            return Err(Error::Conflict);
+        }
+        exact(&self.paths.pointer, &self.raw)?;
+        if Stamp::pair(&self.paths.checkpoint, &self.checkpoint)? != self.stamp {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    /// Capture after successful authenticated replay/append. No body scan;
+    /// if another writer advanced since commit, never make a stale receipt.
+    pub(crate) fn snapshot(
+        self: &Arc<Self>,
+        journal: &mut Journal,
+        auth: &JournalAuth,
+    ) -> Result<Arc<Snapshot>> {
+        let dir = lock_directory(parent_dir(&self.vault))?;
+        self.check_locked(&dir)?;
+        let tail = journal.current_tail_locked(auth, &self.paths.journal)?;
+        tail.check_locked()?;
+        Ok(Arc::new(Snapshot {
+            base: self.clone(),
+            tail,
+        }))
+    }
+}
+pub(crate) struct Snapshot {
+    base: Arc<Base>,
+    tail: CurrentTail,
+}
+impl Snapshot {
+    /// Keeps exact original writer lock through use of the actor response.
+    /// No credential material or key persists in this receipt.
+    pub(crate) fn current(&self, vault: &Path) -> Result<File> {
+        if self.base.vault != vault {
+            return Err(Error::Conflict);
+        }
+        let dir = lock_directory(parent_dir(vault))?;
+        self.base.check_locked(&dir)?;
+        self.tail.check_locked()?;
+        Ok(dir)
+    }
+    pub(crate) fn tail(&self) -> journal::Tail {
+        self.tail.tail()
+    }
+    pub(crate) fn check_locked(&self, dir: &File) -> Result<()> {
+        self.base.check_locked(dir)?;
+        self.tail.check_locked()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{history::Change, token, Item};
+    #[test]
+    fn exact_delayed_disclosure_rejects_append_checkpoint_mutation_and_rotation() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let session = Session::derive(b"synthetic disclosure", [1; 16]).unwrap();
+        let mut h = History::new();
+        h.apply(
+            token().unwrap(),
+            Change::Insert(Item::SecureNote {
+                title: "fixture".into(),
+                body: "synthetic".into(),
+            }),
+        )
+        .unwrap();
+        let identity = Identity {
+            vault: token().unwrap(),
+            created_by: token().unwrap(),
+            migrated_by: None,
+        };
+        let epoch = [2; 32];
+        let encrypted = checkpoint::seal_local(&session, epoch, identity, &h).unwrap();
+        let (_, raw, paths) = publish_generation(
+            &vault,
+            &session,
+            epoch,
+            identity,
+            &h,
+            &encrypted,
+            Previous::Fresh,
+            || Ok(()),
+            || Ok(()),
+        )
+        .unwrap();
+        let auth = JournalAuth::new(&session, identity.vault, epoch).unwrap();
+        let (base, reopened_id, indexed) = Base::open(&vault, &session, &raw).unwrap();
+        assert_eq!(reopened_id, identity);
+        assert!(indexed.history().identical(&h));
+        let mut journal =
+            Journal::open(&paths.journal, &auth, |_| panic!("empty"), || Ok(())).unwrap();
+        let first = base.snapshot(&mut journal, &auth).unwrap();
+        let lock = first.current(&vault).unwrap();
+        assert_eq!(
+            journal.append(&auth, b"fixture", || Ok(())),
+            Err(Error::Busy)
+        );
+        drop(lock);
+        journal
+            .append_with_current(&auth, b"fixture", |lock| first.check_locked(lock))
+            .unwrap();
+        let second = base.snapshot(&mut journal, &auth).unwrap();
+        assert_ne!(first.tail(), second.tail());
+        assert!(matches!(first.current(&vault), Err(Error::Conflict)));
+        drop(second.current(&vault).unwrap());
+        let next = checkpoint::seal_local(&session, [3; 32], identity, &h).unwrap();
+        let (_, next_raw, next_paths) = publish_generation_with_current(
+            &vault,
+            &session,
+            [3; 32],
+            identity,
+            &h,
+            &next,
+            Previous::Current(&raw),
+            || Ok(()),
+            |lock| second.check_locked(lock),
+        )
+        .unwrap();
+        assert!(second.current(&vault).is_err());
+        // Retired pointer rejects before replay or any old-generation
+        // anchor confirmation. Never repair old tail after rotation.
+        let old_anchor = fs::read(&paths.anchor).unwrap();
+        assert!(Journal::open_with_current(
+            &paths.journal,
+            &auth,
+            |_| panic!("retired replay"),
+            |lock| base.check_locked(lock),
+            |_| -> Result<()> { panic!("retired owner") }
+        )
+        .is_err());
+        assert_eq!(fs::read(&paths.anchor).unwrap(), old_anchor);
+
+        let (next_base, _, _) = Base::open(&vault, &session, &next_raw).unwrap();
+        let next_auth = JournalAuth::new(&session, identity.vault, [3; 32]).unwrap();
+        let mut next_journal = Journal::open(
+            &next_paths.journal,
+            &next_auth,
+            |_| panic!("empty"),
+            || Ok(()),
+        )
+        .unwrap();
+        let third = next_base.snapshot(&mut next_journal, &next_auth).unwrap();
+        let f = OpenOptions::new()
+            .write(true)
+            .open(&next_paths.checkpoint)
+            .unwrap();
+        let mut altered = next[0];
+        altered ^= 1;
+        f.write_all_at(&[altered], 0).unwrap();
+        assert!(third.current(&vault).is_err());
+    }
+}

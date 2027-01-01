@@ -43,10 +43,28 @@ pub(crate) struct Lease {
     admission: Id,
 }
 
+/// Existing actor reply lifecycle accepts either exact current storage
+/// proof during staged data-safe cutover. No fallback from a failed/stale
+/// native generation to whole-file proof; the active backend fixes the
+/// variant when the response is created. Old backend remains selected
+/// until all native operation/typed provider routes are qualified.
+#[derive(Clone)]
+enum ReplySnapshot{
+    Whole(Arc<Vec<u8>>),
+    Operations(Arc<crate::storage::generation::current::Snapshot>),
+}
+impl ReplySnapshot{
+    fn current(&self,path:&Path)->Result<std::fs::File>{
+        match self{
+            Self::Whole(bytes)=>crate::storage::current(path,bytes.as_slice()),
+            Self::Operations(snapshot)=>snapshot.current(path),
+        }
+    }
+}
 struct Reply {
     bytes: Secret,
     lease: Option<Lease>,
-    snapshot: Option<Arc<Vec<u8>>>,
+    snapshot: Option<ReplySnapshot>,
     promote: Option<Id>,
     copied: bool,
     deadline: u64,
@@ -341,11 +359,11 @@ impl Client {
         // No actor or registry lock during I/O. Recheck authorization
         // under the directory guard, then keep both guards through copy.
         let current = snapshot.as_ref()
-            .map(|bytes| crate::storage::current(&self.path,bytes.as_slice())).transpose();
+            .map(|snapshot| snapshot.current(&self.path)).transpose();
         let mut s = self.shared.get()?;
         // A delayed copy must never revoke a newer session or reply.
         let _guard = match current {
-            Err(err @ (Error::Io | Error::Conflict | Error::Uncertain)) => {
+            Err(err @ (Error::Io | Error::Conflict | Error::Uncertain | Error::Authentication)) => {
                 s.check(lease.session,lease.admission)?;
                 if s.generation != lease.generation { return Err(Error::Locked); }
                 let Phase::Ready(r) = &mut s.phase else { return Err(Error::Missing); };
@@ -769,7 +787,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         bytes.extend_from_slice(&payload);
         s.phase = Phase::Ready(Reply {
             snapshot: if needs_snapshot && code >= 0 {
-                Some(w.engine.as_ref().ok_or(Error::Locked)?.snapshot())
+                Some(ReplySnapshot::Whole(w.engine.as_ref().ok_or(Error::Locked)?.snapshot()))
             } else { None },
             bytes, lease:None, promote, copied:false, code_window,
             deadline: if promote.is_some() || (registration && code >= 0) || (disclosure && code == 0) { deadline } else { 0 },
@@ -780,6 +798,38 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn operation_reply_snapshot_keeps_original_owner_lock_and_rejects_stale_tail(){
+        use crate::engine::operation::NativeVault;
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("vault");
+        let mut vault=NativeVault::create(&path,b"synthetic actor receipt",token().unwrap(),||Ok(())).unwrap();
+        let old=ReplySnapshot::Operations(vault.snapshot());
+        let locked=old.current(&path).unwrap();
+        let item=crate::Item::SecureNote{title:"fixture".into(),body:"synthetic".into()};
+        assert!(matches!(vault.change_local(token().unwrap(),crate::history::Change::Insert(item.clone()),false,||panic!(),||Ok(())),Err(Error::Busy)));
+        drop(locked);
+        vault.change_local(token().unwrap(),crate::history::Change::Insert(item),false,||panic!(),||Ok(())).unwrap();
+        assert!(matches!(old.current(&path),Err(Error::Conflict)));
+        let lease=Lease{key:[1;16],generation:3,session:[2;16],admission:[3;16]};
+        let reply=|proof,lease|Phase::Ready(Reply{bytes:Zeroizing::new(b"synthetic lease".to_vec()),
+            lease:Some(lease),snapshot:Some(proof),promote:None,copied:false,deadline:0,code_window:None});
+        let client=Client{path:path.clone(),shared:Arc::new(Shared{state:Mutex::new(State{
+            used:HashSet::new(),session:lease.session,generation:lease.generation,active:true,closed:false,canceled:false,
+            request:lease.admission,import_key:None,import:None,phase:reply(old,lease)}),
+            wake:Condvar::new()}),worker:Mutex::new(None),import_worker:Mutex::new(None)};
+        assert_eq!(client.copy(lease,15,|_|panic!("stale native disclosure")),Err(Error::Conflict));
+        {let s=client.shared.get().unwrap();assert!(!s.active);assert_eq!(s.generation,4);}
+        let fresh=Lease{generation:4,key:[5;16],admission:[6;16],..lease};
+        let new=ReplySnapshot::Operations(vault.snapshot());
+        {let mut s=client.shared.get().unwrap();s.active=true;s.request=fresh.admission;s.phase=reply(new,fresh);}
+        client.copy(fresh,15,|payload|{
+            assert_eq!(payload,b"synthetic lease");
+            let item=crate::Item::SecureNote{title:"blocked".into(),body:"synthetic".into()};
+            assert!(matches!(vault.change_local(token().unwrap(),crate::history::Change::Insert(item),false,||panic!(),||Ok(())),Err(Error::Busy)));
+        }).unwrap();
+        assert_eq!(client.copy(fresh,15,|_|panic!("duplicate disclosure")),Err(Error::Missing));
+
+    }
     #[test]
     fn lease_requires_original_session_generation_and_unexpired_promotion() {
         let lease = Lease { key:[1;16], generation:3, session:[2;16], admission:[3;16] };

@@ -358,13 +358,33 @@ impl IndexedHistory {
         op: &RevisionOperation,
         durable: impl FnOnce() -> Result<()>,
     ) -> Result<Applied> {
+        self.apply_inner(op, durable, false)
+    }
+    /// Incoming new authenticated writer sequence may carry a semantic
+    /// revision already learned through another writer. Its exact receipt
+    /// still requires a local durable journal cursor advance.
+    pub(crate) fn apply_progress(
+        &mut self,
+        op: &RevisionOperation,
+        durable: impl FnOnce() -> Result<()>,
+    ) -> Result<Applied> {
+        self.apply_inner(op, durable, true)
+    }
+    fn apply_inner(
+        &mut self,
+        op: &RevisionOperation,
+        durable: impl FnOnce() -> Result<()>,
+        durable_replay: bool,
+    ) -> Result<Applied> {
         let row = op.reconstruct_indexed(|id| self.index.lookup(&self.history, id))?;
         if let Some(old) = self.index.lookup(&self.history, row.revision) {
-            return if old.same(&row) {
-                Ok(Applied::Replayed)
-            } else {
-                Err(Error::Conflict)
-            };
+            if !old.same(&row) {
+                return Err(Error::Conflict);
+            }
+            if durable_replay {
+                durable()?;
+            }
+            return Ok(Applied::Replayed);
         }
         if self.index.requests.contains_key(&row.request) {
             return Err(Error::Conflict);

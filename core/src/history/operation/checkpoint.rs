@@ -2,10 +2,10 @@
 //! rotation only; ordinary operations append the already authenticated
 //! semantic delta. Preserves exact revision order, IDs, ancestry, tombstones,
 //! offline conflicts and private portable lineage, not a flat latest view.
-use super::indexed::IndexedHistory;
 use super::*;
+use super::{indexed::IndexedHistory, progress::Frontier};
 use crate::crypto::{operation::OperationCipher, Session};
-const PLAIN: &[u8; 8] = b"MPCP\x01\0\0\0";
+const PLAIN: &[u8; 8] = b"MPCP\x02\0\0\0";
 const LOCAL: &[u8; 8] = b"MPCL\x01\0\0\0";
 const LOCAL_HEADER: usize = 8 + 16 + 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,7 +53,11 @@ fn append(out: &mut Zeroizing<Vec<u8>>, bytes: &[u8]) -> Result<()> {
 /// One app-side linear scan of already validated history. Only rare observed
 /// conflict rows enumerate preceding same-item revisions as required by native
 /// old merge semantics; ordinary operation dependency lookup is indexed.
-fn encode(identity: Identity, history: &History) -> Result<Zeroizing<Vec<u8>>> {
+fn encode_with_progress(
+    identity: Identity,
+    history: &History,
+    progress: &Frontier,
+) -> Result<Zeroizing<Vec<u8>>> {
     history.validate()?;
     identity.validate(history)?;
     let mut bytes = Zeroizing::new(Vec::new());
@@ -115,9 +119,25 @@ fn encode(identity: Identity, history: &History) -> Result<Zeroizing<Vec<u8>>> {
             notes.entry(id).or_insert(row.revision);
         }
     }
+    append(&mut bytes, &progress.encode()?)?;
     Ok(bytes)
 }
+fn encode(identity: Identity, history: &History) -> Result<Zeroizing<Vec<u8>>> {
+    encode_with_progress(identity, history, &Frontier::default())
+}
 fn decode(bytes: &[u8], expected: Option<Id>) -> Result<(Identity, IndexedHistory)> {
+    let (id, h, frontier) = decode_with_progress(bytes, expected)?;
+    // An ordinary history-only consumer is never allowed to silently drop
+    // a real app-local authenticated progress table.
+    if !frontier.is_empty() {
+        return Err(Error::Authentication);
+    }
+    Ok((id, h))
+}
+fn decode_with_progress(
+    bytes: &[u8],
+    expected: Option<Id>,
+) -> Result<(Identity, IndexedHistory, Frontier)> {
     if bytes.len() > MAX_BODY {
         return Err(Error::TooLarge);
     }
@@ -150,12 +170,10 @@ fn decode(bytes: &[u8], expected: Option<Id>) -> Result<(Identity, IndexedHistor
         let op = RevisionOperation::decode(d.slice(len)?)?;
         indexed.checkpoint_row(&op)?;
     }
-    if !d.0.is_empty() {
-        return Err(Error::Authentication);
-    }
+    let progress = Frontier::decode(d.0)?;
     let indexed = indexed.finish_checkpoint()?;
     identity.validate(indexed.history())?;
-    Ok((identity, indexed))
+    Ok((identity, indexed, progress))
 }
 pub(crate) fn seal_local(
     session: &Session,
@@ -163,7 +181,16 @@ pub(crate) fn seal_local(
     identity: Identity,
     history: &History,
 ) -> Result<Vec<u8>> {
-    let mut plain = encode(identity, history)?;
+    seal_local_progress(session, epoch, identity, history, &Frontier::default())
+}
+pub(crate) fn seal_local_progress(
+    session: &Session,
+    epoch: [u8; 32],
+    identity: Identity,
+    history: &History,
+    progress: &Frontier,
+) -> Result<Vec<u8>> {
+    let mut plain = encode_with_progress(identity, history, progress)?;
     let body = OperationCipher::local_checkpoint(session, epoch)?.seal(&mut plain)?;
     let mut out = Vec::with_capacity(LOCAL_HEADER + body.len());
     out.extend_from_slice(LOCAL);
@@ -195,6 +222,18 @@ pub(crate) fn open_local_session(
     bytes: &[u8],
     expected: Option<Id>,
 ) -> Result<(Identity, IndexedHistory)> {
+    let (id, h, progress) = open_local_progress(session, epoch, bytes, expected)?;
+    if !progress.is_empty() {
+        return Err(Error::Authentication);
+    }
+    Ok((id, h))
+}
+pub(crate) fn open_local_progress(
+    session: &Session,
+    epoch: [u8; 32],
+    bytes: &[u8],
+    expected: Option<Id>,
+) -> Result<(Identity, IndexedHistory, Frontier)> {
     if bytes.len() <= LOCAL_HEADER
         || bytes.len() > LOCAL_HEADER + MAX_BODY + 64
         || !bytes.starts_with(LOCAL)
@@ -204,7 +243,7 @@ pub(crate) fn open_local_session(
         return Err(Error::Authentication);
     }
     let plain = OperationCipher::local_checkpoint(session, epoch)?.open(&bytes[LOCAL_HEADER..])?;
-    decode(&plain, expected)
+    decode_with_progress(&plain, expected)
 }
 pub(crate) fn seal_account(
     session: &Session,
