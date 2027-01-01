@@ -52,6 +52,10 @@ bool typoSubstring(std::basic_string_view<C> text, std::basic_string_view<C> nee
   if (needle.size()<3 || needle.size()>128 || text.size()+1<needle.size()) return false;
   const auto n=needle.size();
   for (size_t start=0; start+n-1<=text.size(); ++start) {
+    // A single edit must leave at least one of the first two query
+    // characters in the first two candidate positions (including a swap).
+    if(text[start]!=needle[0] && text[start]!=needle[1] &&
+       text[start+1]!=needle[0] && text[start+1]!=needle[1]) continue;
     const auto tail=text.substr(start);
     size_t i=0;
     while(i<n && i<tail.size() && tail[i]==needle[i]) ++i;

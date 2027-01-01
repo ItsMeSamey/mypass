@@ -443,6 +443,17 @@ inline bool uiTest(Window &w) {
   CHECK(!find(first)->isHidden());
   CHECK(mp::searchRank<char16_t>(u"cbhs",u"chbs",true)==3);
   CHECK(mp::searchRank<char16_t>(u"cbhs",u"chbs",false)==4);
+  // One-edit windows at either boundary and a shortest suffix.
+  for (const auto key : {u"xbc",u"bc",u"bac",u"axbc",u"ac",u"zzbc",u"zzbac"})
+    CHECK(mp::searchRank<char16_t>(key,u"abc",true)==3);
+  for (const auto key : {u"zz",u"zzz",u"xxc",u"c"})
+    CHECK(mp::searchRank<char16_t>(key,u"abc",true)==4);
+  CHECK(mp::searchRank<char16_t>(u"zzé中b",u"中éb",true)==3);
+  CHECK(mp::searchRank<char16_t>(u"xé",u"bé",true)==4);
+  std::u16string capped(128,u'a'), longer(129,u'a');
+  CHECK(mp::searchRank<char16_t>(std::u16string(127,u'a'),capped,true)==3);
+  CHECK(mp::searchRank<char16_t>(capped,longer,true)==4);
+  CHECK(mp::searchRank<char16_t>(std::u16string(u"z")+longer,longer,true)==2);
   for (int best=0; best<=4; ++best)
     for (const auto key : {u"cbhs",u"cbhs.test",u"x.cbhs",u"chbs",u"other"})
       CHECK(mp::searchRank<char16_t>(key,u"cbhs",true,best)==
