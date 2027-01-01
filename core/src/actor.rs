@@ -1245,7 +1245,7 @@ mod recovery_tests {
         let (client,locked) = Client::open(path.clone()).unwrap();
         let auth = call(&client,request(locked,1,Op::Create(pass())),2);
         let first:Id = auth[20..36].try_into().unwrap();
-        *storage::FAIL_NEXT_DIRECTORY_SYNC.lock().unwrap() = Some(path.clone());
+        storage::fail_next_directory_sync(path.clone());
         let note = Item::SecureNote { title:"fixture".into(),body:"synthetic".into() };
         let error = call(&client,request(first,2,Op::Edit(Change::Insert(note))),Error::Uncertain as i32);
         assert_eq!(error.len(),36);

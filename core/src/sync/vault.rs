@@ -2,6 +2,7 @@
 // The old login snapshot is read only for migration. Unknown versions fail closed.
 use super::*;
 use std::collections::BTreeSet;
+pub(crate) mod app_storage;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +47,21 @@ pub(super) fn verify(
     bytes: &[u8],
 ) -> Result<History> {
     Ok(decode(session, account, source, bytes)?.1)
+}
+
+/// One authenticated complete history encoder. Legacy KV remains bounded by
+/// its old framing cap; app-owned head streams use the native crypto limit.
+fn seal_snapshot(
+    account: &str, session: &Session, vault: Id, owner: &str, records: History, limit: usize,
+) -> Result<(History, Vec<u8>)> {
+    let doc = Vault { account: account.into(), device: owner.into(), vault, version: 3, records };
+    let size = crate::history::serialized_size(&doc)?;
+    if size > limit { return Err(Error::TooLarge); }
+    let mut buf = Zeroizing::new(Vec::with_capacity(size));
+    serde_json::to_writer(&mut *buf, &doc).map_err(|_| Error::Invalid)?;
+    let bytes = session.seal_fields(&mut buf)?;
+    if bytes.len() > limit { return Err(Error::TooLarge); }
+    Ok((doc.records, bytes))
 }
 
 pub(super) fn prepare(
@@ -101,24 +117,8 @@ pub(super) fn prepare(
     let bytes = if let Some((_, old)) = own.filter(|(n, _)| *n == records.count()) {
         old
     } else {
-        let doc = Vault {
-            account: account.into(),
-            device: owner.into(),
-            vault: engine.id(),
-            version: 3,
-            records,
-        };
-        let size = crate::history::serialized_size(&doc)?;
-        if size > MAX {
-            return Err(Error::TooLarge);
-        }
-        let mut buf = Zeroizing::new(Vec::with_capacity(size));
-        serde_json::to_writer(&mut *buf, &doc).map_err(|_| Error::Invalid)?;
-        let bytes = session.seal_fields(&mut buf)?;
-        if bytes.len() > MAX {
-            return Err(Error::TooLarge);
-        }
-        records = doc.records;
+        let (history, bytes) = seal_snapshot(account, session, engine.id(), owner, records, MAX)?;
+        records = history;
         bytes
     };
     Ok((records, bytes, supported))
@@ -164,6 +164,15 @@ mod tests {
 
     #[test]
     fn desktop_and_android_sign_with_each_others_synced_passkeys() {
+        cross_device_passkeys(false);
+    }
+
+    #[test]
+    fn desktop_and_android_sign_with_app_owned_passkey_bodies() {
+        cross_device_passkeys(true);
+    }
+
+    fn cross_device_passkeys(app_owned: bool) {
         use crate::portable_ceremony::{
             desktop_assert, desktop_discover, native_assert_after_platform_uv, native_discover,
             DesktopCreate, DesktopRequest, NativeRequest, Registration,
@@ -237,26 +246,43 @@ mod tests {
         for packet in [&a, &b] {
             assert!(!packet.windows(11).any(|s| s == b"example.org"));
         }
+        let heads = if app_owned {
+            Some((
+                app_storage::persist_export(&pa,&account,&da,&session,&desktop,&a,||Ok(())).unwrap(),
+                app_storage::persist_export(&pb,&account,&db,&session,&phone,&b,||Ok(())).unwrap(),
+            ))
+        } else { None };
+        // Locked sender can offer the exact immutable ciphertext without a
+        // master password or unlocked vault. Recipient must authenticate and
+        // durably import inside its own actor before acknowledging.
         drop((desktop, phone, session));
+        let delivered = heads.as_ref().map(|(ha,hb)| {
+            let mut aa=Vec::new();let mut bb=Vec::new();
+            app_storage::open_export(&pa,&account,&da,ha).unwrap().read_to_end(&mut aa).unwrap();
+            app_storage::open_export(&pb,&account,&db,hb).unwrap().read_to_end(&mut bb).unwrap();
+            assert_eq!(aa,a);assert_eq!(bb,b);(aa,bb)
+        });
         let mut desktop = Engine::unlock(&pa, pass, None).unwrap();
         let mut phone = Engine::unlock(&pb, pass, None).unwrap();
-        let peers = [(&da[..], &a[..]), (&db[..], &b[..])];
-        exchange(
-            &account,
-            &key(&account, pass).unwrap(),
-            &mut desktop,
-            &pa,
-            &da,
-            &peers,
-        );
-        exchange(
-            &account,
-            &key(&account, pass).unwrap(),
-            &mut phone,
-            &pb,
-            &db,
-            &peers,
-        );
+        if let (Some((ha,hb)),Some((aa,bb)))=(heads.as_ref(),delivered.as_ref()) {
+            let session=key(&account,pass).unwrap();
+            let denied=desktop.snapshot();
+            assert_eq!(app_storage::accept_body(&pa,&account,&da,&db,&session,&mut desktop,hb,bb,||Err(Error::Canceled)),Err(Error::Canceled));
+            assert_eq!(desktop.snapshot(),denied);
+            app_storage::accept_body(&pa,&account,&da,&db,&session,&mut desktop,hb,bb,||Ok(())).unwrap();
+            app_storage::accept_body(&pb,&account,&db,&da,&session,&mut phone,ha,aa,||Ok(())).unwrap();
+            // Prior bodies are authentic but no longer the current complete
+            // export after receiving the other offline credential.
+            assert_eq!(app_storage::persist_export(&pa,&account,&da,&session,&desktop,&a,||Ok(())),Err(Error::Conflict));
+            assert_eq!(app_storage::persist_export(&pb,&account,&db,&session,&phone,&b,||Ok(())),Err(Error::Conflict));
+            drop((desktop,phone));
+            desktop=Engine::unlock(&pa,pass,None).unwrap();
+            phone=Engine::unlock(&pb,pass,None).unwrap();
+        } else {
+            let peers = [(&da[..], &a[..]), (&db[..], &b[..])];
+            exchange(&account,&key(&account,pass).unwrap(),&mut desktop,&pa,&da,&peers);
+            exchange(&account,&key(&account,pass).unwrap(),&mut phone,&pb,&db,&peers);
+        }
         assert_eq!(desktop.history().count(), 2);
         assert_eq!(phone.history().count(), 2);
 

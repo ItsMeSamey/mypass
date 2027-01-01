@@ -128,8 +128,19 @@ pub(crate) fn write(path: &Path, expected: Option<&[u8]>, new: &[u8]) -> Result<
 
 // Test-only, scoped to one synthetic path. No production fault controls.
 #[cfg(test)]
-pub(crate) static FAIL_NEXT_DIRECTORY_SYNC: std::sync::Mutex<Option<PathBuf>> =
-    std::sync::Mutex::new(None);
+static FAIL_NEXT_DIRECTORY_SYNC: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn fail_next_directory_sync(path: PathBuf) {
+    FAIL_NEXT_DIRECTORY_SYNC.lock().unwrap().push(path);
+}
+
+#[cfg(test)]
+fn take_directory_sync_fault(path:&Path)->bool {
+    let mut fault=FAIL_NEXT_DIRECTORY_SYNC.lock().unwrap();
+    if let Some(i)=fault.iter().position(|p|p==path){fault.swap_remove(i);true}else{false}
+}
 
 /// The guard runs under the writer lock after staging and immediately before
 /// publication. Cancellation after this point cannot retract a published file.
@@ -141,10 +152,7 @@ pub(crate) fn write_guarded(
 ) -> Result<()> {
     #[cfg(test)]
     {
-        let mut fault = FAIL_NEXT_DIRECTORY_SYNC.lock().unwrap();
-        if fault.as_deref() == Some(path) {
-            *fault = None;
-            drop(fault);
+        if take_directory_sync_fault(path) {
             return commit(path, expected, new, before_publish,
                 |_| Err(io::Error::other("synthetic directory sync failure")));
         }
@@ -195,6 +203,102 @@ pub(crate) fn publish_snapshot(
     publish(directory, dest, false, bytes, guard, File::sync_all)?;
     matching_file(dest, bytes).map_err(|_| Error::Uncertain)?;
     Ok(())
+}
+
+/// Confirm an already-published immutable snapshot and its exact source
+/// under one directory writer lock. No cooperating writer can advance the
+/// vault between checking its committed bytes and reading the export.
+#[cfg(feature = "centeral")]
+pub(crate) fn confirm_snapshot(
+    source: &Path, expected: &[u8], dest: &Path, bytes: &[u8],
+    fence: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let directory = lock_directory(parent_dir(source))?;
+    let target_dir = open_directory(parent_dir(dest))?;
+    let a = directory.metadata().map_err(|_| Error::Io)?;
+    let b = target_dir.metadata().map_err(|_| Error::Io)?;
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) { return Err(Error::Invalid); }
+    let original = matching_file(source, expected)?;
+    let export = matching_file(dest, bytes)?;
+    original.sync_all().map_err(|_| Error::Uncertain)?;
+    export.sync_all().map_err(|_| Error::Uncertain)?;
+    directory.sync_all().map_err(|_| Error::Uncertain)?;
+    fence()
+}
+
+#[cfg(feature = "centeral")]
+fn same_regular_state(a:&fs::Metadata,b:&fs::Metadata)->bool {
+    a.is_file() && b.is_file() &&
+    (a.dev(),a.ino(),a.len(),a.mtime(),a.mtime_nsec(),a.ctime(),a.ctime_nsec(),a.mode(),a.uid(),a.nlink()) ==
+    (b.dev(),b.ino(),b.len(),b.mtime(),b.mtime_nsec(),b.ctime(),b.ctime_nsec(),b.mode(),b.uid(),b.nlink())
+}
+
+#[cfg(feature = "centeral")]
+fn stable_matching_file(path:&Path,expected:&[u8])->Result<(File,fs::Metadata)> {
+    let file=OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_NOCTTY).open(path).map_err(|_|Error::Io)?;
+    let before=file.metadata().map_err(|_|Error::Io)?;
+    if !before.is_file()||before.len()!=expected.len() as u64{return Err(Error::Conflict);}
+    matching_reader(&file,expected)?;
+    let after=file.metadata().map_err(|_|Error::Io)?;
+    if !same_regular_state(&before,&after){return Err(Error::Conflict);}
+    Ok((file,after))
+}
+
+#[cfg(feature = "centeral")]
+fn stable_name(file:&File,path:&Path,prior:&fs::Metadata)->Result<()> {
+    let current=file.metadata().map_err(|_|Error::Io)?;
+    let named=fs::symlink_metadata(path).map_err(|_|Error::Io)?;
+    if !same_regular_state(prior,&current)||!same_regular_state(prior,&named){return Err(Error::Conflict);}
+    Ok(())
+}
+
+/// Remove exactly one obsolete immutable export while holding the same
+/// app-private directory lock for source vault and both export descriptors.
+/// The caller supplies the current typed published successor/lease proof;
+/// this helper cannot turn a pathname or stored bytes into authority. The
+/// returned guard must retain that live owner/generation through unlink/fsync.
+#[cfg(feature = "centeral")]
+pub(crate) fn retire_snapshot_pair<G>(
+    source: &Path, expected: &[u8], predecessor: &Path, prior: &[u8],
+    successor: &Path, next: &[u8], fence: impl FnOnce() -> Result<G>,
+) -> Result<()> {
+    if source == predecessor || source == successor || predecessor == successor { return Err(Error::Invalid); }
+    let directory = lock_directory(parent_dir(source))?;
+    let old_dir = open_directory(parent_dir(predecessor))?;
+    let new_dir = open_directory(parent_dir(successor))?;
+    let meta = directory.metadata().map_err(|_| Error::Io)?;
+    for dir in [&old_dir, &new_dir] {
+        let other = dir.metadata().map_err(|_| Error::Io)?;
+        if (meta.dev(),meta.ino()) != (other.dev(),other.ino()) { return Err(Error::Invalid); }
+    }
+    let (original,source_meta) = stable_matching_file(source,expected)?;
+    let (old,old_meta) = stable_matching_file(predecessor,prior)?;
+    let (replacement,next_meta) = stable_matching_file(successor,next)?;
+    if (old_meta.dev(),old_meta.ino()) == (next_meta.dev(),next_meta.ino()) ||
+        old_meta.nlink()!=1 || next_meta.nlink()!=1 ||
+        old_meta.mode()&0o077!=0 || next_meta.mode()&0o077!=0 ||
+        old_meta.uid()!=unsafe{libc::geteuid()} || next_meta.uid()!=unsafe{libc::geteuid()} {
+        return Err(Error::Conflict);
+    }
+    // Durability of unchanged source and replacement is established before
+    // dropping anything. Exact typed proof is a local nonblocking fence, not
+    // a remote request while the app directory lock is held.
+    original.sync_all().map_err(|_| Error::Uncertain)?;
+    replacement.sync_all().map_err(|_| Error::Uncertain)?;
+    directory.sync_all().map_err(|_| Error::Uncertain)?;
+    let owner_guard=fence()?;
+    stable_name(&original,source,&source_meta)?;
+    stable_name(&replacement,successor,&next_meta)?;
+    stable_name(&old,predecessor,&old_meta)?;
+    fs::remove_file(predecessor).map_err(|_| Error::Io)?;
+    // If this fails, the unlink may have happened but its crash durability
+    // is unknown. Caller must reconcile and never claim confirmed retirement.
+    #[cfg(test)]
+    if take_directory_sync_fault(predecessor){return Err(Error::Uncertain);}
+    let result=directory.sync_all().map_err(|_| Error::Uncertain);
+    drop(owner_guard);
+    result
 }
 
 /// Confirm only the exact candidate ciphertext. Sync the same inode we
