@@ -23,6 +23,19 @@ int main(int argc,char **argv){
     item->setData(0,Qt::UserRole+1,"synthetic");
     app.processEvents();
     auto &icons=loader();
+    // Maintained PSL treats private hosting suffixes as tenant boundaries.
+    const QUrl subdomain("https://account.example.org/favicon.ico");
+    CHECK(redirect(subdomain,"https://example.org/",true)==QUrl("https://example.org/"));
+    CHECK(redirect(subdomain,"https://www.example.org/mark.png")==QUrl("https://www.example.org/mark.png"));
+    CHECK(redirect(subdomain,"https://unrelated.example.org/mark.png").isEmpty());
+    const QUrl tenant("https://one.github.io/favicon.ico");
+    CHECK(redirect(tenant,"https://two.github.io/mark.png").isEmpty());
+    CHECK(redirect(tenant,"https://github.io/mark.png").isEmpty());
+    CHECK(mp::site_domain::registrable("login.example.co.uk")=="example.co.uk");
+    CHECK(mp::site_domain::registrable("co.uk").isEmpty());
+    int publicSuffixRequests=0;
+    CHECK(discover("co.uk",[&](const QUrl &,bool,QByteArray &){++publicSuffixRequests;return QByteArray{};}).isNull());
+    CHECK(publicSuffixRequests==0);
     auto idle=[&]{
         QDeadlineTimer limit(12000);
         while(!icons.waiting.isEmpty()&&!limit.hasExpired()){
@@ -42,6 +55,16 @@ int main(int argc,char **argv){
         CHECK(!item->icon(0).isNull());
         CHECK(item->icon(0).pixmap(16,16).toImage().pixelColor(4,4)==QColor(Qt::green));
     }
+    item->setIcon(0,{});
+    mp::favicon(&tree,item,"account.example.org");
+    idle();
+    CHECK(!item->icon(0).isNull());
+    CHECK(item->icon(0).pixmap(16,16).toImage().pixelColor(4,4)==QColor(Qt::green));
+    item->setIcon(0,{});
+    mp::favicon(&tree,item,"touch.example.org");
+    idle();
+    CHECK(!item->icon(0).isNull());
+    CHECK(item->icon(0).pixmap(16,16).toImage().pixelColor(4,4)==QColor(Qt::green));
     mp::favicon(&tree,item,"miss.example.org");
     idle();
     auto entry=icons.memory.object("miss.example.org");

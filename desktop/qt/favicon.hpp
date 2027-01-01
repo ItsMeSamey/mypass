@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include "site_domain.hpp"
 
 namespace mp::site_icons {
 constexpr int Limit=256*1024, Count=512, Parallel=4, Pending=64;
@@ -99,8 +100,9 @@ inline QUrl redirect(const QUrl &origin,const QByteArray &location,bool html=fal
      (html ? (!next.path().isEmpty() && next.path()!="/") :
              !imagePath.match(next.path(QUrl::FullyEncoded)).hasMatch()))return {};
   const auto original=owner.isEmpty()?origin.host(QUrl::EncodeUnicode):owner;
-  const auto alias=original.startsWith("www.")?original.mid(4):"www."+original;
-  return host==original || host==alias ? next : QUrl{};
+  const auto site=site_domain::registrable(original);
+  if(site.isEmpty())return {};
+  return host==original || host==site || host=="www."+site ? next : QUrl{};
 }
 
 // A single visible host owns one cancel token across cache and network.
@@ -228,6 +230,7 @@ inline QByteArray requestBytes(QUrl url,bool html,const Cancel &cancel,QDeadline
 
 template<class Get>
 inline QImage discover(const QString &host,Get get) {
+  if(site_domain::registrable(host).isEmpty())return {};
   QSet<QUrl> visited;
   auto load=[&](QUrl &url,bool html){
     for(int hop=0;hop<=2 && visited.size()<8 && !visited.contains(url);++hop){
@@ -249,6 +252,7 @@ inline QImage discover(const QString &host,Get get) {
   auto links=candidates(page,html,host);
   links.append(page.resolved(QUrl("/favicon.ico")));
   links.append(page.resolved(QUrl("/favicon.png")));
+  links.append(page.resolved(QUrl("/apple-touch-icon.png")));
   for(auto link:links){
     image=decode(load(link,false));
     if(!image.isNull())return image;
