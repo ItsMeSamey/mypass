@@ -34,7 +34,7 @@ rustup target add aarch64-linux-android
 gradle :app:assembleDebug
 ```
 
-Gradle builds and strips the ARM64 Rust helper. Use `gradle :app:packageRelease` for the unsigned release candidate. Each variant requires the matching MySync package and signing identity.
+Gradle builds and strips the ARM64 Rust helper. Use `gradle :app:packageRelease` for `app.itsmesamey.mypass`. Gradle signs releases when `~/.gradle/release.env` supplies the signing settings. The default store is `~/.gradle/release.key`. Each variant requires the matching MySync package and signing identity.
 
 Install the debug APK on an ARM64 device running Android 14 or later. For sync, install MySync from mysync/android/account signed with the same debug key. Join the same account and use the same test master password on both devices. See [sync limits](../Centeral.md).
 

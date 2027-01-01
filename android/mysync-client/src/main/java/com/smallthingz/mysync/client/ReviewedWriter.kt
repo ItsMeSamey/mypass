@@ -10,7 +10,7 @@ import java.io.DataOutputStream
 object ReviewedWriter {
     fun open(context: Context, trust: ProviderTrust): ParcelFileDescriptor {
         check(trust.verifyProvider(context) != null)
-        val uri = Uri.parse("content://com.smallthingz.centeral.ipc/resource-exchange/v1")
+        val uri = Uri.parse("content://app.itsmesamey.mysync.ipc/resource-exchange/v1")
         return checkNotNull(context.contentResolver.openFileDescriptor(uri, "rw"))
     }
 

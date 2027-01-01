@@ -11,7 +11,7 @@ import android.os.ParcelFileDescriptor
 /** Build 17 transport for the reviewed MyPass writer. No arbitrary URI or method. */
 class LegacyVault(context: Context, private val trust: ProviderTrust) {
     private val app = context.applicationContext
-    private val qa = app.packageName == "dev.mypass.syncqa"
+    private val qa = app.packageName == "app.itsmesamey.mypass.syncqa"
     val provider = trust.packageName + if (qa) ".syncqa" else ""
     private val uri = Uri.parse("content://$provider.passwords")
 

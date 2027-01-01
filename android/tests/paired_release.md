@@ -4,7 +4,7 @@ Reserve an exclusive device window. Use a fresh disposable Android user on a ded
 
 ## Production entry points
 
-Use the signed release app `dev.mypass` and its approved MySync provider. Verify the application signing certificate against the authorized release receipt, the version and the provider's reviewed own-data grant before starting. The exact release receiver is `dev.mypass/.ProbeControl` with action `dev.mypass.KV_STATUS`, gated by Android's DUMP permission. It reads encrypted frames without publishing. The debug variant `dev.mypass.syncqa` uses a different provider and cannot qualify this route. Do not change package IDs, signer pins or grants to make a test pass.
+Use the signed release app `app.itsmesamey.mypass` and its approved MySync provider. Verify the application signing certificate against the authorized release receipt, the version and the provider's reviewed own-data grant before starting. The exact release receiver is `app.itsmesamey.mypass/dev.mypass.ProbeControl` with action `dev.mypass.KV_STATUS`, gated by Android's DUMP permission. It reads encrypted frames without publishing. The debug variant `app.itsmesamey.mypass.syncqa` uses a different provider and cannot qualify this route. Do not change package IDs, signer pins or grants to make a test pass.
 
 On Linux verify the packaged MyPass executable, versioned libmysync.so.1 and the paired provider. Run `/usr/bin/mypass registry list >/dev/null` as the test user. It must succeed before setup. Run the Python diagnostic in the same session so it resolves the same library and provider. Use the application UI on both devices for all mutations. Keep any temporary master password unique to this disposable fixture. Never put it on a command line or capture it in logs.
 
@@ -22,7 +22,7 @@ capture_pair() (
     test "$QA_USER" -ge 10
     test "$(adb -s "${QA_SERIAL:?}" shell am get-current-user | tr -d '\r')" = "$QA_USER"
     adb -s "$QA_SERIAL" shell am broadcast --user "$QA_USER" \
-        -a dev.mypass.KV_STATUS -n dev.mypass/.ProbeControl >"$receipts/$1.android"
+        -a dev.mypass.KV_STATUS -n app.itsmesamey.mypass/dev.mypass.ProbeControl >"$receipts/$1.android"
     python3 -IB android/tests/kv_status.py >"$receipts/$1.linux"
 )
 ```

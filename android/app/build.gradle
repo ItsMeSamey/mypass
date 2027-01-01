@@ -18,6 +18,8 @@ def buildNative = tasks.register('buildNative', Exec) {
 }
 tasks.named('preBuild').configure { dependsOn buildNative }
 
+apply from: '../release-signing.gradle'
+
 android {
     namespace = 'dev.mypass'
     testOptions.unitTests.includeAndroidResources = true
@@ -30,7 +32,7 @@ android {
         }
     }
     defaultConfig {
-        applicationId = 'dev.mypass'
+        applicationId = 'app.itsmesamey.mypass'
         minSdk = 34
         // build-native.sh produces the MyPass core for ARM64 only.
         ndk { abiFilters.add("arm64-v8a") }

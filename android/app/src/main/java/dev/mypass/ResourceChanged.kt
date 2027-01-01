@@ -14,13 +14,13 @@ internal data class SyncOwner(val account: String, val local: String?)
 
 // The release apps share a signing certificate. The pin comes from the
 // reviewed distribution, never from a provider's response or its APK.
-internal val syncTrust = ProviderTrust("com.smallthingz.centeral",
+internal val syncTrust = ProviderTrust("app.itsmesamey.mysync",
     "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe")
 
 internal val Context.legacyVault get() = LegacyVault(this, syncTrust)
 
 internal fun Context.reviewedProvider(): Boolean {
-    if (packageName != "dev.mypass") return false
+    if (packageName != "app.itsmesamey.mypass") return false
     if (syncPrefs.contains("local")) return true
     // Detect support before a pass. Never downgrade on denial or an ambiguous write.
     val permission = try { packageManager.getPermissionInfo(MySyncClient.OWN_DATA_PERMISSION, 0) }

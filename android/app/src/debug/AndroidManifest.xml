@@ -1,13 +1,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <uses-permission android:name="com.smallthingz.centeral.syncqa.permission.SYNC"/>
+    <uses-permission android:name="app.itsmesamey.mysync.syncqa.permission.SYNC"/>
     <queries>
-        <package android:name="com.smallthingz.centeral.syncqa"/>
+        <package android:name="app.itsmesamey.mysync.syncqa"/>
     </queries>
     <application>
         <receiver android:name="dev.mypass.PasswordsChanged" android:exported="true"
-            android:permission="com.smallthingz.centeral.syncqa.permission.SYNC">
+            android:permission="app.itsmesamey.mysync.syncqa.permission.SYNC">
             <intent-filter>
-                <action android:name="com.smallthingz.centeral.syncqa.PASSWORDS_CHANGED"/>
+                <action android:name="app.itsmesamey.mysync.syncqa.PASSWORDS_CHANGED"/>
             </intent-filter>
         </receiver>
     </application>

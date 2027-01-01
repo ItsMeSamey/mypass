@@ -4,7 +4,7 @@ With the MyPass-capable libmysync installed, run this as the signed-in Linux use
 
 ```sh
 python3 android/tests/kv_status.py
-am broadcast --user 0 -a dev.mypass.KV_STATUS -n dev.mypass/.ProbeControl
+am broadcast --user 0 -a dev.mypass.KV_STATUS -n app.itsmesamey.mypass/dev.mypass.ProbeControl
 ```
 
 For a pair of devices, each should report one local and one remote snapshot and the same tag. This compares encrypted bytes. It cannot prove fresh delivery, unlock success or that a specific entry was merged.
@@ -18,8 +18,8 @@ Use a paired phone and Linux desktop with the updated Centeral provider and watc
 Only the Android system DUMP permission can arm, check or clear the probe. On the phone, run in an authorized shell.
 
 ```sh
-am broadcast -n dev.mypass/.ProbeControl -a dev.mypass.CLEAR
-am broadcast -n dev.mypass/.ProbeControl -a dev.mypass.ARM
+am broadcast -n app.itsmesamey.mypass/dev.mypass.ProbeControl -a dev.mypass.CLEAR
+am broadcast -n app.itsmesamey.mypass/dev.mypass.ProbeControl -a dev.mypass.ARM
 ```
 
 Expect OFF then ARMED. Within five minutes, run on Linux as the signed-in user with absolute paths to the installed helpers.
@@ -31,8 +31,8 @@ python3 closed_probe.py /path/to/mysync /path/to/mypass-sync
 Wait for PUBLISHED, WATCHER_RECEIVED and ROUND_TRIP_VERIFIED. Check the phone for DELIVERED and always clear its slot afterward, including after a failed run.
 
 ```sh
-am broadcast -n dev.mypass/.ProbeControl -a dev.mypass.STATUS
-am broadcast -n dev.mypass/.ProbeControl -a dev.mypass.CLEAR
+am broadcast -n app.itsmesamey.mypass/dev.mypass.ProbeControl -a dev.mypass.STATUS
+am broadcast -n app.itsmesamey.mypass/dev.mypass.ProbeControl -a dev.mypass.CLEAR
 ```
 
 - The control receiver runs in its own process. STATUS reads only the local diagnostic state. The normal signed Centeral watcher event wakes MyPass through PasswordsChanged.

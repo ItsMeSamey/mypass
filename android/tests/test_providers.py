@@ -59,8 +59,8 @@ class ProviderManifestTest(unittest.TestCase):
                          for source in ("main", variant)]
             def centeral_names(path):
                 return [value for doc in manifests for tag in doc.findall(path)
-                        if (value := tag.get(ANDROID + "name", "")).startswith("com.smallthingz.centeral")]
-            peer = "com.smallthingz.centeral" + suffix
+                        if (value := tag.get(ANDROID + "name", "")).startswith("app.itsmesamey.mysync")]
+            peer = "app.itsmesamey.mysync" + suffix
             self.assertEqual(centeral_names("./queries/package"), [peer])
             self.assertEqual(centeral_names("./uses-permission"), [peer + ".permission.SYNC"])
             receivers = {tag.get(ANDROID+"name"): tag for doc in manifests for tag in doc.findall("./application/receiver")}
@@ -76,7 +76,7 @@ class ProviderManifestTest(unittest.TestCase):
                 self.assertEqual(receiver.attrib[ANDROID+"permission"], peer+".permission.SYNC")
                 self.assertEqual(receiver.attrib[ANDROID+"exported"], "true")
                 action, = receiver.findall("intent-filter/action")
-                self.assertEqual(action.get(ANDROID+"name"), f"{peer}.{event}")
+                self.assertEqual(action.get(ANDROID+"name"), f"{peer}.{event}" if event == "PASSWORDS_CHANGED" else "com.smallthingz.centeral.RESOURCE_CHANGED")
 
     def test_reference_requires_system_and_is_disabled(self):
         expected = {

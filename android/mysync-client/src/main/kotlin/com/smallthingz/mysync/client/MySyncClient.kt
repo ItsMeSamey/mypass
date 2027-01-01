@@ -83,8 +83,8 @@ internal class Duplex(private val descriptor: ParcelFileDescriptor) : Closeable 
         try { sink.close() } catch (_: IOException) { }
     }
 }
-private val exchange by lazy { Uri.parse("content://com.smallthingz.centeral.ipc/resource-exchange/v1") }
-private val authority by lazy { Uri.parse("content://com.smallthingz.centeral.ipc") }
+private val exchange by lazy { Uri.parse("content://app.itsmesamey.mysync.ipc/resource-exchange/v1") }
+private val authority by lazy { Uri.parse("content://app.itsmesamey.mysync.ipc") }
 
 private fun <T> submit(timeoutMillis: Long, run: (Pending<T>) -> Result<T>): Call<T> {
     require(timeoutMillis in 1..60_000)
@@ -120,8 +120,8 @@ private fun probe(connection: Duplex): Identity = inspectWire(connection.input, 
 class MySyncClient(context: Context, val identity: Identity, private val trust: ProviderTrust) {
     private val app = context.applicationContext
     companion object {
-        const val OWN_DATA_PERMISSION = "com.smallthingz.centeral.permission.OWN_DATA"
-        const val WAKE_PERMISSION = "com.smallthingz.centeral.permission.SYNC"
+        const val OWN_DATA_PERMISSION = "app.itsmesamey.mysync.permission.OWN_DATA"
+        const val WAKE_PERMISSION = "app.itsmesamey.mysync.permission.SYNC"
         const val WAKE_ACTION = "com.smallthingz.centeral.RESOURCE_CHANGED"
 
         /** Capture a fresh pass identity; compare account/local against the persisted owner before use. */

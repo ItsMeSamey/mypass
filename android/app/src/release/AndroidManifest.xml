@@ -1,19 +1,19 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <uses-permission android:name="com.smallthingz.centeral.permission.SYNC"/>
+    <uses-permission android:name="app.itsmesamey.mysync.permission.SYNC"/>
     <queries>
-        <package android:name="com.smallthingz.centeral"/>
+        <package android:name="app.itsmesamey.mysync"/>
     </queries>
     <application>
         <receiver android:name="dev.mypass.ResourceChanged" android:exported="true"
-            android:permission="com.smallthingz.centeral.permission.SYNC">
+            android:permission="app.itsmesamey.mysync.permission.SYNC">
             <intent-filter>
                 <action android:name="com.smallthingz.centeral.RESOURCE_CHANGED"/>
             </intent-filter>
         </receiver>
         <receiver android:name="dev.mypass.PasswordsChanged" android:exported="true"
-            android:permission="com.smallthingz.centeral.permission.SYNC">
+            android:permission="app.itsmesamey.mysync.permission.SYNC">
             <intent-filter>
-                <action android:name="com.smallthingz.centeral.PASSWORDS_CHANGED"/>
+                <action android:name="app.itsmesamey.mysync.PASSWORDS_CHANGED"/>
             </intent-filter>
         </receiver>
     </application>
