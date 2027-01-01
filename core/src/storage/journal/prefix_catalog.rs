@@ -152,11 +152,19 @@ pub(crate) fn persist<G>(
     index: &AppendIndex,
     owner: impl FnOnce() -> Result<G>,
 ) -> Result<()> {
+    persist_with_current(base, staged, index, |_| owner())
+}
+pub(crate) fn persist_with_current<G>(
+    base: &Path,
+    staged: &Staged,
+    index: &AppendIndex,
+    owner: impl FnOnce(&File) -> Result<G>,
+) -> Result<()> {
     if check(staged.head, &staged.bytes)? != staged.prefix {
         return Err(Error::Authentication);
     }
     let directory = lock_directory(parent_dir(base))?;
-    let _owner = owner()?;
+    let _owner = owner(&directory)?;
     let index_path = index_path(base, staged.prefix.generation)?;
     index.confirm_locked(&index_path, staged.head.scope, staged.prefix, &directory)?;
     let path = catalog_path(base, staged.head)?;

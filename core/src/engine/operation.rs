@@ -23,6 +23,7 @@ use crate::{
         },
     },
 };
+use sha2::Digest;
 use std::{fs::File, path::PathBuf};
 
 fn epoch() -> Result<[u8; 32]> {
@@ -50,6 +51,153 @@ pub(crate) struct SealedOrigin {
     pub meta: Authenticated,
     pub ciphertext: Vec<u8>,
 }
+pub(crate) enum HiddenMutation {
+    Attachment { name: String, content: String },
+    Archive(bool),
+}
+impl HiddenMutation {
+    fn apply(
+        self,
+        index: &mut IndexedHistory,
+        request: Id,
+        parent: ItemRef,
+        durable: impl FnOnce(&RevisionOperation) -> Result<()>,
+    ) -> Result<Receipt> {
+        match self {
+            Self::Attachment { name, content } => {
+                index.attachment(request, parent, name, content, durable)
+            }
+            Self::Archive(archived) => index.archive(request, parent, archived, durable),
+        }
+    }
+}
+pub(crate) enum PortableMutation<'a> {
+    Edit(&'a crate::portable_edit::Edit),
+    Form(&'a [crate::portable_edit::Edit]),
+    Undo,
+}
+impl PortableMutation<'_> {
+    fn apply(
+        self,
+        index: &mut IndexedHistory,
+        request: Id,
+        base: ItemRef,
+        confirm: impl FnOnce() -> Result<()>,
+        durable: impl FnOnce(&RevisionOperation) -> Result<()>,
+    ) -> Result<Option<Receipt>> {
+        match self {
+            Self::Edit(edit) => index.edit_portable(request, base, edit, confirm, durable),
+            Self::Form(edits) => index.edit_portable_form(request, base, edits, confirm, durable),
+            Self::Undo => index.undo_portable(request, base, confirm, durable),
+        }
+    }
+}
+/// The only ordinary local encrypted write path for every native mutation.
+/// Caller has staged exact semantic operations and owns current actor fence.
+fn append_local<G>(
+    journal: &mut Journal,
+    auth: &JournalAuth,
+    current: &Snapshot,
+    cipher: &OperationCipher,
+    mut plain: Zeroizing<Vec<u8>>,
+    owner: impl FnOnce() -> Result<G>,
+) -> Result<()> {
+    let body = Record::local(cipher.seal(&mut plain)?)?;
+    journal.append_with_current(auth, &body, |dir| {
+        current.check_locked(dir)?;
+        owner()
+    })?;
+    Ok(())
+}
+/// Exact app-only derived source location after native durable append.
+/// No provider path, plaintext, key or per-item provider persistence.
+struct OriginLocation {
+    descriptor: AccountRef,
+    cursor: crate::history::operation::progress::Cursor,
+    prior: crate::storage::journal::Tail,
+}
+pub(crate) struct CommittedOffer {
+    pub entry: crate::storage::journal::locked_catalog::Entry,
+    pub cursor: crate::history::operation::progress::Cursor,
+    pub current: Arc<Snapshot>,
+}
+impl CommittedOffer {
+    /// Derived index is app-owned and may fail independently after native
+    /// commit. Caller records dirty/rebuild on error, never retries the
+    /// already committed password operation. Exact current generation proof
+    /// takes part in original derived index directory lock.
+    pub(crate) fn append_index<G>(
+        &self,
+        index: &mut crate::storage::journal::prefix_index::AppendIndex,
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<crate::storage::journal::prefix_index::Prefix> {
+        index.append_with_current(self.entry, |dir| {
+            self.current.check_locked(dir)?;
+            owner()
+        })
+    }
+}
+impl OriginLocation {
+    fn offer(self, epoch: [u8; 32], current: Arc<Snapshot>) -> CommittedOffer {
+        let scope = crate::storage::journal::locked_catalog::Scope {
+            account: self.descriptor.account,
+            incarnation: self.descriptor.incarnation,
+            writer: self.descriptor.writer,
+        };
+        let child_key =
+            crate::storage::journal::prefix_index::child_key(scope, self.cursor.sequence);
+        CommittedOffer {
+            entry: crate::storage::journal::locked_catalog::Entry {
+                child_key,
+                digest: self.descriptor.digest,
+                len: self.descriptor.len,
+                epoch,
+                prior: self.prior,
+            },
+            cursor: self.cursor,
+            current,
+        }
+    }
+}
+/// The only linked-origin write path: one account-sealed app-owned operation
+/// or affected bulk transaction, one Journal+anchor, exact current owner.
+fn append_account<G>(
+    journal: &mut Journal,
+    auth: &JournalAuth,
+    current: &Snapshot,
+    frontier: &mut Frontier,
+    writer: crate::history::operation::progress::Writer,
+    plain: Zeroizing<Vec<u8>>,
+    seal: impl FnOnce(
+        Option<crate::history::operation::progress::Cursor>,
+        &[u8],
+    ) -> Result<SealedOrigin>,
+    owner: impl FnOnce() -> Result<G>,
+) -> Result<OriginLocation> {
+    let prior = journal.tail()?;
+    let sealed = seal(frontier.current(writer), &plain)?;
+    if sealed.meta.writer != writer {
+        return Err(Error::Authentication);
+    }
+    let cursor = sealed.meta.current;
+    let prepared = frontier.prepare_origin(sealed.meta, &plain)?;
+    let (descriptor, body) = Record::account(
+        writer.account,
+        writer.incarnation,
+        writer.writer,
+        sealed.ciphertext,
+    )?;
+    journal.append_with_current(auth, &body, |dir| {
+        current.check_locked(dir)?;
+        owner()
+    })?;
+    prepared.commit();
+    Ok(OriginLocation {
+        descriptor,
+        cursor,
+        prior,
+    })
+}
 pub(crate) struct NativeVault {
     path: PathBuf,
     session: Session,
@@ -61,6 +209,7 @@ pub(crate) struct NativeVault {
     auth: JournalAuth,
     history: IndexedHistory,
     frontier: Frontier,
+    legacy_progress: crate::history::operation::migration::Progress,
 }
 impl NativeVault {
     pub(crate) fn history(&self) -> &History {
@@ -196,6 +345,10 @@ impl NativeVault {
         live: impl FnOnce() -> Result<G>,
     ) -> Result<Self> {
         let (base, identity, mut history, mut frontier) = Base::open_progress(path, &session, raw)?;
+        use crate::history::operation::migration::{self, Admission, FinalAdmission};
+        let mut legacy_progress = migration::Progress::default();
+        let reserved = [identity.created_by, identity.migrated_by.unwrap_or([0; 16])];
+
         let auth = JournalAuth::new(&session, identity.vault, pointer.epoch)?;
         let local = OperationCipher::local(&session, identity.vault, pointer.epoch)?;
         // No app state/receipt is visible until the complete authenticated
@@ -207,12 +360,90 @@ impl NativeVault {
                 match Record::decode(record)? {
                     Record::Local(ciphertext) => {
                         let plain = local.open(ciphertext)?;
-                        let op = RevisionOperation::decode(&plain)?;
-                        if matches!(op.request_id(), r if r==identity.created_by || Some(r)==identity.migrated_by)
-                        {
-                            return Err(Error::Authentication);
+                        use crate::history::operation::progress;
+                        if progress::is_checkpoint_record(&plain) {
+                            let (writer, successor, prior, ops) =
+                                progress::decode_checkpoint_record(&plain)?;
+                            if ops.iter().any(|op| reserved.contains(&op.request_id())) {
+                                return Err(Error::Authentication);
+                            }
+                            let prepared = frontier.prepare_checkpoint(writer, successor, prior)?;
+                            if !ops.is_empty() {
+                                history.apply_batch(&ops, || Ok(()), || Ok(()))?;
+                            }
+                            if let Some(prepared) = prepared {
+                                prepared.commit();
+                            }
+                            return Ok(());
                         }
-                        history.apply(&op, || Ok(()))?;
+                        if migration::is_record(&plain) {
+                            let (page, ops) = migration::decode(&plain)?;
+                            if ops.iter().any(|op| reserved.contains(&op.request_id())) {
+                                return Err(Error::Authentication);
+                            }
+                            match legacy_progress.prepare(page)? {
+                                Admission::New(prepared) => {
+                                    if !ops.is_empty() {
+                                        history.apply_batch(&ops, || Ok(()), || Ok(()))?;
+                                    }
+                                    prepared.commit();
+                                }
+                                Admission::Replay => {
+                                    if !ops.is_empty()
+                                        && history.apply_batch(
+                                            &ops,
+                                            || Ok(()),
+                                            || Err(Error::Authentication),
+                                        )? != 0
+                                    {
+                                        return Err(Error::Authentication);
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        if migration::is_final(&plain) {
+                            let (required, coverage, ops) = migration::decode_final(&plain)?;
+                            match legacy_progress.finish(&required, coverage)? {
+                                FinalAdmission::New(prepared) => {
+                                    history.converge_legacy_once(&reserved, |expected| {
+                                        if expected.len() != ops.len() {
+                                            return Err(Error::Authentication);
+                                        }
+                                        for (a, b) in expected.iter().zip(&ops) {
+                                            if *a.encode()? != *b.encode()? {
+                                                return Err(Error::Authentication);
+                                            }
+                                        }
+                                        Ok(())
+                                    })?;
+                                    prepared.commit();
+                                }
+                                FinalAdmission::Replay => {
+                                    if !ops.is_empty()
+                                        && history.apply_batch(
+                                            &ops,
+                                            || Ok(()),
+                                            || Err(Error::Authentication),
+                                        )? != 0
+                                    {
+                                        return Err(Error::Authentication);
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        let op = crate::history::operation::batch::Semantic::decode(&plain)?;
+                        op.validate(|op| {
+                            if op.request_id() == identity.created_by
+                                || Some(op.request_id()) == identity.migrated_by
+                            {
+                                Err(Error::Authentication)
+                            } else {
+                                Ok(())
+                            }
+                        })?;
+                        op.apply(&mut history, || Ok(()), || Ok(()), false)?;
                     }
                     Record::Account(descriptor, ciphertext) => {
                         let incoming = open_account(descriptor, ciphertext)?;
@@ -257,6 +488,7 @@ impl NativeVault {
             auth,
             history,
             frontier,
+            legacy_progress,
         })
     }
     fn refresh(&mut self) -> Result<()> {
@@ -316,12 +548,7 @@ impl NativeVault {
             live()
         };
         let durable = |op: &RevisionOperation| {
-            let mut plain = op.encode()?;
-            let body = Record::local(cipher.seal(&mut plain)?)?;
-            journal.append_with_current(auth, &body, |dir| {
-                current.check_locked(dir)?;
-                owner()
-            })?;
+            append_local(journal, auth, current, &cipher, op.encode()?, owner)?;
             Ok(())
         };
         let result = if typed_totp {
@@ -344,6 +571,16 @@ impl NativeVault {
         live: impl FnOnce() -> Result<()>,
         owner: impl FnOnce() -> Result<G>,
     ) -> Result<Option<Receipt>> {
+        self.edit_portable_local(request, base, PortableMutation::Edit(edit), live, owner)
+    }
+    pub(crate) fn edit_portable_local<G>(
+        &mut self,
+        request: Id,
+        base: ItemRef,
+        mutation: PortableMutation<'_>,
+        live: impl FnOnce() -> Result<()>,
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<Option<Receipt>> {
         if self.reserved(request) {
             return Err(Error::Conflict);
         }
@@ -352,21 +589,16 @@ impl NativeVault {
         let auth = &self.auth;
         let journal = &mut self.journal;
         let cipher = OperationCipher::local(&self.session, self.identity.vault, self.epoch)?;
-        let result = self.history.edit_portable(
+        let result = mutation.apply(
+            &mut self.history,
             request,
             base,
-            edit,
             || {
                 let _guard = current.current(path)?;
                 live()
             },
             |op| {
-                let mut plain = op.encode()?;
-                let body = Record::local(cipher.seal(&mut plain)?)?;
-                journal.append_with_current(auth, &body, |dir| {
-                    current.check_locked(dir)?;
-                    owner()
-                })?;
+                append_local(journal, auth, current, &cipher, op.encode()?, owner)?;
                 Ok(())
             },
         )?;
@@ -374,6 +606,395 @@ impl NativeVault {
             self.refresh()?;
         }
         Ok(result)
+    }
+    pub(crate) fn edit_portable_account<G>(
+        &mut self,
+        request: Id,
+        base: ItemRef,
+        mutation: PortableMutation<'_>,
+        writer: crate::history::operation::progress::Writer,
+        seal: impl FnOnce(
+            Option<crate::history::operation::progress::Cursor>,
+            &[u8],
+        ) -> Result<SealedOrigin>,
+        live: impl FnOnce() -> Result<()>,
+        owner: impl FnOnce() -> Result<G>,
+        on_offer: impl FnOnce(CommittedOffer),
+    ) -> Result<Option<Receipt>> {
+        if self.reserved(request) {
+            return Err(Error::Conflict);
+        }
+        let current = &self.current;
+        let path = &self.path;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let frontier = &mut self.frontier;
+        let mut offer = None;
+        let result = mutation.apply(
+            &mut self.history,
+            request,
+            base,
+            || {
+                let _guard = current.current(path)?;
+                live()
+            },
+            |op| {
+                offer = Some(append_account(
+                    journal,
+                    auth,
+                    current,
+                    frontier,
+                    writer,
+                    op.encode()?,
+                    seal,
+                    owner,
+                )?);
+                Ok(())
+            },
+        )?;
+        if result.is_some() {
+            self.refresh()?;
+        }
+        if let Some(offer) = offer {
+            on_offer(offer.offer(self.epoch, self.current.clone()));
+        }
+        Ok(result)
+    }
+    /// Native passkey registration already validates platform UV/RP/selected
+    /// generation before reaching this exact reviewed single Plan. No
+    /// implicit restore and no whole-history write.
+    pub(crate) fn insert_portable_single<G>(
+        &mut self,
+        plan: &crate::portable_import::Plan,
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<Receipt> {
+        let current = &self.current;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let cipher = OperationCipher::local(&self.session, self.identity.vault, self.epoch)?;
+        let reserved = [
+            self.identity.created_by,
+            self.identity.migrated_by.unwrap_or([0; 16]),
+        ];
+        let result = self.history.insert_portable_single(plan, &reserved, |op| {
+            append_local(journal, auth, current, &cipher, op.encode()?, owner)?;
+            Ok(())
+        })?;
+        self.refresh()?;
+        Ok(result)
+    }
+    pub(crate) fn insert_portable_single_account<G>(
+        &mut self,
+        plan: &crate::portable_import::Plan,
+        writer: crate::history::operation::progress::Writer,
+        seal: impl FnOnce(
+            Option<crate::history::operation::progress::Cursor>,
+            &[u8],
+        ) -> Result<SealedOrigin>,
+        owner: impl FnOnce() -> Result<G>,
+        on_offer: impl FnOnce(CommittedOffer),
+    ) -> Result<Receipt> {
+        let current = &self.current;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let frontier = &mut self.frontier;
+        let mut offer = None;
+        let reserved = [
+            self.identity.created_by,
+            self.identity.migrated_by.unwrap_or([0; 16]),
+        ];
+        let result = self.history.insert_portable_single(plan, &reserved, |op| {
+            offer = Some(append_account(
+                journal,
+                auth,
+                current,
+                frontier,
+                writer,
+                op.encode()?,
+                seal,
+                owner,
+            )?);
+            Ok(())
+        })?;
+        self.refresh()?;
+        if let Some(offer) = offer {
+            on_offer(offer.offer(self.epoch, self.current.clone()));
+        }
+        Ok(result)
+    }
+    pub(crate) fn hidden_local<G>(
+        &mut self,
+        request: Id,
+        parent: ItemRef,
+        mutation: HiddenMutation,
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<Receipt> {
+        if self.reserved(request) {
+            return Err(Error::Conflict);
+        }
+        let current = &self.current;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let cipher = OperationCipher::local(&self.session, self.identity.vault, self.epoch)?;
+        let result = mutation.apply(&mut self.history, request, parent, |op| {
+            append_local(journal, auth, current, &cipher, op.encode()?, owner)?;
+            Ok(())
+        })?;
+        self.refresh()?;
+        Ok(result)
+    }
+    pub(crate) fn hidden_account<G>(
+        &mut self,
+        request: Id,
+        parent: ItemRef,
+        mutation: HiddenMutation,
+        writer: crate::history::operation::progress::Writer,
+        seal: impl FnOnce(
+            Option<crate::history::operation::progress::Cursor>,
+            &[u8],
+        ) -> Result<SealedOrigin>,
+        owner: impl FnOnce() -> Result<G>,
+        on_offer: impl FnOnce(CommittedOffer),
+    ) -> Result<Receipt> {
+        if self.reserved(request) {
+            return Err(Error::Conflict);
+        }
+        let current = &self.current;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let frontier = &mut self.frontier;
+        let mut offer = None;
+        let result = mutation.apply(&mut self.history, request, parent, |op| {
+            offer = Some(append_account(
+                journal,
+                auth,
+                current,
+                frontier,
+                writer,
+                op.encode()?,
+                seal,
+                owner,
+            )?);
+            Ok(())
+        })?;
+        self.refresh()?;
+        if let Some(offer) = offer {
+            on_offer(offer.offer(self.epoch, self.current.clone()));
+        }
+        Ok(result)
+    }
+    /// Exact local portable bulk source import, including original
+    /// tombstones. One app-owned journal record for affected revisions.
+    pub(crate) fn import_portable<G>(
+        &mut self,
+        plan: &crate::portable_import::Plan,
+        live: impl FnOnce() -> Result<()>,
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<usize> {
+        let current = &self.current;
+        let path = &self.path;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let cipher = OperationCipher::local(&self.session, self.identity.vault, self.epoch)?;
+        let reserved = [
+            self.identity.created_by,
+            self.identity.migrated_by.unwrap_or([0; 16]),
+        ];
+        let inserted = self
+            .history
+            .import_portable_batch(
+                plan,
+                &reserved,
+                || {
+                    let _guard = current.current(path)?;
+                    live()
+                },
+                |ops| {
+                    append_local(
+                        journal,
+                        auth,
+                        current,
+                        &cipher,
+                        crate::history::operation::batch::encode(ops)?,
+                        owner,
+                    )?;
+                    Ok(())
+                },
+            )
+            .map_err(|e| {
+                if e == Error::Conflict {
+                    Error::ImportConflict
+                } else {
+                    e
+                }
+            })?;
+        if inserted > 0 {
+            self.refresh()?;
+        }
+        Ok(inserted)
+    }
+    pub(crate) fn import_portable_account<G>(
+        &mut self,
+        plan: &crate::portable_import::Plan,
+        writer: crate::history::operation::progress::Writer,
+        seal: impl FnOnce(
+            Option<crate::history::operation::progress::Cursor>,
+            &[u8],
+        ) -> Result<SealedOrigin>,
+        live: impl FnOnce() -> Result<()>,
+        owner: impl FnOnce() -> Result<G>,
+        on_offer: impl FnOnce(CommittedOffer),
+    ) -> Result<usize> {
+        let current = &self.current;
+        let path = &self.path;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let frontier = &mut self.frontier;
+        let mut offer = None;
+        let reserved = [
+            self.identity.created_by,
+            self.identity.migrated_by.unwrap_or([0; 16]),
+        ];
+        let inserted = self
+            .history
+            .import_portable_batch(
+                plan,
+                &reserved,
+                || {
+                    let _guard = current.current(path)?;
+                    live()
+                },
+                |ops| {
+                    offer = Some(append_account(
+                        journal,
+                        auth,
+                        current,
+                        frontier,
+                        writer,
+                        crate::history::operation::batch::encode(ops)?,
+                        seal,
+                        owner,
+                    )?);
+                    Ok(())
+                },
+            )
+            .map_err(|e| {
+                if e == Error::Conflict {
+                    Error::ImportConflict
+                } else {
+                    e
+                }
+            })?;
+        if inserted > 0 {
+            self.refresh()?;
+        }
+        if let Some(offer) = offer {
+            on_offer(offer.offer(self.epoch, self.current.clone()));
+        }
+        Ok(inserted)
+    }
+    /// Local atomic move-to-trash/restore transaction, only affected
+    /// revisions in one app journal record. Replay confirms old durable
+    /// whole transaction, never manufacture a new operation.
+    pub(crate) fn move_batch<G>(
+        &mut self,
+        request: Id,
+        items: &[ItemRef],
+        trash_count: usize,
+        live: impl FnOnce() -> Result<()>,
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<Receipt> {
+        let current = &self.current;
+        let path = &self.path;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let cipher = OperationCipher::local(&self.session, self.identity.vault, self.epoch)?;
+        let identity = self.identity;
+        let mut changed = false;
+        let receipt = self.history.move_batch(
+            request,
+            items,
+            trash_count,
+            identity.created_by,
+            identity.migrated_by,
+            || {
+                let _guard = current.current(path)?;
+                live()
+            },
+            |ops| {
+                append_local(
+                    journal,
+                    auth,
+                    current,
+                    &cipher,
+                    crate::history::operation::batch::encode(ops)?,
+                    owner,
+                )?;
+                changed = true;
+                Ok(())
+            },
+        )?;
+        if changed {
+            self.refresh()?;
+        }
+        Ok(receipt)
+    }
+    /// Linked atomic bulk transaction, one account-encrypted operation and
+    /// one writer cursor for the complete exact affected revision batch.
+    pub(crate) fn move_batch_account<G>(
+        &mut self,
+        request: Id,
+        items: &[ItemRef],
+        trash_count: usize,
+        writer: crate::history::operation::progress::Writer,
+        seal: impl FnOnce(
+            Option<crate::history::operation::progress::Cursor>,
+            &[u8],
+        ) -> Result<SealedOrigin>,
+        live: impl FnOnce() -> Result<()>,
+        owner: impl FnOnce() -> Result<G>,
+        on_offer: impl FnOnce(CommittedOffer),
+    ) -> Result<Receipt> {
+        let current = &self.current;
+        let path = &self.path;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let frontier = &mut self.frontier;
+        let mut offer = None;
+        let identity = self.identity;
+        let mut changed = false;
+        let receipt = self.history.move_batch(
+            request,
+            items,
+            trash_count,
+            identity.created_by,
+            identity.migrated_by,
+            || {
+                let _guard = current.current(path)?;
+                live()
+            },
+            |ops| {
+                offer = Some(append_account(
+                    journal,
+                    auth,
+                    current,
+                    frontier,
+                    writer,
+                    crate::history::operation::batch::encode(ops)?,
+                    seal,
+                    owner,
+                )?);
+                changed = true;
+                Ok(())
+            },
+        )?;
+        if changed {
+            self.refresh()?;
+        }
+        if let Some(offer) = offer {
+            on_offer(offer.offer(self.epoch, self.current.clone()));
+        }
+        Ok(receipt)
     }
     /// Linked ordinary local mutation. Exact current scope authority is
     /// provided by the actor independently of provider availability. The
@@ -393,6 +1014,7 @@ impl NativeVault {
         ) -> Result<SealedOrigin>,
         live: impl FnOnce() -> Result<()>,
         owner: impl FnOnce() -> Result<G>,
+        on_offer: impl FnOnce(CommittedOffer),
     ) -> Result<LocalMutation> {
         if self.reserved(request) {
             return Err(Error::Conflict);
@@ -402,28 +1024,22 @@ impl NativeVault {
         let auth = &self.auth;
         let journal = &mut self.journal;
         let frontier = &mut self.frontier;
+        let mut offer = None;
         let confirm = || {
             let _guard = current.current(path)?;
             live()
         };
         let durable = |op: &RevisionOperation| {
-            let plain = op.encode()?;
-            let sealed = seal(frontier.current(writer), &plain)?;
-            if sealed.meta.writer != writer {
-                return Err(Error::Authentication);
-            }
-            let prepared = frontier.prepare_origin(sealed.meta, &plain)?;
-            let (_, record) = Record::account(
-                writer.account,
-                writer.incarnation,
-                writer.writer,
-                sealed.ciphertext,
-            )?;
-            journal.append_with_current(auth, &record, |dir| {
-                current.check_locked(dir)?;
-                owner()
-            })?;
-            prepared.commit();
+            offer = Some(append_account(
+                journal,
+                auth,
+                current,
+                frontier,
+                writer,
+                op.encode()?,
+                seal,
+                owner,
+            )?);
             Ok(())
         };
         let result = if typed_totp {
@@ -436,7 +1052,436 @@ impl NativeVault {
         if matches!(result, LocalMutation::Updated(_)) {
             self.refresh()?;
         }
+        if let Some(offer) = offer {
+            on_offer(offer.offer(self.epoch, self.current.clone()));
+        }
         Ok(result)
+    }
+    pub(crate) fn cleanup_duplicates<G>(
+        &mut self,
+        request: Id,
+        live: impl FnOnce() -> Result<()>,
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<(usize, usize, usize, usize)> {
+        if request == [0; 16] {
+            return Err(Error::Invalid);
+        }
+        let mut plan = self.history().cleanup_plan();
+        let counts = (
+            plan.trash.len(),
+            plan.restore.len(),
+            plan.ambiguous,
+            plan.groups,
+        );
+        if plan.trash.is_empty() && plan.restore.is_empty() {
+            let _guard = self.current()?;
+            live()?;
+            return Ok(counts);
+        }
+        if self.known_request(request) {
+            return Err(Error::Conflict);
+        }
+        plan.trash.append(&mut plan.restore);
+        self.move_batch(request, &plan.trash, counts.0, live, owner)?;
+        Ok(counts)
+    }
+    pub(crate) fn cleanup_duplicates_account<G>(
+        &mut self,
+        request: Id,
+        writer: crate::history::operation::progress::Writer,
+        seal: impl FnOnce(
+            Option<crate::history::operation::progress::Cursor>,
+            &[u8],
+        ) -> Result<SealedOrigin>,
+        live: impl FnOnce() -> Result<()>,
+        owner: impl FnOnce() -> Result<G>,
+        on_offer: impl FnOnce(CommittedOffer),
+    ) -> Result<(usize, usize, usize, usize)> {
+        if request == [0; 16] {
+            return Err(Error::Invalid);
+        }
+        let mut plan = self.history().cleanup_plan();
+        let counts = (
+            plan.trash.len(),
+            plan.restore.len(),
+            plan.ambiguous,
+            plan.groups,
+        );
+        if plan.trash.is_empty() && plan.restore.is_empty() {
+            let _guard = self.current()?;
+            live()?;
+            return Ok(counts);
+        }
+        if self.known_request(request) {
+            return Err(Error::Conflict);
+        }
+        plan.trash.append(&mut plan.restore);
+        self.move_batch_account(
+            request,
+            &plan.trash,
+            counts.0,
+            writer,
+            seal,
+            live,
+            owner,
+            on_offer,
+        )?;
+        Ok(counts)
+    }
+    /// Deliberate user backup may create one complete compact encrypted
+    /// checkpoint. It carries all revisions, never provider cursor authority
+    /// that a restored independent app may not possess.
+    pub(crate) fn backup<G>(&self, dest: &Path, owner: impl FnOnce() -> Result<G>) -> Result<()> {
+        // Cheap refusal only; exact no_name recheck under both actual
+        // directory locks still authoritative at publication.
+        match std::fs::symlink_metadata(dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(Error::Conflict),
+            Err(_) => return Err(Error::Io),
+        }
+        {
+            let _guard = self.current()?;
+        }
+        let backup_epoch = epoch()?;
+        let body =
+            checkpoint::seal_local(&self.session, backup_epoch, self.identity, self.history())?;
+        let (identity, reopened) = checkpoint::open_local_session(
+            &self.session,
+            backup_epoch,
+            &body,
+            Some(self.identity.vault),
+        )?;
+        if identity != self.identity || !reopened.history().identical(self.history()) {
+            return Err(Error::Authentication);
+        }
+        // Never publish generated ciphertext until actual same-session
+        // decrypt + exact identity/history parity passes.
+        self.current.backup(dest, &body, owner)
+    }
+    /// Explicit bootstrap/rare measured account checkpoint, not an
+    /// ordinary modification path. Caller has current typed source owner
+    /// and actual required recipient ancestry receipts. No provider I/O.
+    pub(crate) fn account_checkpoint(
+        &self,
+        account_session: &Session,
+        writer: crate::history::operation::progress::Writer,
+        prior: &[checkpoint::PeerPrior],
+    ) -> Result<Vec<u8>> {
+        {
+            let _guard = self.current()?;
+        }
+        let body = checkpoint::seal_account_owned(
+            account_session,
+            writer,
+            self.identity,
+            self.history(),
+            self.frontier.current(writer),
+            prior,
+        )?;
+        let (identity, reopened, cursor, actual_prior) =
+            checkpoint::open_account_owned(account_session, writer, &body)?;
+        let mut expected_prior = prior.to_vec();
+        expected_prior.sort_unstable_by_key(|p| p.recipient);
+        if identity != self.identity
+            || !reopened.history().identical(self.history())
+            || cursor != self.frontier.current(writer)
+            || actual_prior != expected_prior
+        {
+            return Err(Error::Authentication);
+        }
+        let _guard = self.current()?;
+        Ok(body)
+    }
+    /// Account checkpoint must have exact authenticated reviewed source
+    /// writer, source vault identity, and shared OperationFeed through/chain.
+    /// Existing receiver may not jump a writer sequence without its exact
+    /// app-authenticated prior ancestry proof. Merge only missing unique
+    /// semantic history, durable encrypted app cursor record; no local
+    /// duplicate opaque full body and no provider file. Returns only after
+    /// current native local commit/confirmation.
+    pub(crate) fn accept_account_checkpoint<G>(
+        &mut self,
+        account_session: &Session,
+        writer: crate::history::operation::progress::Writer,
+        recipient: [u8; 32],
+        expected_vault: Id,
+        through: u64,
+        chain: [u8; 32],
+        genesis: [u8; 32],
+        body: &[u8],
+        live: impl FnOnce() -> Result<()>,
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<usize> {
+        use crate::history::operation::progress;
+        if recipient == [0; 32]
+            || expected_vault == [0; 16]
+            || chain == [0; 32]
+            || genesis == [0; 32]
+        {
+            return Err(Error::Authentication);
+        }
+        let (identity, incoming, successor, proofs) =
+            checkpoint::open_account_owned(account_session, writer, body)?;
+        if identity.vault != expected_vault
+            || match successor {
+                Some(c) => c.sequence != through || c.chain != chain,
+                None => through != 0 || chain != genesis,
+            }
+        {
+            return Err(Error::Authentication);
+        }
+        let prior = proofs
+            .iter()
+            .find(|p| p.recipient == recipient)
+            .map(|p| p.cursor);
+        let current = &self.current;
+        let path = &self.path;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let prepared = self.frontier.prepare_checkpoint(writer, successor, prior)?;
+        let advanced = prepared.is_some();
+        let cipher = OperationCipher::local(&self.session, self.identity.vault, self.epoch)?;
+        let reserved = [
+            self.identity.created_by,
+            self.identity.migrated_by.unwrap_or([0; 16]),
+        ];
+        let mut wrote = false;
+        let inserted = self
+            .history
+            .merge_legacy_raw(incoming.history(), &reserved, |ops| {
+                if ops.is_empty() && !advanced {
+                    let _guard = current.current(path)?;
+                    return live();
+                }
+                append_local(
+                    journal,
+                    auth,
+                    current,
+                    &cipher,
+                    progress::encode_checkpoint_record(writer, successor, prior, ops)?,
+                    owner,
+                )?;
+                wrote = true;
+                Ok(())
+            })?;
+        if let Some(prepared) = prepared {
+            prepared.commit();
+        }
+        if wrote {
+            self.refresh()?;
+        }
+        Ok(inserted)
+    }
+    pub(crate) fn migration_pending(&self) -> bool {
+        self.legacy_progress.started() && self.legacy_progress.converged().is_none()
+    }
+    /// Native-only migration page. Caller must establish exact frozen
+    /// legacy typed scope/replica/core/generation/current owner and AEAD
+    /// authenticate/decode the old opaque complete history. No provider
+    /// file deletion or re-encryption of full snapshots. Durable app page
+    /// receipt only after local journal+anchor and raw union; a tombstone
+    /// of historical provider metadata does not delete any app record.
+    pub(crate) fn accept_legacy_page<G>(
+        &mut self,
+        page: crate::history::operation::migration::Page,
+        incoming: Option<&History>,
+        live: impl FnOnce() -> Result<()>,
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<[u8; 32]> {
+        use crate::history::operation::migration::{self, Admission};
+        if incoming.is_some() != page.present {
+            return Err(Error::Authentication);
+        }
+        let current = &self.current;
+        let path = &self.path;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let cipher = OperationCipher::local(&self.session, self.identity.vault, self.epoch)?;
+        let reserved = [
+            self.identity.created_by,
+            self.identity.migrated_by.unwrap_or([0; 16]),
+        ];
+        match self.legacy_progress.prepare(page)? {
+            Admission::Replay => {
+                let _guard = current.current(path)?;
+                live()?;
+                return Ok(page.durable_receipt);
+            }
+            Admission::New(prepared) => {
+                let write = |ops: &[RevisionOperation]| {
+                    append_local(
+                        journal,
+                        auth,
+                        current,
+                        &cipher,
+                        migration::encode(page, ops)?,
+                        owner,
+                    )
+                };
+                if let Some(records) = incoming {
+                    self.history.merge_legacy_raw(records, &reserved, write)?;
+                } else {
+                    write(&[])?;
+                }
+                prepared.commit();
+            }
+        }
+        self.refresh()?;
+        Ok(page.durable_receipt)
+    }
+    /// Complete all authoritative frozen historical source fences, then
+    /// one deterministic convergence. This local marker is not proof that
+    /// any provider blob can be removed: require actual published current
+    /// account checkpoint/catalog and shared exact final coverage receipt.
+    pub(crate) fn converge_legacy<G>(
+        &mut self,
+        required: &[crate::history::operation::migration::Fence],
+        coverage: [u8; 32],
+        live: impl FnOnce() -> Result<()>,
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<usize> {
+        use crate::history::operation::migration::{self, FinalAdmission};
+        let current = &self.current;
+        let path = &self.path;
+        let auth = &self.auth;
+        let journal = &mut self.journal;
+        let cipher = OperationCipher::local(&self.session, self.identity.vault, self.epoch)?;
+        let reserved = [
+            self.identity.created_by,
+            self.identity.migrated_by.unwrap_or([0; 16]),
+        ];
+        let count = match self.legacy_progress.finish(required, coverage)? {
+            FinalAdmission::Replay => {
+                let _guard = current.current(path)?;
+                live()?;
+                return Ok(0);
+            }
+            FinalAdmission::New(prepared) => {
+                let count = self.history.converge_legacy_once(&reserved, |ops| {
+                    append_local(
+                        journal,
+                        auth,
+                        current,
+                        &cipher,
+                        migration::encode_final(required, coverage, ops)?,
+                        owner,
+                    )
+                })?;
+                prepared.commit();
+                count
+            }
+        };
+        self.refresh()?;
+        Ok(count)
+    }
+    /// Missing/uncertain derived source index recovery, only while native
+    /// app is unlocked. Review exact current typed writer/roster separately;
+    /// no provider discovery or source body persistent copy. Historical
+    /// prefix from a compact checkpoint must be proven externally; if this
+    /// current journal cannot cover exact upper/chain, report deferred
+    /// instead of dropping any required predecessor generation.
+    pub(crate) fn rebuild_source_index<G>(
+        &self,
+        writer: crate::history::operation::progress::Writer,
+        before: Option<crate::history::operation::progress::Cursor>,
+        generation: [u8; 32],
+        mut open_account: impl FnMut(AccountRef, &[u8]) -> Result<Incoming>,
+        owner: impl FnOnce(&File) -> Result<G>,
+    ) -> Result<crate::storage::journal::prefix_index::AppendIndex> {
+        use crate::storage::journal::{
+            locked_catalog::{Entry, Scope},
+            prefix_catalog,
+            prefix_index::{self, AppendIndex},
+        };
+        let current = self.frontier.current(writer);
+        let base = before
+            .map_or(Some(1), |p| p.sequence.checked_add(1))
+            .ok_or(Error::TooLarge)?;
+        let scope = Scope {
+            account: writer.account,
+            incarnation: writer.incarnation,
+            writer: writer.writer,
+        };
+        if current == before {
+            let path = prefix_catalog::index_path(&self.path, generation)?;
+            return AppendIndex::rebuild(&path, scope, generation, base, &[], |dir| {
+                self.current.check_locked(dir)?;
+                owner(dir)
+            });
+        }
+        let current = current.ok_or(Error::Conflict)?;
+        if current.sequence < base {
+            return Err(Error::Conflict);
+        }
+        let generation_paths = generation::Paths::new_for_app(&self.path, self.epoch)?;
+        let mut entries = Vec::<Entry>::new();
+        let count = current
+            .sequence
+            .checked_sub(base)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::TooLarge)?;
+        if count > crate::history::LIMIT as u64 {
+            return Err(Error::TooLarge);
+        }
+        entries
+            .try_reserve_exact(count as usize)
+            .map_err(|_| Error::Resource)?;
+        let mut prior = before;
+        // Same active native snapshot under replay lock. Journal validates
+        // exact local MAC/anchor and the native account codec decrypts exact
+        // authenticated header; source app only, no plaintext to provider.
+        Journal::open_positioned_with_current(
+            &generation_paths.journal,
+            &self.auth,
+            |tail, _, record| {
+                let Record::Account(desc, body) = Record::decode(record)? else {
+                    return Ok(());
+                };
+                if [desc.account, desc.incarnation, desc.writer]
+                    != [writer.account, writer.incarnation, writer.writer]
+                {
+                    return Ok(());
+                }
+                let incoming = open_account(desc, body)?;
+                if incoming.meta.writer != writer
+                    || incoming.meta.body_length != incoming.payload.len() as u64
+                    || <[u8; 32]>::from(sha2::Sha256::digest(&*incoming.payload))
+                        != incoming.meta.current.payload_digest
+                {
+                    return Err(Error::Authentication);
+                }
+                let step = incoming.meta.current;
+                if step.sequence < base {
+                    return Ok(());
+                }
+                if prior.map_or(Some(base), |p| p.sequence.checked_add(1)) != Some(step.sequence)
+                    || incoming.meta.previous_chain
+                        != prior.map_or(incoming.meta.genesis, |p| p.chain)
+                    || step.sequence > current.sequence
+                {
+                    return Err(Error::Conflict);
+                }
+                entries.push(Entry {
+                    child_key: prefix_index::child_key(scope, step.sequence),
+                    digest: desc.digest,
+                    len: desc.len,
+                    epoch: self.epoch,
+                    prior: tail,
+                });
+                prior = Some(step);
+                Ok(())
+            },
+            |dir| self.current.check_locked(dir),
+            |_| Ok(()),
+        )?;
+        if entries.len() as u64 != count || prior != Some(current) {
+            return Err(Error::Conflict);
+        }
+        let path = prefix_catalog::index_path(&self.path, generation)?;
+        AppendIndex::rebuild(&path, scope, generation, base, &entries, |dir| {
+            self.current.check_locked(dir)?;
+            owner(dir)
+        })
     }
     /// Exact typed already authenticated peer operation. This journals the
     /// same opaque account envelope once, no full local vault rewrite, and
@@ -495,6 +1540,20 @@ impl NativeVault {
         Ok(result)
     }
 }
+impl super::VaultRead for NativeVault {
+    fn history(&self) -> &History {
+        NativeVault::history(self)
+    }
+    fn verify_local_password(&self, path: &Path, pass: &[u8]) -> Result<()> {
+        if self.path != path {
+            return Err(Error::Conflict);
+        }
+        NativeVault::verify_local_password(self, pass)
+    }
+    fn current_proof(&self) -> super::CurrentProof {
+        super::CurrentProof::Operations(self.snapshot())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,13 +1574,14 @@ mod tests {
         let path = dir.path().join("vault");
         let pass = b"synthetic operation native";
         let mut app = NativeVault::create(&path, pass, token().unwrap(), || Ok(())).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 184);
         let old = app.snapshot();
         let r = app
             .change_local(
                 token().unwrap(),
                 Change::Insert(login("first")),
                 false,
-                || -> Result<()> {panic!()},
+                || -> Result<()> { panic!() },
                 || Ok(()),
             )
             .unwrap();
@@ -536,7 +1596,7 @@ mod tests {
                 Change::Replace(r.item, login("first")),
                 false,
                 || Ok(()),
-                || -> Result<()> {panic!()}
+                || -> Result<()> { panic!() }
             ),
             Ok(LocalMutation::Unchanged(r.item))
         );
@@ -548,7 +1608,7 @@ mod tests {
                 token().unwrap(),
                 Change::Replace(r.item, login("second")),
                 false,
-                || -> Result<()> {panic!()},
+                || -> Result<()> { panic!() },
                 || Ok(()),
             )
             .unwrap();
@@ -560,7 +1620,7 @@ mod tests {
                 token().unwrap(),
                 Change::Replace(r.item, login("fork")),
                 false,
-                || -> Result<()> {panic!()},
+                || -> Result<()> { panic!() },
                 || Ok(())
             )
             .is_err());
@@ -589,7 +1649,122 @@ mod tests {
         let expected = legacy.history().clone();
         let current = NativeVault::cutover(&legacy_path, legacy, || Ok(())).unwrap();
         assert!(current.history().identical(&expected));
-        assert_eq!(std::fs::read(&legacy_path).unwrap(), *oldbytes);
+        let archive =
+            generation::legacy_archive_path(&legacy_path, sha2::Sha256::digest(&*oldbytes).into())
+                .unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap(), *oldbytes);
+        assert_eq!(std::fs::metadata(&legacy_path).unwrap().len(), 184);
+        assert!(Engine::unlock(&legacy_path, pass, None).is_err());
+    }
+    #[test]
+    fn local_atomic_batch_cancel_replay_and_reopen_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let pass = b"synthetic atomic group";
+        let mut app = NativeVault::create(&path, pass, token().unwrap(), || Ok(())).unwrap();
+        let mut items = Vec::new();
+        for n in 0..2 {
+            let LocalMutation::Updated(r) = app
+                .change_local(
+                    token().unwrap(),
+                    Change::Insert(login(&n.to_string())),
+                    false,
+                    || -> Result<()> { panic!() },
+                    || Ok(()),
+                )
+                .unwrap()
+            else {
+                panic!()
+            };
+            items.push(r.item);
+        }
+        let before = app.snapshot();
+        let tail = app.journal.tail().unwrap();
+        let request = token().unwrap();
+        assert_eq!(
+            app.move_batch(
+                request,
+                &items,
+                2,
+                || -> Result<()> { panic!() },
+                || Err::<(), _>(Error::Canceled)
+            ),
+            Err(Error::Canceled)
+        );
+        assert!(Arc::ptr_eq(&before, &app.snapshot()));
+        assert_eq!(app.journal.tail().unwrap(), tail);
+        let receipt = app
+            .move_batch(request, &items, 2, || -> Result<()> { panic!() }, || Ok(()))
+            .unwrap();
+        assert_eq!(app.journal.tail().unwrap().next, tail.next + 1);
+        assert_eq!(app.history().summaries(View::Trash).len(), 2);
+        let written = app.snapshot();
+        assert_eq!(
+            app.move_batch(
+                request,
+                &items,
+                2,
+                || Ok(()),
+                || -> Result<()> { panic!("batch replay write") }
+            ),
+            Ok(receipt)
+        );
+        assert!(Arc::ptr_eq(&written, &app.snapshot()));
+        let expected = app.history().clone();
+        drop(app);
+        let reopened = NativeVault::unlock(&path, pass, None, |_, _| -> Result<Incoming> {panic!()}, || Ok(())).unwrap();
+        assert!(reopened.history().identical(&expected));
+    }
+    #[test]
+    fn portable_bulk_matches_original_stable_roots_and_tombstones() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let pass = b"synthetic bulk import";
+        let mut native = NativeVault::create(&path, pass, token().unwrap(), || Ok(())).unwrap();
+        let rows:Vec<_>=(1..=12).map(|n|json!({"object":"item","id":format!("00112233-4455-6677-8899-{n:012x}"),"type":1,"name":format!("Synthetic {n}"),"favorite":false,
+            "deletedDate":if n%3==0{Some("2025-01-01T00:00:00.000Z")}else{None},
+            "login":{"username":"fixture","password":"synthetic","uris":[{"uri":"https://example.invalid","match":3}]}})).collect();
+        let plan =
+            crate::portable_import::prepare_cli(&serde_json::to_vec(&rows).unwrap(), [9; 32])
+                .unwrap();
+        let mut reference = History::new();
+        assert_eq!(reference.import_portable(&plan).unwrap(), 12);
+        let before = native.snapshot();
+        let tail = native.journal.tail().unwrap();
+        assert_eq!(
+            native.import_portable(
+                &plan,
+                || -> Result<()> { panic!() },
+                || Err::<(), _>(Error::Canceled)
+            ),
+            Err(Error::Canceled)
+        );
+        assert!(Arc::ptr_eq(&before, &native.snapshot()));
+        assert_eq!(native.journal.tail().unwrap(), tail);
+        assert_eq!(
+            native
+                .import_portable(&plan, || -> Result<()> { panic!() }, || Ok(()))
+                .unwrap(),
+            12
+        );
+        assert_eq!(native.journal.tail().unwrap().next, tail.next + 1);
+        assert!(native.history().identical(&reference));
+        let committed = native.snapshot();
+        assert_eq!(
+            native
+                .import_portable(
+                    &plan,
+                    || Ok(()),
+                    || -> Result<()> { panic!("duplicate import write") }
+                )
+                .unwrap(),
+            0
+        );
+        assert!(Arc::ptr_eq(&committed, &native.snapshot()));
+        drop(native);
+        let reopened = NativeVault::unlock(&path, pass, None, |_, _| -> Result<Incoming> {panic!()}, || Ok(())).unwrap();
+        assert!(reopened.history().identical(&reference));
     }
     // Test-only small app-authenticated header. This is intentionally not
     // the shared MySync OperationHeader parser/ABI or a provider transport.
@@ -703,14 +1878,16 @@ mod tests {
         let mut peer = NativeVault::create(&peer_path, pass, token().unwrap(), || Ok(())).unwrap();
         let prior = source.journal.tail().unwrap();
         let mut expected = None;
+        let mut offered = None;
         let denied = source.change_account(
             token().unwrap(),
             Change::Insert(login("not committed")),
             false,
             writer,
             |cursor, raw| seal_fixture(&session, writer, cursor, raw),
-            || -> Result<()> {panic!()},
+            || -> Result<()> { panic!() },
             || Err::<(), _>(Error::Canceled),
+            |_| panic!("canceled offer"),
         );
         assert_eq!(denied, Err(Error::Canceled));
         assert!(source.cursor(writer).is_none());
@@ -732,16 +1909,67 @@ mod tests {
                     });
                     Ok(sealed)
                 },
-                || -> Result<()> {panic!()},
+                || -> Result<()> { panic!() },
                 || Ok(()),
+                |offer| offered = Some(offer),
             )
             .unwrap();
         let LocalMutation::Updated(receipt) = changed else {
             panic!("insert")
         };
+        let offer = offered.take().unwrap();
+        let expected = expected.unwrap();
+        assert_eq!(offer.entry.prior, prior);
+        assert_eq!(offer.entry.digest, expected.digest);
+        assert_eq!(offer.entry.len, expected.len);
+        assert!(Arc::ptr_eq(&offer.current, &source.snapshot()));
+        assert_eq!(offer.cursor.sequence, 1);
+        let scope = crate::storage::journal::locked_catalog::Scope {
+            account: writer.account,
+            incarnation: writer.incarnation,
+            writer: writer.writer,
+        };
+        let index_path =
+            crate::storage::journal::prefix_catalog::index_path(&source_path, [10; 32]).unwrap();
+        let mut index = crate::storage::journal::prefix_index::AppendIndex::create_with_current(
+            &index_path,
+            scope,
+            [10; 32],
+            1,
+            |dir| offer.current.check_locked(dir),
+        )
+        .unwrap();
+        let prefix = offer.append_index(&mut index, || Ok(())).unwrap();
+        assert_eq!(prefix.count, 1);
+        let rebuilt = source
+            .rebuild_source_index(
+                writer,
+                None,
+                [11; 32],
+                |desc, body| open_fixture(&session, desc, body),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(rebuilt.prefix().unwrap().count, 1);
+        let rebuilt_path =
+            crate::storage::journal::prefix_catalog::index_path(&source_path, [11; 32]).unwrap();
+        assert_eq!(
+            &std::fs::read(&index_path).unwrap()[144..],
+            &std::fs::read(rebuilt_path).unwrap()[144..]
+        );
+        let empty = source
+            .rebuild_source_index(
+                writer,
+                Some(offer.cursor),
+                [12; 32],
+                |_, _| -> Result<Incoming> {panic!("empty tail replay")},
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(empty.prefix().unwrap().count, 0);
         let mut fd = source
             .journal
-            .capture_account(&source.auth, prior, expected.unwrap(), || Ok(()))
+            .capture_account(&source.auth, prior, expected, || Ok(()))
             .unwrap();
         let mut opaque = Vec::new();
         fd.read_to_end(&mut opaque).unwrap();
@@ -757,7 +1985,8 @@ mod tests {
                 writer,
                 |_, _| -> Result<SealedOrigin> {panic!("no-op seal")},
                 || Ok(()),
-                || -> Result<()> {panic!("no-op write")}
+                || -> Result<()> { panic!("no-op write") },
+                |_| panic!("no-op offer")
             ),
             Ok(LocalMutation::Unchanged(receipt.item))
         );
@@ -766,7 +1995,7 @@ mod tests {
             peer.accept_account(
                 &record,
                 |desc, bytes| open_fixture(&session, desc, bytes),
-                || -> Result<()> {panic!()},
+                || -> Result<()> { panic!() },
                 || Ok(())
             ),
             Ok(Acceptance::Committed(
@@ -778,7 +2007,7 @@ mod tests {
                 &record,
                 |desc, bytes| open_fixture(&session, desc, bytes),
                 || Ok(()),
-                || -> Result<()> {panic!()}
+                || -> Result<()> { panic!() }
             ),
             Ok(Acceptance::Confirmed)
         );
@@ -810,5 +2039,559 @@ mod tests {
         assert!(peer.history().identical(&expected));
         assert_eq!(source.cursor(writer), Some(cursor));
         assert_eq!(peer.cursor(writer), Some(cursor));
+    }
+    #[test]
+    fn linked_portable_form_undo_preserves_password_history_and_noop() {
+        use crate::portable_edit::Edit;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let pass = b"synthetic linked portable";
+        let session = Session::derive(pass, [7; 16]).unwrap();
+        let writer = Writer {
+            account: [2; 32],
+            incarnation: [3; 32],
+            writer: [4; 32],
+        };
+        let plan=crate::portable_import::prepare_cli(&serde_json::to_vec(&vec![json!({"object":"item","id":"00112233-4455-6677-8899-aabbccddeeff","type":1,"name":"fixture","favorite":false,
+            "login":{"username":"synthetic","password":"old","uris":[{"uri":"https://example.invalid","match":3}]}})]).unwrap(),[7;32]).unwrap();
+        let mut app = NativeVault::create(&path, pass, token().unwrap(), || Ok(())).unwrap();
+        let root = app
+            .insert_portable_single_account(
+                &plan,
+                writer,
+                |cursor, raw| seal_fixture(&session, writer, cursor, raw),
+                || Ok(()),
+                |_| {},
+            )
+            .unwrap();
+        let edits = [
+            Edit::Title {
+                value: "edited".into(),
+            },
+            Edit::Field {
+                kind: 3,
+                index: 0,
+                value: Some("new".into()),
+            },
+        ];
+        let edited = app
+            .edit_portable_account(
+                token().unwrap(),
+                root.item,
+                PortableMutation::Form(&edits),
+                writer,
+                |cursor, raw| seal_fixture(&session, writer, cursor, raw),
+                || -> Result<()> { panic!() },
+                || Ok(()),
+                |_| {},
+            )
+            .unwrap()
+            .unwrap();
+        let current = app.snapshot();
+        let cursor = app.cursor(writer).unwrap();
+        assert_eq!(cursor.sequence, 2);
+        let same = Edit::Title {
+            value: "edited".into(),
+        };
+        assert!(app
+            .edit_portable_account(
+                token().unwrap(),
+                edited.item,
+                PortableMutation::Edit(&same),
+                writer,
+                |_, _| -> Result<SealedOrigin> {panic!("no-op sealing")},
+                || Ok(()),
+                || -> Result<()> { panic!("no-op write") },
+                |_| {}
+            )
+            .unwrap()
+            .is_none());
+        assert!(Arc::ptr_eq(&current, &app.snapshot()));
+        assert_eq!(app.cursor(writer), Some(cursor));
+        let undone = app
+            .edit_portable_account(
+                token().unwrap(),
+                edited.item,
+                PortableMutation::Undo,
+                writer,
+                |cursor, raw| seal_fixture(&session, writer, cursor, raw),
+                || -> Result<()> { panic!() },
+                || Ok(()),
+                |_| {},
+            )
+            .unwrap()
+            .unwrap();
+        let Some(Item::Portable { entry }) = app.history().current_head(undone.item, View::Live)
+        else {
+            panic!()
+        };
+        assert_eq!(entry.title, "fixture");
+        assert_eq!(
+            entry.login.as_ref().unwrap().password.as_deref(),
+            Some("old")
+        );
+        assert_eq!(
+            entry
+                .password_history
+                .iter()
+                .map(|p| p.password.as_str())
+                .collect::<Vec<_>>(),
+            ["old", "new"]
+        );
+        assert_eq!(app.cursor(writer).unwrap().sequence, 3);
+        let expected = app.history().clone();
+        drop(app);
+        drop(session);
+        let session = Session::derive(pass, [7; 16]).unwrap();
+        let reopened = NativeVault::unlock(
+            &path,
+            pass,
+            None,
+            |desc, bytes| open_fixture(&session, desc, bytes),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(reopened.history().identical(&expected));
+        assert_eq!(reopened.cursor(writer).unwrap().sequence, 3);
+    }
+    #[test]
+    fn hidden_attachment_archive_sequence_and_trash_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let pass = b"synthetic hidden";
+        let mut app = NativeVault::create(&path, pass, token().unwrap(), || Ok(())).unwrap();
+        let LocalMutation::Updated(note) = app
+            .change_local(
+                token().unwrap(),
+                Change::Insert(Item::SecureNote {
+                    title: "fixture".into(),
+                    body: "synthetic".into(),
+                }),
+                false,
+                || -> Result<()> { panic!() },
+                || Ok(()),
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let attached = app
+            .hidden_local(
+                token().unwrap(),
+                note.item,
+                HiddenMutation::Attachment {
+                    name: "fixture.txt".into(),
+                    content: "YQ==".into(),
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            app.history().attachment(note.item, attached.item).unwrap(),
+            "YQ=="
+        );
+        app.hidden_local(
+            token().unwrap(),
+            note.item,
+            HiddenMutation::Archive(true),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(app.history().archived_ids().contains(&note.item.id));
+        app.hidden_local(
+            token().unwrap(),
+            note.item,
+            HiddenMutation::Archive(false),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!app.history().archived_ids().contains(&note.item.id));
+        let expected = app.history().clone();
+        drop(app);
+        let mut app = NativeVault::unlock(&path, pass, None, |_, _| -> Result<Incoming> {panic!()}, || Ok(())).unwrap();
+        assert!(app.history().identical(&expected));
+        app.hidden_local(
+            token().unwrap(),
+            note.item,
+            HiddenMutation::Archive(true),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(app.history().archived_ids().contains(&note.item.id));
+        let LocalMutation::Updated(_) = app
+            .change_local(
+                token().unwrap(),
+                Change::Delete(note.item),
+                false,
+                || -> Result<()> { panic!() },
+                || Ok(()),
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(app.history().attachment(note.item, attached.item).is_err());
+        assert!(app
+            .hidden_local(
+                token().unwrap(),
+                note.item,
+                HiddenMutation::Archive(false),
+                || -> Result<()> { panic!() }
+            )
+            .is_err());
+    }
+    #[test]
+    fn explicit_compact_backup_never_mutates_current_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let destdir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let dest = destdir.path().join("backup");
+        let pass = b"synthetic backup";
+        let mut app = NativeVault::create(&path, pass, token().unwrap(), || Ok(())).unwrap();
+        app.change_local(
+            token().unwrap(),
+            Change::Insert(login("fixture")),
+            false,
+            || -> Result<()> { panic!() },
+            || Ok(()),
+        )
+        .unwrap();
+        let before = app.snapshot();
+        assert_eq!(
+            app.backup(&dest, || Err::<(), _>(Error::Canceled)),
+            Err(Error::Canceled)
+        );
+        assert!(!dest.exists());
+        app.backup(&dest, || Ok(())).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.snapshot()));
+        drop(before.current(&path).unwrap());
+        let stored = std::fs::read(&dest).unwrap();
+        let (_, _, id, history) = checkpoint::open_local(pass, &stored, Some(app.id())).unwrap();
+        assert_eq!(id.vault, app.id());
+        assert!(history.history().identical(app.history()));
+        assert_eq!(app.backup(&dest, || Ok(())), Err(Error::Conflict));
+        assert_eq!(std::fs::read(&dest).unwrap(), stored);
+    }
+    #[test]
+    fn legacy_pages_durable_cursor_restart_all_fences_and_single_convergence() {
+        use crate::history::operation::migration::{Fence, Page, Source};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("migration");
+        let pass = b"synthetic legacy pages";
+        let mut app = NativeVault::create(&path, pass, token().unwrap(), || Ok(())).unwrap();
+        let LocalMutation::Updated(root) = app
+            .change_local(
+                token().unwrap(),
+                Change::Insert(login("root")),
+                false,
+                || -> Result<()> { panic!() },
+                || Ok(()),
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let base = app.history().clone();
+        let mut left = base.clone();
+        let mut right = base.clone();
+        left.apply(token().unwrap(), Change::Replace(root.item, login("left")))
+            .unwrap();
+        let edit = right
+            .apply(token().unwrap(), Change::Replace(root.item, login("right")))
+            .unwrap();
+        right
+            .apply(token().unwrap(), Change::Delete(edit.item))
+            .unwrap();
+        let mut reference = base.clone();
+        reference.merge(&left).unwrap();
+        reference.merge(&right).unwrap();
+        let fence = |replica, upper| Fence {
+            source: Source {
+                account: [2; 32],
+                incarnation: [3; 32],
+                replica: [replica; 32],
+                core: [4; 32],
+                generation: [5; 32],
+            },
+            upper_exclusive: upper,
+            genesis: [6; 32],
+            expected_chain: if upper == 0 { [6; 32] } else { [7; 32] },
+            canonical_digest: [replica; 32],
+        };
+        let a = fence(11, 2);
+        let b = fence(12, 1);
+        let empty = fence(13, 0);
+        let page = |fence, index, previous_chain, next_chain, present| Page {
+            fence,
+            index,
+            row_digest: [9; 32],
+            previous_chain,
+            next_chain,
+            durable_receipt: [10; 32],
+            present,
+        };
+        let first = page(a, 0, [6; 32], [14; 32], true);
+        let tombstone = page(a, 1, [14; 32], [7; 32], false);
+        let remote = page(b, 0, [6; 32], [7; 32], true);
+        let old = app.snapshot();
+        assert_eq!(
+            app.accept_legacy_page(
+                first,
+                Some(&left),
+                || -> Result<()> { panic!() },
+                || Err::<(), _>(Error::Canceled)
+            ),
+            Err(Error::Canceled)
+        );
+        assert!(Arc::ptr_eq(&old, &app.snapshot()));
+        assert!(!app.migration_pending());
+        assert_eq!(
+            app.accept_legacy_page(first, Some(&left), || -> Result<()> { panic!() }, || Ok(()))
+                .unwrap(),
+            first.durable_receipt
+        );
+        assert!(app.migration_pending());
+        let left_count = app.history().count();
+        drop(app);
+        let mut app = NativeVault::unlock(
+            &path,
+            pass,
+            None,
+            |_, _| -> Result<Incoming> { panic!() },
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(app.migration_pending());
+        assert_eq!(app.history().count(), left_count);
+        let before = app.snapshot();
+        assert_eq!(
+            app.accept_legacy_page(
+                first,
+                Some(&left),
+                || Ok(()),
+                || -> Result<()> { panic!("replay write") }
+            )
+            .unwrap(),
+            first.durable_receipt
+        );
+        assert!(Arc::ptr_eq(&before, &app.snapshot()));
+        app.accept_legacy_page(tombstone, None, || -> Result<()> { panic!() }, || Ok(()))
+            .unwrap();
+        assert_eq!(app.history().count(), left_count); // provider metadata tombstone does not delete app rows.
+        assert!(app
+            .converge_legacy(
+                &[a, b, empty],
+                [16; 32],
+                || -> Result<()> { panic!() },
+                || -> Result<()> { panic!("missing fence") }
+            )
+            .is_err());
+        app.accept_legacy_page(
+            remote,
+            Some(&right),
+            || -> Result<()> { panic!() },
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(app.history().identical(&reference));
+        reference.converge().unwrap();
+        let count = app
+            .converge_legacy(
+                &[a, b, empty],
+                [16; 32],
+                || -> Result<()> { panic!() },
+                || Ok(()),
+            )
+            .unwrap();
+        assert!(count > 0);
+        assert!(!app.migration_pending());
+        assert!(app.history().identical(&reference));
+        let committed = app.snapshot();
+        assert_eq!(
+            app.converge_legacy(
+                &[a, b, empty],
+                [16; 32],
+                || Ok(()),
+                || -> Result<()> { panic!("final replay write") }
+            )
+            .unwrap(),
+            0
+        );
+        assert!(Arc::ptr_eq(&committed, &app.snapshot()));
+        drop(app);
+        let app = NativeVault::unlock(
+            &path,
+            pass,
+            None,
+            |_, _| -> Result<Incoming> { panic!() },
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!app.migration_pending());
+        assert_eq!(app.legacy_progress.converged(), Some([16; 32]));
+        assert!(app.history().identical(&reference));
+    }
+    #[test]
+    fn account_checkpoint_bootstrap_and_exact_existing_cursor_ancestry() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("source");
+        let peer_path = dir.path().join("peer");
+        let new_path = dir.path().join("new");
+        let pass = b"synthetic account checkpoint";
+        let session = Session::derive(pass, [7; 16]).unwrap();
+        let writer = Writer {
+            account: [2; 32],
+            incarnation: [3; 32],
+            writer: [4; 32],
+        };
+        let recipient = [15; 32];
+        let mut source =
+            NativeVault::create(&source_path, pass, token().unwrap(), || Ok(())).unwrap();
+        let LocalMutation::Updated(root) = source
+            .change_account(
+                token().unwrap(),
+                Change::Insert(login("first")),
+                false,
+                writer,
+                |cursor, raw| seal_fixture(&session, writer, cursor, raw),
+                || -> Result<()> { panic!() },
+                || Ok(()),
+                |_| {},
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let first = source.cursor(writer).unwrap();
+        let first_body = source.account_checkpoint(&session, writer, &[]).unwrap();
+        let mut peer = NativeVault::create(&peer_path, pass, token().unwrap(), || Ok(())).unwrap();
+        assert_eq!(
+            peer.accept_account_checkpoint(
+                &session,
+                writer,
+                recipient,
+                source.id(),
+                first.sequence,
+                first.chain,
+                GENESIS,
+                &first_body,
+                || -> Result<()> { panic!() },
+                || Ok(())
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(peer.cursor(writer), Some(first));
+        assert!(peer.history().identical(source.history()));
+        source
+            .change_account(
+                token().unwrap(),
+                Change::Replace(root.item, login("second")),
+                false,
+                writer,
+                |cursor, raw| seal_fixture(&session, writer, cursor, raw),
+                || -> Result<()> { panic!() },
+                || Ok(()),
+                |_| {},
+            )
+            .unwrap();
+        let second = source.cursor(writer).unwrap();
+        let no_proof = source.account_checkpoint(&session, writer, &[]).unwrap();
+        let before = peer.snapshot();
+        assert!(matches!(
+            peer.accept_account_checkpoint(
+                &session,
+                writer,
+                recipient,
+                source.id(),
+                second.sequence,
+                second.chain,
+                GENESIS,
+                &no_proof,
+                || -> Result<()> { panic!() },
+                || -> Result<()> { panic!("no ancestry write") }
+            ),
+            Err(Error::Conflict)
+        ));
+        assert!(Arc::ptr_eq(&before, &peer.snapshot()));
+        let proven = source
+            .account_checkpoint(
+                &session,
+                writer,
+                &[checkpoint::PeerPrior {
+                    recipient,
+                    cursor: first,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            peer.accept_account_checkpoint(
+                &session,
+                writer,
+                recipient,
+                source.id(),
+                second.sequence,
+                second.chain,
+                GENESIS,
+                &proven,
+                || -> Result<()> { panic!() },
+                || Ok(())
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(peer.cursor(writer), Some(second));
+        assert!(peer.history().identical(source.history()));
+        let replay = peer.snapshot();
+        assert_eq!(
+            peer.accept_account_checkpoint(
+                &session,
+                writer,
+                recipient,
+                source.id(),
+                second.sequence,
+                second.chain,
+                GENESIS,
+                &proven,
+                || Ok(()),
+                || -> Result<()> { panic!("duplicate checkpoint write") }
+            )
+            .unwrap(),
+            0
+        );
+        assert!(Arc::ptr_eq(&replay, &peer.snapshot()));
+        let mut fresh = NativeVault::create(&new_path, pass, token().unwrap(), || Ok(())).unwrap();
+        assert_eq!(
+            fresh
+                .accept_account_checkpoint(
+                    &session,
+                    writer,
+                    [16; 32],
+                    source.id(),
+                    second.sequence,
+                    second.chain,
+                    GENESIS,
+                    &no_proof,
+                    || -> Result<()> { panic!() },
+                    || Ok(())
+                )
+                .unwrap(),
+            2
+        );
+        assert!(fresh.history().identical(source.history()));
+        let expected = source.history().clone();
+        drop(peer);
+        drop(fresh);
+        let peer = NativeVault::unlock(
+            &peer_path,
+            pass,
+            None,
+            |_, _| -> Result<Incoming> { panic!("checkpoint replay is local") },
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(peer.history().identical(&expected));
+        assert_eq!(peer.cursor(writer), Some(second));
     }
 }

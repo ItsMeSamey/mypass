@@ -129,6 +129,12 @@ impl DesktopCreate {
         password: &[u8],
         fence: impl FnOnce() -> Result<()>,
     ) -> Result<Secret> {
+        let (registration,reply)=self.prepare_desktop(engine,path,password)?;
+        registration.publish_after_platform_uv(engine,path,fence)?;
+        Ok(reply)
+    }
+    pub(crate) fn prepare_desktop(self,engine:&impl crate::engine::VaultRead,path:&Path,password:&[u8])
+        ->Result<(Registration,Secret)>{
         use sha2::{Digest, Sha256};
         engine.verify_local_password(path, password)?;
         let rp_hash = Sha256::digest(self.material.rp_id.as_bytes());
@@ -170,20 +176,19 @@ impl DesktopCreate {
                     .as_bytes(),
             ),
         })?;
-        registration.publish_after_platform_uv(engine, path, fence)?;
-        Ok(reply)
+        Ok((registration,reply))
     }
 }
 
 /// Only the dedicated app-private actor can stage a key. Dropping this state
 /// on cancellation or EOF wipes the key and leaves the vault untouched.
 pub(crate) struct Registration {
-    snapshot: Arc<Vec<u8>>,
+    snapshot: crate::engine::CurrentProof,
     plan: Plan,
 }
 
 impl Registration {
-    pub(crate) fn prepare(engine: &Engine, raw: &[u8]) -> Result<(Self, Secret)> {
+    pub(crate) fn prepare(engine: &impl crate::engine::VaultRead, raw: &[u8]) -> Result<(Self, Secret)> {
         if raw.len() > MAX_REQUEST {
             return Err(Error::TooLarge);
         }
@@ -212,7 +217,7 @@ impl Registration {
         Ok((staged, reply))
     }
 
-    fn generate(engine: &Engine, req: Material) -> Result<(Self, [u8; 32], PublicKey)> {
+    fn generate(engine: &impl crate::engine::VaultRead, req: Material) -> Result<(Self, [u8; 32], PublicKey)> {
         for (_, item) in engine.history().preview_heads(View::Live) {
             let Item::Portable { entry } = item else {
                 continue;
@@ -285,7 +290,7 @@ impl Registration {
         };
         Ok((
             Self {
-                snapshot: engine.snapshot(),
+                snapshot: engine.current_proof(),
                 plan,
             },
             id,
@@ -293,13 +298,27 @@ impl Registration {
         ))
     }
 
+    pub(crate) fn publish_native_after_uv<G>(self,engine:&mut crate::engine::operation::NativeVault,
+        owner:impl FnOnce()->Result<G>)->Result<()>{
+        if !self.snapshot.same(&crate::engine::VaultRead::current_proof(engine)){return Err(Error::Conflict);}
+        engine.insert_portable_single(&self.plan,owner)?;
+        Ok(())
+    }
+    pub(crate) fn publish_native_account_after_uv<G>(self,engine:&mut crate::engine::operation::NativeVault,
+        writer:crate::history::operation::progress::Writer,
+        seal:impl FnOnce(Option<crate::history::operation::progress::Cursor>,&[u8])->Result<crate::engine::operation::SealedOrigin>,
+        owner:impl FnOnce()->Result<G>,on_offer:impl FnOnce(crate::engine::operation::CommittedOffer))->Result<()>{
+        if !self.snapshot.same(&crate::engine::VaultRead::current_proof(engine)){return Err(Error::Conflict);}
+        engine.insert_portable_single_account(&self.plan,writer,seal,owner,on_offer)?;
+        Ok(())
+    }
     pub(crate) fn publish_after_platform_uv(
         self,
         engine: &mut Engine,
         path: &Path,
         fence: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        if !Arc::ptr_eq(&self.snapshot, &engine.snapshot()) {
+        if !self.snapshot.same(&crate::engine::VaultRead::current_proof(engine)) {
             return Err(Error::Conflict);
         }
         // Only serialized widths matter for the account and owner here.
@@ -351,6 +370,40 @@ mod tests {
             .decode(v.as_str().unwrap().as_bytes())
             .unwrap()
     }
+    #[test]
+    fn native_operation_registration_and_assertion_exact_current_proof(){
+        use crate::engine::operation::{NativeVault,PortableMutation};
+        use crate::portable_edit::{Edit,Grant,Selector};
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("native");
+        let mut phone=NativeVault::create(&path,PASS,[1;16],||Ok(())).unwrap();
+        let req=request();let raw=req.to_string();
+        let (stale,_)=Registration::prepare(&phone,raw.as_bytes()).unwrap();
+        let (registration,public)=Registration::prepare(&phone,raw.as_bytes()).unwrap();
+        let result:Value=serde_json::from_slice(&public).unwrap();
+        let key=VerifyingKey::from_public_key_der(&decode(&result["publicKey"])).unwrap();
+        let id=decode(&result["credentialId"]);
+        registration.publish_native_after_uv(&mut phone,||Ok(())).unwrap();
+        assert!(matches!(stale.publish_native_after_uv(&mut phone,|| -> Result<()> {panic!("stale registration write")}),Err(Error::Conflict)));
+        let item=phone.history().summaries(View::Live)[0].item;
+        let (grant,body)=Grant::prepare(&phone,&path,item,Selector::Title,None).unwrap();
+        let view:Value=serde_json::from_slice(&body).unwrap();
+        let grant_id=decode(&view["grant"]).try_into().unwrap();
+        let edit=Edit::Title{value:"native edited".into()};
+        let updated=phone.edit_portable_local(crate::token().unwrap(),item,PortableMutation::Edit(&edit),||panic!(),||Ok(())).unwrap().unwrap();
+        assert!(matches!(grant.admit(&phone,item,grant_id,&Selector::Title),Err(Error::StaleItem)));
+        drop(phone);
+        let phone=NativeVault::unlock(&path,PASS,None,|_,_|panic!(),||Ok(())).unwrap();
+        let q=json!({"origin":"https://example.org","rpId":"example.org","challenge":BASE64URL_NOPAD.encode(&[46;32]),"allowCredentialIds":[result["credentialId"]]});
+        let web=DesktopRequest::parse(q.to_string().as_bytes()).unwrap();
+        let signed=desktop_assert(&phone,&path,&web,updated.item,&id,PASS).unwrap();
+        let response:Value=serde_json::from_slice(&signed).unwrap();
+        let mut auth=decode(&response["authenticatorData"]);
+        auth.extend_from_slice(&Sha256::digest(decode(&response["clientDataJSON"])));
+        let signature=Signature::from_der(&decode(&response["signature"])).unwrap();
+        key.verify(&auth,&signature).unwrap();
+        auth[0]^=1;assert!(key.verify(&auth,&signature).is_err());
+    }
+
     #[test]
     fn registered_android_key_survives_reopen_and_portable_peer_sync() {
         let dir = tempfile::tempdir().unwrap();

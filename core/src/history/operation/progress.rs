@@ -65,6 +65,16 @@ impl PreparedOrigin<'_> {
         self.table.0.insert(self.meta.writer, self.meta.current);
     }
 }
+pub(crate) struct PreparedCheckpoint<'a> {
+    table: &'a mut Frontier,
+    writer: Writer,
+    next: Cursor,
+}
+impl PreparedCheckpoint<'_> {
+    pub(crate) fn commit(self) {
+        self.table.0.insert(self.writer, self.next);
+    }
+}
 impl Frontier {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -104,6 +114,63 @@ impl Frontier {
         }
         Ok(PreparedOrigin { table: self, meta })
     }
+    pub(crate) fn single(writer: Writer, cursor: Option<Cursor>) -> Result<Self> {
+        if !writer.valid() {
+            return Err(Error::Authentication);
+        }
+        let mut table = Self::default();
+        if let Some(cursor) = cursor {
+            if !cursor.valid() {
+                return Err(Error::Authentication);
+            }
+            table.0.try_reserve(1).map_err(|_| Error::Resource)?;
+            table.0.insert(writer, cursor);
+        }
+        Ok(table)
+    }
+    pub(crate) fn only(&self, writer: Writer) -> Result<Option<Cursor>> {
+        if self.0.len() > usize::from(self.0.contains_key(&writer)) {
+            return Err(Error::Authentication);
+        }
+        Ok(self.current(writer))
+    }
+    /// Full authenticated account checkpoint may bootstrap a new writer.
+    /// Existing writer cannot jump forward unless app-owned authenticated
+    /// ancestry receipt binds this exact recipient's durable old cursor.
+    /// The caller durably applies unique checkpoint history before commit.
+    pub(crate) fn prepare_checkpoint(
+        &mut self,
+        writer: Writer,
+        successor: Option<Cursor>,
+        prior_proof: Option<Cursor>,
+    ) -> Result<Option<PreparedCheckpoint<'_>>> {
+        if !writer.valid()
+            || successor.is_some_and(|c| !c.valid())
+            || prior_proof.is_some_and(|c| !c.valid())
+        {
+            return Err(Error::Authentication);
+        }
+        match (self.current(writer), successor) {
+            (None, None) => Ok(None),
+            (None, Some(next)) => {
+                self.0.try_reserve(1).map_err(|_| Error::Resource)?;
+                Ok(Some(PreparedCheckpoint {
+                    table: self,
+                    writer,
+                    next,
+                }))
+            }
+            (Some(old), Some(next)) if old == next => Ok(None),
+            (Some(old), Some(next)) if old.sequence < next.sequence && prior_proof == Some(old) => {
+                Ok(Some(PreparedCheckpoint {
+                    table: self,
+                    writer,
+                    next,
+                }))
+            }
+            _ => Err(Error::Conflict),
+        }
+    }
     /// New sequence binds the exact already authenticated semantic operation
     /// and durable progress record. Durable callback runs exactly once on
     /// new cursor, including semantic replay; no ACK on gap or fork.
@@ -129,7 +196,7 @@ impl Frontier {
         history: &mut IndexedHistory,
         meta: Authenticated,
         plaintext: &[u8],
-        validate: impl FnOnce(&RevisionOperation) -> Result<()>,
+        validate: impl FnMut(&RevisionOperation) -> Result<()>,
         durable: impl FnOnce() -> Result<()>,
         confirm_existing: impl FnOnce() -> Result<()>,
     ) -> Result<Acceptance> {
@@ -149,8 +216,8 @@ impl Frontier {
         }
         // Raw semantic body was already authenticated and is decoded once;
         // no extra cleartext serialization or alternate wire representation.
-        let op = RevisionOperation::decode(plaintext)?;
-        validate(&op)?;
+        let op = super::batch::Semantic::decode(plaintext)?;
+        op.validate(validate)?;
         let prior = self.current(meta.writer);
         if let Some(old) = prior {
             if meta.current.sequence == old.sequence {
@@ -160,7 +227,9 @@ impl Frontier {
                 if meta.current != old {
                     return Err(Error::Conflict);
                 }
-                if history.apply(&op, || Err(Error::Authentication))? != Applied::Replayed {
+                if op.apply(history, || Err(Error::Authentication), || Ok(()), false)?
+                    != Applied::Replayed
+                {
                     return Err(Error::Authentication);
                 }
                 confirm_existing()?;
@@ -177,7 +246,7 @@ impl Frontier {
             }
             self.0.try_reserve(1).map_err(|_| Error::Resource)?;
         }
-        let applied = history.apply_progress(&op, durable)?;
+        let applied = op.apply(history, durable, || Ok(()), true)?;
         self.0.insert(meta.writer, meta.current);
         Ok(Acceptance::Committed(applied))
     }
@@ -241,6 +310,111 @@ impl Frontier {
         }
         Ok(Self(rows))
     }
+}
+const CHECKPOINT_ADVANCE: &[u8; 8] = b"MPCA\x01\0\0\0";
+/// App-local encrypted journal metadata for an authenticated account
+/// checkpoint. Only exact new semantic rows, writer cursor and its prior
+/// proof are durable; never mirror the full received ciphertext.
+pub(crate) fn is_checkpoint_record(bytes: &[u8]) -> bool {
+    bytes.starts_with(CHECKPOINT_ADVANCE)
+}
+fn add_cursor(out: &mut Zeroizing<Vec<u8>>, cursor: Option<Cursor>) {
+    out.push(u8::from(cursor.is_some()));
+    if let Some(c) = cursor {
+        out.extend_from_slice(&c.sequence.to_be_bytes());
+        out.extend_from_slice(&c.chain);
+        out.extend_from_slice(&c.payload_digest);
+    }
+}
+fn read_cursor(d: &mut Decoder<'_>) -> Result<Option<Cursor>> {
+    match d.array::<1>()?[0] {
+        0 => Ok(None),
+        1 => {
+            let c = Cursor {
+                sequence: u64::from_be_bytes(d.array()?),
+                chain: d.array()?,
+                payload_digest: d.array()?,
+            };
+            if !c.valid() {
+                return Err(Error::Authentication);
+            }
+            Ok(Some(c))
+        }
+        _ => Err(Error::Authentication),
+    }
+}
+pub(crate) fn encode_checkpoint_record(
+    writer: Writer,
+    successor: Option<Cursor>,
+    prior: Option<Cursor>,
+    ops: &[RevisionOperation],
+) -> Result<Zeroizing<Vec<u8>>> {
+    if !writer.valid() || successor.is_some_and(|c| !c.valid()) || prior.is_some_and(|c| !c.valid())
+    {
+        return Err(Error::Authentication);
+    }
+    let payload = if ops.is_empty() {
+        Zeroizing::new(Vec::new())
+    } else {
+        super::batch::encode(ops)?
+    };
+    let size = 8usize
+        + 96
+        + 2
+        + 72 * (usize::from(successor.is_some()) + usize::from(prior.is_some()))
+        + 4
+        + payload.len();
+    if size > MAX_BODY {
+        return Err(Error::TooLarge);
+    }
+    let mut out = Zeroizing::new(Vec::new());
+    out.try_reserve_exact(size).map_err(|_| Error::Resource)?;
+    out.extend_from_slice(CHECKPOINT_ADVANCE);
+    out.extend_from_slice(&writer.account);
+    out.extend_from_slice(&writer.incarnation);
+    out.extend_from_slice(&writer.writer);
+    add_cursor(&mut out, successor);
+    add_cursor(&mut out, prior);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+pub(crate) fn decode_checkpoint_record(
+    bytes: &[u8],
+) -> Result<(
+    Writer,
+    Option<Cursor>,
+    Option<Cursor>,
+    Vec<RevisionOperation>,
+)> {
+    if bytes.len() > MAX_BODY {
+        return Err(Error::TooLarge);
+    }
+    let mut d = Decoder(bytes);
+    if d.slice(8)? != CHECKPOINT_ADVANCE {
+        return Err(Error::Authentication);
+    }
+    let writer = Writer {
+        account: d.array()?,
+        incarnation: d.array()?,
+        writer: d.array()?,
+    };
+    if !writer.valid() {
+        return Err(Error::Authentication);
+    }
+    let successor = read_cursor(&mut d)?;
+    let prior = read_cursor(&mut d)?;
+    let n = u32::from_be_bytes(d.array()?) as usize;
+    let payload = d.slice(n)?;
+    if !d.0.is_empty() {
+        return Err(Error::Authentication);
+    }
+    let ops = if n == 0 {
+        Vec::new()
+    } else {
+        super::batch::decode(payload)?
+    };
+    Ok((writer, successor, prior, ops))
 }
 #[cfg(test)]
 mod tests {

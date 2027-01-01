@@ -1,7 +1,7 @@
 //! Narrow imported website login use. Only the trusted native provider may
 //! supply origin and full current URL, after exact virtual form verification.
 //! No generic Portable serialization, seed, private key or other item fields.
-use crate::{engine::Engine,history::{ItemRef,View},portable_import::{PortableEntry,Uri},model::Item,Error,Result,Secret};
+use crate::{engine::{Engine,VaultRead},history::{ItemRef,View},portable_import::{PortableEntry,Uri},model::Item,Error,Result,Secret};
 use serde::{Deserialize,Serialize};
 use data_encoding::BASE64URL_NOPAD;
 use std::path::Path;
@@ -124,7 +124,7 @@ fn bounded(value:&impl Serialize)->Result<Secret>{
     if bytes.len()!=size{return Err(Error::Invalid);}
     Ok(bytes)
 }
-pub(crate) fn discover(engine:&Engine,query:&Query)->Result<Secret>{
+pub(crate) fn discover(engine:&impl VaultRead,query:&Query)->Result<Secret>{
     let mut rows=Vec::new();let mut unsupported=false;
     for (summary,item) in engine.history().preview_heads(View::Live){
         if summary.conflict{continue;}
@@ -141,7 +141,7 @@ pub(crate) fn discover(engine:&Engine,query:&Query)->Result<Secret>{
 }
 #[derive(Serialize)]
 struct Selected<'a>{username:Option<&'a str>,password:Option<&'a str>}
-pub(crate) fn reveal(engine:&Engine,path:&Path,query:&Query,item:ItemRef,reprompt_password:Option<&[u8]>)->Result<Secret>{
+pub(crate) fn reveal(engine:&impl VaultRead,path:&Path,query:&Query,item:ItemRef,reprompt_password:Option<&[u8]>)->Result<Secret>{
     let Some(Item::Portable{entry})=engine.history().current_head(item,View::Live)else{return Err(Error::StaleItem);};
     if !matches(entry,query).0{return Err(Error::Authentication);}
     if entry.reprompt {engine.verify_local_password(path,reprompt_password.ok_or(Error::Authentication)?)?;}
@@ -149,7 +149,7 @@ pub(crate) fn reveal(engine:&Engine,path:&Path,query:&Query,item:ItemRef,repromp
     let login=entry.login.as_ref().ok_or(Error::Unavailable)?;
     // Recheck the real current durable generation after any KDF; retain
     // exclusion through bounded serialization of only the requested fields.
-    let _guard=crate::storage::current(path,&engine.snapshot())?;
+    let _guard=engine.current_proof().current(path)?;
     bounded(&Selected{username:if query.username{login.username.as_deref()}else{None},
         password:if query.password{login.password.as_deref()}else{None}})
 }
@@ -165,7 +165,7 @@ fn legacy_matches(origin:&str,username:&str,password:&str,query:&Query)->bool{
         url.username().is_empty()&&url.password().is_none()&&
         (!query.username||!username.is_empty())&&(!query.password||!password.is_empty())
 }
-pub(crate) fn desktop_discover(engine:&Engine,query:&Query)->Result<Secret>{
+pub(crate) fn desktop_discover(engine:&impl VaultRead,query:&Query)->Result<Secret>{
     let mut rows=Vec::new();let mut unsupported=false;
     for (summary,item) in engine.history().preview_heads(View::Live){
         if summary.conflict{continue;}
@@ -183,11 +183,11 @@ pub(crate) fn desktop_discover(engine:&Engine,query:&Query)->Result<Secret>{
     }
     bounded(&Offer{rows,unsupported})
 }
-pub(crate) fn desktop_reveal(engine:&Engine,path:&Path,query:&Query,item:ItemRef,proof:Option<&[u8]>)->Result<Secret>{
+pub(crate) fn desktop_reveal(engine:&impl VaultRead,path:&Path,query:&Query,item:ItemRef,proof:Option<&[u8]>)->Result<Secret>{
     match engine.history().current_head(item,View::Live){
         Some(Item::Portable{..})=>reveal(engine,path,query,item,proof),
         Some(Item::Login{origin,username,password,..}) if legacy_matches(origin,username,password,query)&&proof.is_none()=>{
-            let _guard=crate::storage::current(path,&engine.snapshot())?;
+            let _guard=engine.current_proof().current(path)?;
             bounded(&Selected{username:query.username.then_some(username.as_str()),password:query.password.then_some(password.as_str())})
         },_=>Err(Error::Authentication),
     }

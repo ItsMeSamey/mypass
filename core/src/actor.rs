@@ -43,24 +43,7 @@ pub(crate) struct Lease {
     admission: Id,
 }
 
-/// Existing actor reply lifecycle accepts either exact current storage
-/// proof during staged data-safe cutover. No fallback from a failed/stale
-/// native generation to whole-file proof; the active backend fixes the
-/// variant when the response is created. Old backend remains selected
-/// until all native operation/typed provider routes are qualified.
-#[derive(Clone)]
-enum ReplySnapshot{
-    Whole(Arc<Vec<u8>>),
-    Operations(Arc<crate::storage::generation::current::Snapshot>),
-}
-impl ReplySnapshot{
-    fn current(&self,path:&Path)->Result<std::fs::File>{
-        match self{
-            Self::Whole(bytes)=>crate::storage::current(path,bytes.as_slice()),
-            Self::Operations(snapshot)=>snapshot.current(path),
-        }
-    }
-}
+type ReplySnapshot=crate::engine::CurrentProof;
 struct Reply {
     bytes: Secret,
     lease: Option<Lease>,

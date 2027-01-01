@@ -6,6 +6,22 @@ use std::collections::BTreeMap;
 
 impl History {
     pub(crate) fn converge(&mut self) -> Result<()> {
+        let additions = self.convergence_rows()?;
+        if additions.is_empty() {
+            return Ok(());
+        }
+        let old = self.revisions.len();
+        self.revisions.extend(additions);
+        if let Err(error) = self.validate() {
+            self.revisions.truncate(old);
+            return Err(error);
+        }
+        Ok(())
+    }
+    /// Exact deterministic additions only. Native historical migration
+    /// must perform this once after all source fences are durably accepted,
+    /// never converge an intermediate partial snapshot.
+    pub(super) fn convergence_rows(&self) -> Result<Vec<Revision>> {
         self.validate()?;
         let parents: HashSet<_> = self.revisions.iter().flat_map(Revision::parents).collect();
         let mut depths = HashMap::new();
@@ -63,15 +79,7 @@ impl History {
                 record,
             });
         }
-        // The original graph passed validate() above and is still unchanged.
-        if additions.is_empty() { return Ok(()); }
-        let old = self.revisions.len();
-        self.revisions.extend(additions);
-        if let Err(error) = self.validate() {
-            self.revisions.truncate(old);
-            return Err(error);
-        }
-        Ok(())
+        Ok(additions)
     }
 }
 

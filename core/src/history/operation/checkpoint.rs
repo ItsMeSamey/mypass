@@ -267,6 +267,120 @@ pub(crate) fn open_account(
         OperationCipher::account_checkpoint(session, account, incarnation, writer)?.open(bytes)?;
     decode(&plain, None)
 }
+/// Explicit account checkpoint bootstrap/rare compaction. Native app
+/// encrypts own writer cursor and only exact authenticated recipient
+/// ancestry proofs. Provider sees opaque body/length/digest only. No
+/// provider per-operation catalog or other writers' cursor authority.
+const ACCOUNT_OWNED: &[u8; 8] = b"MPCO\x01\0\0\0";
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PeerPrior {
+    pub recipient: [u8; 32],
+    pub cursor: super::progress::Cursor,
+}
+fn valid_prior(prior: PeerPrior, current: Option<super::progress::Cursor>) -> bool {
+    prior.recipient != [0; 32]
+        && prior.cursor.sequence > 0
+        && prior.cursor.chain != [0; 32]
+        && prior.cursor.payload_digest != [0; 32]
+        && current.is_some_and(|c| prior.cursor.sequence < c.sequence || prior.cursor == c)
+}
+pub(crate) fn seal_account_owned(
+    session: &Session,
+    writer: super::progress::Writer,
+    identity: Identity,
+    history: &History,
+    cursor: Option<super::progress::Cursor>,
+    prior: &[PeerPrior],
+) -> Result<Vec<u8>> {
+    let table = Frontier::single(writer, cursor)?;
+    let body = encode_with_progress(identity, history, &table)?;
+    let mut sorted = Vec::new();
+    sorted
+        .try_reserve_exact(prior.len())
+        .map_err(|_| Error::Resource)?;
+    sorted.extend_from_slice(prior);
+    sorted.sort_unstable_by_key(|p| p.recipient);
+    if sorted.iter().any(|p| !valid_prior(*p, cursor))
+        || sorted.windows(2).any(|w| w[0].recipient >= w[1].recipient)
+    {
+        return Err(Error::Authentication);
+    }
+    let mut plain = Zeroizing::new(Vec::new());
+    append(&mut plain, ACCOUNT_OWNED)?;
+    append(
+        &mut plain,
+        &u32::try_from(body.len())
+            .map_err(|_| Error::TooLarge)?
+            .to_be_bytes(),
+    )?;
+    append(&mut plain, &body)?;
+    append(
+        &mut plain,
+        &u32::try_from(sorted.len())
+            .map_err(|_| Error::TooLarge)?
+            .to_be_bytes(),
+    )?;
+    for p in sorted {
+        append(&mut plain, &p.recipient)?;
+        append(&mut plain, &p.cursor.sequence.to_be_bytes())?;
+        append(&mut plain, &p.cursor.chain)?;
+        append(&mut plain, &p.cursor.payload_digest)?;
+    }
+    OperationCipher::account_checkpoint(session, writer.account, writer.incarnation, writer.writer)?
+        .seal(&mut plain)
+}
+pub(crate) fn open_account_owned(
+    session: &Session,
+    writer: super::progress::Writer,
+    bytes: &[u8],
+) -> Result<(
+    Identity,
+    IndexedHistory,
+    Option<super::progress::Cursor>,
+    Vec<PeerPrior>,
+)> {
+    let plain = OperationCipher::account_checkpoint(
+        session,
+        writer.account,
+        writer.incarnation,
+        writer.writer,
+    )?
+    .open(bytes)?;
+    let mut d = Decoder(&plain);
+    if d.slice(8)? != ACCOUNT_OWNED {
+        return Err(Error::Authentication);
+    }
+    let len = u32::from_be_bytes(d.array()?) as usize;
+    let (identity, history, table) = decode_with_progress(d.slice(len)?, None)?;
+    let cursor = table.only(writer)?;
+    let count = u32::from_be_bytes(d.array()?) as usize;
+    if count.checked_mul(104) != Some(d.0.len()) {
+        return Err(Error::Authentication);
+    }
+    let mut prior = Vec::new();
+    prior
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Resource)?;
+    for _ in 0..count {
+        let p = PeerPrior {
+            recipient: d.array()?,
+            cursor: super::progress::Cursor {
+                sequence: u64::from_be_bytes(d.array()?),
+                chain: d.array()?,
+                payload_digest: d.array()?,
+            },
+        };
+        if !valid_prior(p, cursor)
+            || prior
+                .last()
+                .is_some_and(|last: &PeerPrior| last.recipient >= p.recipient)
+        {
+            return Err(Error::Authentication);
+        }
+        prior.push(p);
+    }
+    Ok((identity, history, cursor, prior))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,6 +8,34 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub(super) fn batch_identity(
+    request: Id,
+    items: &[ItemRef],
+    trash_count: usize,
+) -> Result<(Id, HashSet<Id>)> {
+    if request == ZERO || !(1..=4096).contains(&items.len()) || trash_count > items.len() {
+        return Err(Error::Invalid);
+    }
+    let mut selected = HashSet::with_capacity(items.len());
+    let mut hash = Sha256::new();
+    if trash_count == items.len() {
+        hash.update(b"MyPass/trash-batch/v1");
+    } else {
+        hash.update(b"MyPass/mixed-batch/v1");
+        hash.update((trash_count as u32).to_le_bytes());
+    }
+    hash.update(request);
+    for item in items {
+        if item.id == ZERO || item.revision == ZERO || !selected.insert(item.id) {
+            return Err(Error::Invalid);
+        }
+        hash.update(item.id);
+        hash.update(item.revision);
+    }
+    let first: Id = hash.finalize()[..16].try_into().unwrap();
+    Ok((first, selected))
+}
+
 impl History {
     pub(crate) fn trash_batch(
         &mut self,
@@ -28,26 +56,7 @@ impl History {
         created: Id,
         migrated: Option<Id>,
     ) -> Result<Receipt> {
-        if request == ZERO || !(1..=4096).contains(&items.len()) || trash_count > items.len() {
-            return Err(Error::Invalid);
-        }
-        let mut selected = HashSet::with_capacity(items.len());
-        let mut hash = Sha256::new();
-        if trash_count == items.len() {
-            hash.update(b"MyPass/trash-batch/v1");
-        } else {
-            hash.update(b"MyPass/mixed-batch/v1");
-            hash.update((trash_count as u32).to_le_bytes());
-        }
-        hash.update(request);
-        for item in items {
-            if item.id == ZERO || item.revision == ZERO || !selected.insert(item.id) {
-                return Err(Error::Invalid);
-            }
-            hash.update(item.id);
-            hash.update(item.revision);
-        }
-        let first: Id = hash.finalize()[..16].try_into().unwrap();
+        let (first, selected) = batch_identity(request, items, trash_count)?;
         let mut requests = HashSet::from([created, migrated.unwrap_or(ZERO)]);
         if !requests.insert(request) {
             return Err(Error::Conflict);
@@ -251,7 +260,8 @@ mod tests {
         let mut e = Engine::create(&path, b"fixture", [1; 16], || Ok(())).unwrap();
         for n in 2..=3 {
             let login = Item::Login {
-                notes: None, totp: None,
+                notes: None,
+                totp: None,
                 title: "fixture".into(),
                 origin: "https://example.test".into(),
                 username: "fixture".into(),

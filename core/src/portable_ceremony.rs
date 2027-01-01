@@ -1,6 +1,6 @@
 //! Private portable WebAuthn credential ceremony. Neither the browser nor the
 //! generic local item API receives private key bytes or a raw signing oracle.
-use crate::{engine::Engine,history::{History,ItemRef,View},model::Item,Error,Result,Secret};
+use crate::{engine::{Engine,VaultRead},history::{History,ItemRef,View},model::Item,Error,Result,Secret};
 use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
@@ -124,7 +124,7 @@ struct Assertion{
     #[serde(rename="clientDataJSON",skip_serializing_if="Option::is_none")]
     client_data_json:Option<String>,
 }
-fn selected<'a>(engine:&'a Engine,item:ItemRef,rp:&str,allow:&[Vec<u8>],id:&[u8])
+fn selected<'a>(engine:&'a impl VaultRead,item:ItemRef,rp:&str,allow:&[Vec<u8>],id:&[u8])
     ->Result<(&'a crate::portable_import::PortableEntry,&'a crate::portable_import::PortablePasskey)>{
     if !permitted(allow,id){return Err(Error::Authentication);}
     let Some(Item::Portable{entry})=engine.history().current_head(item,View::Live)else{return Err(Error::StaleItem);};
@@ -133,17 +133,17 @@ fn selected<'a>(engine:&'a Engine,item:ItemRef,rp:&str,allow:&[Vec<u8>],id:&[u8]
     if key.requires_credential_id && allow.is_empty(){return Err(Error::Authentication);}
     Ok((entry,key))
 }
-pub(crate) fn desktop_discover(engine:&Engine,request:&DesktopRequest)->Result<Secret>{
+pub(crate) fn desktop_discover(engine:&impl VaultRead,request:&DesktopRequest)->Result<Secret>{
     descriptors(engine.history(),&request.rp_id,&request.allow)
 }
-pub(crate) fn desktop_assert(engine:&Engine,path:&Path,request:&DesktopRequest,item:ItemRef,
+pub(crate) fn desktop_assert(engine:&impl VaultRead,path:&Path,request:&DesktopRequest,item:ItemRef,
     credential_id:&[u8],local_password:&[u8])->Result<Secret>{
     let (entry,key)=selected(engine,item,&request.rp_id,&request.allow,credential_id)?;
     // Genuine authenticator UV: the native password prompt verifies this
     // exact current local vault, not a browser-provided UV flag or click.
     engine.verify_local_password(path,local_password)?;
-    let snapshot=engine.snapshot();
-    let _guard=crate::storage::current(path,&snapshot)?;
+    let snapshot=engine.current_proof();
+    let _guard=snapshot.current(path)?;
     let data=request.client_data()?;
     let hash:[u8;32]=Sha256::digest(&data).into();
     let (auth,signature)=key.assertion_for_source(&entry.source_account,&request.rp_id,credential_id,&hash)?;
@@ -151,20 +151,20 @@ pub(crate) fn desktop_assert(engine:&Engine,path:&Path,request:&DesktopRequest,i
         user_handle:BASE64URL_NOPAD.encode(&key.user_handle),authenticator_data:BASE64URL_NOPAD.encode(&auth),
         signature:BASE64URL_NOPAD.encode(&signature),client_data_json:Some(BASE64URL_NOPAD.encode(&data))})
 }
-pub(crate) fn native_discover(engine:&Engine,request:&NativeRequest)->Result<Secret>{
+pub(crate) fn native_discover(engine:&impl VaultRead,request:&NativeRequest)->Result<Secret>{
     descriptors(engine.history(),&request.rp_id,&request.allow)
 }
 /// Only a native app after genuine platform UV may call this internal method.
 /// Never accept an external sender's boolean as proof; the Android adapter
 /// must bind the OS callback to this precise owned request and selection.
-pub(crate) fn native_assert_after_platform_uv(engine:&Engine,path:&Path,request:&NativeRequest,
+pub(crate) fn native_assert_after_platform_uv(engine:&impl VaultRead,path:&Path,request:&NativeRequest,
     item:ItemRef,credential_id:&[u8],reprompt_password:Option<&[u8]>)->Result<Secret>{
     let (entry,key)=selected(engine,item,&request.rp_id,&request.allow,credential_id)?;
     if entry.reprompt{
         engine.verify_local_password(path,reprompt_password.ok_or(Error::Authentication)?)?;
     }else if reprompt_password.is_some(){return Err(Error::Invalid);}
-    let snapshot=engine.snapshot();
-    let _guard=crate::storage::current(path,&snapshot)?;
+    let snapshot=engine.current_proof();
+    let _guard=snapshot.current(path)?;
     let (auth,signature)=key.assertion_for_source(&entry.source_account,&request.rp_id,credential_id,&request.client_hash)?;
     bounded(&Assertion{credential_id:BASE64URL_NOPAD.encode(credential_id),
         user_handle:BASE64URL_NOPAD.encode(&key.user_handle),authenticator_data:BASE64URL_NOPAD.encode(&auth),

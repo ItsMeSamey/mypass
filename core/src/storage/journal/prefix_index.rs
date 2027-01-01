@@ -133,8 +133,17 @@ impl AppendIndex {
         base: u64,
         owner: impl FnOnce() -> Result<G>,
     ) -> Result<Self> {
+        Self::create_with_current(path, scope, generation, base, |_| owner())
+    }
+    pub(crate) fn create_with_current<G>(
+        path: &Path,
+        scope: Scope,
+        generation: [u8; 32],
+        base: u64,
+        owner: impl FnOnce(&File) -> Result<G>,
+    ) -> Result<Self> {
         let directory = lock_directory(parent_dir(path))?;
-        let _owner = owner()?;
+        let _owner = owner(&directory)?;
         let h = header(scope, generation, base)?;
         publish(&directory, path, false, &h, || Ok(()), File::sync_all)?;
         let file = OpenOptions::new()
@@ -156,6 +165,56 @@ impl AppendIndex {
             stamp,
             scope,
             prefix: genesis(scope, generation, base)?,
+            usable: true,
+        })
+    }
+    /// Explicit missing/stale derived index reconstruction, not ordinary
+    /// append. Build one bounded metadata body, publish/fsync once to a new
+    /// app-only immutable generation name, exact prefix validation before
+    /// usable handle. Never silently truncate or replace a previous index.
+    pub(crate) fn rebuild<G>(
+        path: &Path,
+        scope: Scope,
+        generation: [u8; 32],
+        base: u64,
+        entries: &[Entry],
+        owner: impl FnOnce(&File) -> Result<G>,
+    ) -> Result<Self> {
+        if entries.len() > crate::history::LIMIT {
+            return Err(Error::TooLarge);
+        }
+        let directory = lock_directory(parent_dir(path))?;
+        let _owner = owner(&directory)?;
+        let mut prefix = genesis(scope, generation, base)?;
+        let size = HEADER
+            .checked_add(entries.len().checked_mul(ROW).ok_or(Error::TooLarge)?)
+            .ok_or(Error::TooLarge)?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(size).map_err(|_| Error::Resource)?;
+        body.extend_from_slice(&header(scope, generation, base)?);
+        for entry in entries {
+            let row = encode(scope, prefix.next()?, *entry)?;
+            prefix = advance(prefix, &row)?;
+            body.extend_from_slice(&row);
+        }
+        publish(&directory, path, false, &body, || Ok(()), File::sync_all)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+            .map_err(|_| Error::Uncertain)?;
+        let stamp = Stamp::pair(path, &file).map_err(|_| Error::Uncertain)?;
+        if stamp.len != prefix.offset()? {
+            return Err(Error::Uncertain);
+        }
+        read_prefix(path, &mut file, stamp, scope, prefix).map_err(|_| Error::Uncertain)?;
+        Ok(Self {
+            path: path.into(),
+            file,
+            stamp,
+            scope,
+            prefix,
             usable: true,
         })
     }
@@ -221,6 +280,13 @@ impl AppendIndex {
         e: Entry,
         owner: impl FnOnce() -> Result<G>,
     ) -> Result<Prefix> {
+        self.append_with_current(e, |_| owner())
+    }
+    pub(crate) fn append_with_current<G>(
+        &mut self,
+        e: Entry,
+        owner: impl FnOnce(&File) -> Result<G>,
+    ) -> Result<Prefix> {
         if !self.usable {
             return Err(Error::Uncertain);
         }
@@ -228,7 +294,7 @@ impl AppendIndex {
             return Err(Error::TooLarge);
         }
         let directory = lock_directory(parent_dir(&self.path))?;
-        let _owner = owner()?;
+        let _owner = owner(&directory)?;
         match Stamp::pair(&self.path, &self.file) {
             Ok(stamp) if stamp == self.stamp => {}
             Ok(_) => {

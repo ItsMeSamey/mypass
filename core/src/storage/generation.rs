@@ -98,13 +98,16 @@ fn appended(path: &Path, suffix: &str) -> Result<PathBuf> {
     Ok(parent_dir(path).join(name))
 }
 impl Paths {
+    pub(crate) fn new_for_app(vault: &Path, epoch: [u8; 32]) -> Result<Self> {
+        Self::new(vault, epoch)
+    }
     fn new(vault: &Path, epoch: [u8; 32]) -> Result<Self> {
         let generation = data_encoding::HEXLOWER.encode(&epoch);
         let checkpoint = appended(vault, &format!(".generation-{generation}.checkpoint"))?;
         let journal = appended(vault, &format!(".generation-{generation}.journal"))?;
         let anchor = journal::anchor_path(&journal)?;
         Ok(Self {
-            pointer: appended(vault, ".current")?,
+            pointer: vault.to_path_buf(),
             checkpoint,
             journal,
             anchor,
@@ -150,6 +153,41 @@ fn no_name(path: &Path) -> Result<()> {
         _ => Err(Error::Conflict),
     }
 }
+/// Exact immutable legacy archive path for one-time coordinated data
+/// cutover. The encrypted digest names only app-owned ciphertext; no
+/// credential data or plaintext hash, no runtime fallback.
+pub(crate) fn legacy_archive_path(vault: &Path, digest: [u8; 32]) -> Result<PathBuf> {
+    appended(
+        vault,
+        &format!(".legacy-{}", data_encoding::HEXLOWER.encode(&digest)),
+    )
+}
+fn stage_legacy_archive(
+    directory: &File,
+    vault: &Path,
+    bytes: &[u8],
+    prove: &impl Fn() -> Result<()>,
+) -> Result<PathBuf> {
+    let path = legacy_archive_path(vault, Sha256::digest(bytes).into())?;
+    prove()?;
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            publish(directory, &path, false, bytes, || prove(), File::sync_all)?;
+        }
+        Ok(_) => {
+            // A previous uncertain pre-switch staging can safely reuse only
+            // the exact immutable archive; never overwrite a colliding name.
+            exact(&path, bytes)?
+                .sync_all()
+                .map_err(|_| Error::Uncertain)?;
+            directory.sync_all().map_err(|_| Error::Uncertain)?;
+        }
+        Err(_) => return Err(Error::Io),
+    }
+    exact(&path, bytes)?;
+    prove()?;
+    Ok(path)
+}
 pub(crate) enum Previous<'a> {
     Fresh,
     Legacy(&'a [u8]),
@@ -157,14 +195,14 @@ pub(crate) enum Previous<'a> {
 }
 impl Previous<'_> {
     fn confirm(&self, vault: &Path, pointer: &Path) -> Result<()> {
+        if vault != pointer {
+            return Err(Error::Conflict);
+        }
         match self {
-            Self::Fresh => {
-                no_name(vault)?;
-                no_name(pointer)
-            }
+            Self::Fresh => no_name(vault),
             Self::Legacy(bytes) => {
                 exact(vault, bytes)?;
-                no_name(pointer)
+                Ok(())
             }
             Self::Current(raw) => {
                 exact(pointer, *raw)?;
@@ -270,6 +308,14 @@ pub(crate) fn publish_generation_with_frontier<G>(
         predecessor,
     };
     let raw = pointer.encode(session)?;
+    let archive = if let Previous::Legacy(bytes) = &previous {
+        Some(stage_legacy_archive(&directory, vault, bytes, &|| {
+            prove_current(&directory)?;
+            previous.confirm(vault, &paths.pointer)
+        })?)
+    } else {
+        None
+    };
     let auth = JournalAuth::new(session, identity.vault, epoch)?;
     let anchor = journal::anchor_bytes(&auth, Tail::genesis(&auth));
     for p in [&paths.checkpoint, &paths.journal, &paths.anchor] {
@@ -287,6 +333,9 @@ pub(crate) fn publish_generation_with_frontier<G>(
     let recheck = || {
         prove_current(&directory)?;
         previous.confirm(vault, &paths.pointer)?;
+        if let (Previous::Legacy(bytes), Some(path)) = (&previous, &archive) {
+            exact(path, bytes)?;
+        }
         exact(&paths.checkpoint, checkpoint_bytes)?;
         exact(&paths.journal, &[])?;
         exact(&paths.anchor, &anchor)?;
@@ -296,7 +345,7 @@ pub(crate) fn publish_generation_with_frontier<G>(
     publish(
         &directory,
         &paths.pointer,
-        matches!(&previous, Previous::Current(_)),
+        !matches!(&previous, Previous::Fresh),
         &raw,
         recheck,
         |dir| {
@@ -314,6 +363,9 @@ pub(crate) fn publish_generation_with_frontier<G>(
     exact(&paths.checkpoint, checkpoint_bytes).map_err(|_| Error::Uncertain)?;
     exact(&paths.journal, &[]).map_err(|_| Error::Uncertain)?;
     exact(&paths.anchor, &anchor).map_err(|_| Error::Uncertain)?;
+    if let (Previous::Legacy(bytes), Some(path)) = (&previous, &archive) {
+        exact(path, bytes).map_err(|_| Error::Uncertain)?;
+    }
     drop(owner_guard);
     Ok((pointer, raw, paths))
 }
@@ -324,7 +376,7 @@ pub(crate) fn read_pointer(
     vault: &Path,
     password: &[u8],
 ) -> Result<(Session, Pointer, [u8; SIZE], Paths)> {
-    let path = appended(vault, ".current")?;
+    let path = vault.to_path_buf();
     let mut f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -374,7 +426,34 @@ mod tests {
             migrated_by: None,
         };
         let checkpoint = checkpoint::seal_local(&session, [2; 32], identity, &history).unwrap();
-        let path = appended(&vault, ".current").unwrap();
+        let path = vault.clone();
+        let archive = legacy_archive_path(
+            &vault,
+            Sha256::digest(b"synthetic prior encrypted bytes").into(),
+        )
+        .unwrap();
+        assert!(matches!(
+            publish_generation(
+                &vault,
+                &session,
+                [2; 32],
+                identity,
+                &history,
+                &checkpoint,
+                Previous::Legacy(b"synthetic prior encrypted bytes"),
+                || Err::<(), _>(Error::Canceled),
+                || Ok(())
+            ),
+            Err(Error::Canceled)
+        ));
+        assert_eq!(
+            fs::read(&vault).unwrap(),
+            b"synthetic prior encrypted bytes"
+        );
+        assert!(!archive.exists());
+        // Simulate exact archive already durable from an interrupted
+        // pre-switch attempt; same-byte reuse is safe, no second copy.
+        super::super::write(&archive, None, b"synthetic prior encrypted bytes").unwrap();
         super::super::fail_next_directory_sync(path.clone());
         assert!(matches!(
             publish_generation(
@@ -390,10 +469,16 @@ mod tests {
             ),
             Err(Error::Uncertain)
         ));
+        let archive = legacy_archive_path(
+            &vault,
+            Sha256::digest(b"synthetic prior encrypted bytes").into(),
+        )
+        .unwrap();
         assert_eq!(
-            fs::read(&vault).unwrap(),
+            fs::read(&archive).unwrap(),
             b"synthetic prior encrypted bytes"
         );
+        assert_eq!(fs::metadata(&vault).unwrap().len(), SIZE as u64);
         let (s, p, raw, paths) = read_pointer(&vault, b"synthetic generation").unwrap();
         assert_eq!(p.seq, 1);
         assert_eq!(p.checkpoint_digest, Sha256::digest(&checkpoint)[..]);
@@ -427,7 +512,31 @@ mod tests {
                 && paths.journal.exists()
                 && paths.anchor.exists()
                 && vault.exists()
+                && archive.exists()
         );
+        // Wrong immutable colliding archive cannot cause source switch.
+        let bad = dir.path().join("bad-vault");
+        super::super::write(&bad, None, b"synthetic prior encrypted bytes").unwrap();
+        let bad_archive = legacy_archive_path(
+            &bad,
+            Sha256::digest(b"synthetic prior encrypted bytes").into(),
+        )
+        .unwrap();
+        super::super::write(&bad_archive, None, b"wrong archive").unwrap();
+        let bad_body = checkpoint::seal_local(&session, [4; 32], identity, &history).unwrap();
+        assert!(publish_generation(
+            &bad,
+            &session,
+            [4; 32],
+            identity,
+            &history,
+            &bad_body,
+            Previous::Legacy(b"synthetic prior encrypted bytes"),
+            || Ok(()),
+            || Ok(())
+        )
+        .is_err());
+        assert_eq!(fs::read(&bad).unwrap(), b"synthetic prior encrypted bytes");
     }
 }
 

@@ -762,4 +762,38 @@ impl Engine {
     }
 }
 
+/// Compact current-generation authority shared by native credential reads,
+/// edit grants, passkey ceremonies, SSH and actor response leases. Existing
+/// whole proof is only for the staged unconverted backend; never fall back
+/// from a failed operation proof.
+#[derive(Clone)]
+pub(crate) enum CurrentProof{
+    Whole(Arc<Vec<u8>>),
+    Operations(Arc<storage::generation::current::Snapshot>),
+}
+impl CurrentProof{
+    pub(crate) fn current(&self,path:&Path)->Result<std::fs::File>{
+        match self{
+            Self::Whole(bytes)=>storage::current(path,bytes.as_slice()),
+            Self::Operations(snapshot)=>snapshot.current(path),
+        }
+    }
+    pub(crate) fn same(&self,other:&Self)->bool{
+        match (self,other){
+            (Self::Whole(a),Self::Whole(b))=>Arc::ptr_eq(a,b),
+            (Self::Operations(a),Self::Operations(b))=>Arc::ptr_eq(a,b),
+            _=>false,
+        }
+    }
+}
+pub(crate) trait VaultRead{
+    fn history(&self)->&History;
+    fn verify_local_password(&self,path:&Path,pass:&[u8])->Result<()>;
+    fn current_proof(&self)->CurrentProof;
+}
+impl VaultRead for Engine{
+    fn history(&self)->&History{Engine::history(self)}
+    fn verify_local_password(&self,path:&Path,pass:&[u8])->Result<()>{Engine::verify_local_password(self,path,pass)}
+    fn current_proof(&self)->CurrentProof{CurrentProof::Whole(self.snapshot())}
+}
 pub(crate) mod operation;

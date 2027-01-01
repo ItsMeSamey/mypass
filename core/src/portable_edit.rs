@@ -105,41 +105,41 @@ struct Prepared<'a>{grant:String,view:EditView<'a>}
 /// stored in this grant. A failed/mismatched attempt consumes it.
 pub(crate) struct Grant {
     id:crate::Id, item:crate::history::ItemRef, selector:Option<Selector>,
-    snapshot:std::sync::Arc<Vec<u8>>, at:u64,
+    snapshot:crate::engine::CurrentProof, at:u64,
 }
 impl Grant {
-    pub(crate) fn prepare(engine:&crate::engine::Engine,path:&std::path::Path,
+    pub(crate) fn prepare(engine:&impl crate::engine::VaultRead,path:&std::path::Path,
         item:crate::history::ItemRef,selector:Selector,proof:Option<&[u8]>)->Result<(Self,Secret)>{
         Self::prepare_scoped(engine,path,item,Some(selector),proof)
     }
-    pub(crate) fn prepare_form(engine:&crate::engine::Engine,path:&std::path::Path,
+    pub(crate) fn prepare_form(engine:&impl crate::engine::VaultRead,path:&std::path::Path,
         item:crate::history::ItemRef,proof:Option<&[u8]>)->Result<(Self,Secret)>{
         Self::prepare_scoped(engine,path,item,None,proof)
     }
-    fn prepare_scoped(engine:&crate::engine::Engine,path:&std::path::Path,
+    fn prepare_scoped(engine:&impl crate::engine::VaultRead,path:&std::path::Path,
         item:crate::history::ItemRef,selector:Option<Selector>,proof:Option<&[u8]>)->Result<(Self,Secret)>{
         let Some(crate::Item::Portable{entry})=engine.history().current_head(item,crate::history::View::Live) else{return Err(Error::StaleItem);};
         if entry.reprompt {let password=proof.filter(|p|(1..=1024).contains(&p.len())).ok_or(Error::Authentication)?;engine.verify_local_password(path,password)?;}
         else if proof.is_some(){return Err(Error::Invalid);}
-        let snapshot=engine.snapshot();let _guard=crate::storage::current(path,&snapshot)?;
+        let snapshot=engine.current_proof();let _guard=snapshot.current(path)?;
         let id=crate::token()?;let body=match &selector {
             Some(field)=>preview(entry,field,id)?,
             None=>form(entry,id)?,
         };
         Ok((Self{id,item,selector,snapshot,at:crate::wire::now()},body))
     }
-    pub(crate) fn admit(self,engine:&crate::engine::Engine,item:crate::history::ItemRef,
+    pub(crate) fn admit(self,engine:&impl crate::engine::VaultRead,item:crate::history::ItemRef,
         id:crate::Id,selector:&Selector)->Result<()>{
         self.admit_scoped(engine,item,id,Some(selector))
     }
-    pub(crate) fn admit_form(self,engine:&crate::engine::Engine,item:crate::history::ItemRef,
+    pub(crate) fn admit_form(self,engine:&impl crate::engine::VaultRead,item:crate::history::ItemRef,
         id:crate::Id)->Result<()>{
         self.admit_scoped(engine,item,id,None)
     }
-    fn admit_scoped(self,engine:&crate::engine::Engine,item:crate::history::ItemRef,
+    fn admit_scoped(self,engine:&impl crate::engine::VaultRead,item:crate::history::ItemRef,
         id:crate::Id,selector:Option<&Selector>)->Result<()>{
         if self.id!=id||self.item!=item||self.selector.as_ref()!=selector||
-           !std::sync::Arc::ptr_eq(&self.snapshot,&engine.snapshot())||
+           !self.snapshot.same(&engine.current_proof())||
            crate::wire::now().saturating_sub(self.at)>120_000{return Err(Error::StaleItem);}
         Ok(())
     }

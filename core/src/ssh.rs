@@ -1,5 +1,5 @@
 //! Linux agent operations. The actor fences both replies against the current snapshot.
-use crate::{engine::Engine, history::{ItemRef, View}, portable_import::{PortableSshKey, PortableSupplement},
+use crate::{engine::{Engine,VaultRead}, history::{ItemRef, View}, portable_import::{PortableSshKey, PortableSupplement},
     Error, Item, Result, Secret};
 use data_encoding::{BASE64, HEXLOWER};
 use openssl::{bn::BigNum, hash::MessageDigest, pkey::{Id, PKey, Private}, rsa::RsaPrivateKeyBuilder, sign::Signer};
@@ -42,7 +42,7 @@ fn parse(key: &PortableSshKey) -> Option<(PublicKey, PKey<Private>)> {
     Some((public, signer))
 }
 
-pub(super) fn identities(engine: &Engine) -> Result<Secret> {
+pub(super) fn identities(engine: &impl VaultRead) -> Result<Secret> {
     let archived = engine.history().archived_ids();
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
@@ -60,11 +60,12 @@ pub(super) fn identities(engine: &Engine) -> Result<Secret> {
     Ok(Zeroizing::new(out))
 }
 
-pub(super) fn sign(engine: &Engine, path: &Path, item: ItemRef, flags: u32,
+pub(super) fn sign(engine: &impl VaultRead, path: &Path, item: ItemRef, flags: u32,
                    data: &[u8], password: &[u8]) -> Result<Secret> {
     let key = engine.history().current_head(item, View::Live).and_then(ssh)
         .filter(|_| !engine.history().archived_ids().contains(&item.id)).ok_or(Error::StaleItem)?;
     engine.verify_local_password(path, password)?;
+    let _guard=engine.current_proof().current(path)?;
     let (_,sk) = parse(key).ok_or(Error::Invalid)?;
     let (name,mut signer) = match (sk.id(),flags) {
         (Id::ED25519,0) => ("ssh-ed25519",Signer::new_without_digest(&sk)),
@@ -94,15 +95,30 @@ mod tests {
     use serde_json::{json, Value};
     use std::{fs,process::Command};
 
-    fn generated(dir: &Path, kind: &str) -> PortableSshKey {
-        let path = dir.join(kind);
-        assert!(Command::new("ssh-keygen").args(["-q","-N","","-C","fixture","-t",kind,"-f"])
-            .arg(&path).status().unwrap().success());
-        PortableSshKey {
-            private_key: fs::read_to_string(&path).unwrap(),
-            public_key: fs::read_to_string(path.with_extension("pub")).unwrap(),
-            key_fingerprint: "synthetic".into(),
-        }
+    // Genuine independent test keys with existing system OpenSSL + ssh-key
+    // serializer. No external ssh-keygen executable dependency, no
+    // production crypto changes or static fixture private keys.
+    fn generated(_dir: &Path, kind: &str) -> PortableSshKey {
+        use ssh_key::{private::{Ed25519Keypair,Ed25519PrivateKey,RsaKeypair,RsaPrivateKey},
+            public::{Ed25519PublicKey,RsaPublicKey},LineEnding};
+        let data=match kind{
+            "ed25519"=>{
+                let key=PKey::generate_ed25519().unwrap();
+                let raw=Zeroizing::new(key.raw_private_key().unwrap());
+                let public=Ed25519PublicKey(key.raw_public_key().unwrap().try_into().unwrap());
+                KeypairData::Ed25519(Ed25519Keypair{public,private:Ed25519PrivateKey::try_from(raw.as_slice()).unwrap()})
+            }
+            "rsa"=>{
+                let key=openssl::rsa::Rsa::generate(2048).unwrap();
+                let int=|n:&openssl::bn::BigNumRef|Mpint::from_positive_bytes(&Zeroizing::new(n.to_vec())).unwrap();
+                KeypairData::Rsa(RsaKeypair{public:RsaPublicKey{e:int(key.e()),n:int(key.n())},
+                    private:RsaPrivateKey{d:int(key.d()),iqmp:int(key.iqmp().unwrap()),p:int(key.p().unwrap()),q:int(key.q().unwrap())}})
+            }
+            _=>panic!("unknown synthetic SSH key kind"),
+        };
+        let key=PrivateKey::new(data,"fixture").unwrap();
+        PortableSshKey{private_key:key.to_openssh(LineEnding::LF).unwrap().to_string(),
+            public_key:key.public_key().to_openssh().unwrap(),key_fingerprint:"synthetic".into()}
     }
 
     #[test]

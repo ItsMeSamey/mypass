@@ -803,3 +803,7 @@ pub(crate) mod checkpoint;
 mod pipeline_fixture;
 
 pub(crate) mod progress;
+
+pub(crate) mod batch;
+
+pub(crate) mod migration;

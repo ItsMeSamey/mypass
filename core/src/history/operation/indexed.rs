@@ -30,7 +30,7 @@ impl Reserve {
         Ok(Self { slots, bytes })
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Index {
     by_rev: HashMap<Id, usize>,
     requests: HashMap<Id, usize>,
@@ -39,6 +39,7 @@ struct Index {
     branched: HashSet<Id>,
     notes: HashSet<Id>,
     visible: HashSet<Id>,
+    archive_sequence: HashMap<Id, u64>,
     passkeys: HashSet<(String, Vec<u8>)>,
     reserves: HashMap<Id, Reserve>,
     heads: HashMap<Id, usize>,
@@ -59,9 +60,23 @@ impl Index {
             .get(&id)
             .and_then(|&pos| history.revisions.get(pos))
     }
+    fn lookup_combined<'a>(
+        &self,
+        history: &'a History,
+        pending: &'a [Revision],
+        id: Id,
+    ) -> Option<&'a Revision> {
+        let p = *self.by_rev.get(&id)?;
+        if p < history.revisions.len() {
+            history.revisions.get(p)
+        } else {
+            pending.get(p - history.revisions.len())
+        }
+    }
     fn prepare(
         &mut self,
         history: &History,
+        pending: &[Revision],
         row: &Revision,
         enforce_budget: bool,
     ) -> Result<Pending> {
@@ -96,7 +111,7 @@ impl Index {
             for extra in &row.also {
                 if Some(*extra) == row.parent
                     || self
-                        .lookup(history, *extra)
+                        .lookup_combined(history, pending, *extra)
                         .is_none_or(|p| p.record.id != id)
                 {
                     return Err(Error::Authentication);
@@ -142,7 +157,9 @@ impl Index {
                 }
             }
             Some(parent) => {
-                let prior = self.lookup(history, parent).ok_or(Error::Authentication)?;
+                let prior = self
+                    .lookup_combined(history, pending, parent)
+                    .ok_or(Error::Authentication)?;
                 let p = &prior.record;
                 if p.id != id
                     || (p.deleted.is_some()
@@ -234,6 +251,11 @@ impl Index {
         self.visible
             .try_reserve(usize::from(!item.hidden()))
             .map_err(|_| Error::Resource)?;
+        if matches!(item, Item::Archive { .. }) {
+            self.archive_sequence
+                .try_reserve(1)
+                .map_err(|_| Error::Resource)?;
+        }
         self.passkeys
             .try_reserve(keys.len())
             .map_err(|_| Error::Resource)?;
@@ -252,6 +274,13 @@ impl Index {
     }
     fn commit(&mut self, pos: usize, row: &Revision, p: &Pending) {
         let id = row.record.id;
+        if let Item::Archive {
+            parent, sequence, ..
+        } = &row.record.item
+        {
+            let seen = self.archive_sequence.entry(*parent).or_default();
+            *seen = (*seen).max(*sequence);
+        }
         for parent in row.parents() {
             self.parents.insert(parent);
             self.reserves.remove(&parent);
@@ -301,7 +330,7 @@ impl IndexedHistory {
             // A valid final merged History may have a transient prefix
             // exceeding reserve credits before a convergence removes heads.
             // Full initial History::validate already checks the FINAL budget.
-            let mut pending = index.prepare(&history, row, false)?;
+            let mut pending = index.prepare(&history, &[], row, false)?;
             index.commit(pos, row, &pending);
             index.passkeys.extend(pending.keys.drain(..));
         }
@@ -325,7 +354,7 @@ impl IndexedHistory {
         {
             return Err(Error::Authentication);
         }
-        let mut pending = self.index.prepare(&self.history, &row, false)?;
+        let mut pending = self.index.prepare(&self.history, &[], &row, false)?;
         self.history
             .revisions
             .try_reserve(1)
@@ -392,12 +421,520 @@ impl IndexedHistory {
         self.commit_row(row, durable)?;
         Ok(Applied::Changed)
     }
+
+    pub(crate) fn apply_batch(
+        &mut self,
+        ops: &[RevisionOperation],
+        confirm_existing: impl FnOnce() -> Result<()>,
+        durable: impl FnOnce() -> Result<()>,
+    ) -> Result<usize> {
+        self.apply_batch_inner(ops, confirm_existing, durable, false)
+    }
+    pub(crate) fn apply_batch_progress(
+        &mut self,
+        ops: &[RevisionOperation],
+        durable: impl FnOnce() -> Result<()>,
+    ) -> Result<usize> {
+        self.apply_batch_inner(ops, || Ok(()), durable, true)
+    }
+    fn apply_batch_inner(
+        &mut self,
+        ops: &[RevisionOperation],
+        confirm_existing: impl FnOnce() -> Result<()>,
+        durable: impl FnOnce() -> Result<()>,
+        durable_replay: bool,
+    ) -> Result<usize> {
+        if ops.is_empty() || ops.len() > LIMIT {
+            return Err(Error::TooLarge);
+        }
+        // Common duplicate batch does not clone even derived metadata.
+        let mut all_replayed = true;
+        for op in ops {
+            let Some(old) = self.index.lookup(&self.history, op.revision) else {
+                all_replayed = false;
+                break;
+            };
+            let row = op.reconstruct_indexed(|id| self.index.lookup(&self.history, id))?;
+            if !old.same(&row) {
+                return Err(Error::Conflict);
+            }
+        }
+        if all_replayed {
+            if durable_replay {
+                durable()?;
+            } else {
+                confirm_existing()?;
+            }
+            return Ok(0);
+        }
+        let mut index = self.index.clone();
+        let mut pending = Vec::<Revision>::new();
+        pending
+            .try_reserve(ops.len())
+            .map_err(|_| Error::Resource)?;
+        for op in ops {
+            let row =
+                op.reconstruct_indexed(|id| index.lookup_combined(&self.history, &pending, id))?;
+            if let Some(old) = index.lookup_combined(&self.history, &pending, row.revision) {
+                if !old.same(&row) {
+                    return Err(Error::Conflict);
+                }
+                continue;
+            }
+            if index.requests.contains_key(&row.request) {
+                return Err(Error::Conflict);
+            }
+            // Whole native transaction validates final reserve budget only;
+            // intermediate states never visible and can temporarily exceed
+            // reserved Trash credits before subsequent batch rows resolve.
+            let mut staged = index.prepare(&self.history, &pending, &row, false)?;
+            let pos = self.history.revisions.len() + pending.len();
+            index.commit(pos, &row, &staged);
+            index.passkeys.extend(staged.keys.drain(..));
+            pending.push(row);
+        }
+        if pending.is_empty() {
+            if durable_replay {
+                durable()?;
+            } else {
+                confirm_existing()?;
+            }
+            return Ok(0);
+        }
+        if index.by_rev.len() + index.reserve.slots > LIMIT
+            || index
+                .serialized
+                .checked_add(index.reserve.bytes)
+                .is_none_or(|v| v > MAX_BODY - ENVELOPE)
+        {
+            return Err(Error::TooLarge);
+        }
+        self.history
+            .revisions
+            .try_reserve(pending.len())
+            .map_err(|_| Error::Resource)?;
+        durable()?;
+        let count = pending.len();
+        self.history.revisions.extend(pending);
+        self.index = index;
+        Ok(count)
+    }
+    pub(crate) fn attachment(
+        &mut self,
+        request: Id,
+        parent: ItemRef,
+        name: String,
+        content: String,
+        durable: impl FnOnce(&RevisionOperation) -> Result<()>,
+    ) -> Result<Receipt> {
+        if !self.exact_current(parent) {
+            return Err(Error::StaleItem);
+        }
+        let old = self.selected(parent).map_err(|_| Error::StaleItem)?;
+        if old.record.deleted.is_some() {
+            return Err(Error::StaleItem);
+        }
+        if !attachments::is_note(&old.record.item) {
+            return Err(Error::Unavailable);
+        }
+        self.add_hidden(
+            request,
+            parent,
+            Item::Attachment {
+                parent: parent.id,
+                name,
+                content,
+            },
+            durable,
+        )
+    }
+    pub(crate) fn archive(
+        &mut self,
+        request: Id,
+        parent: ItemRef,
+        archived: bool,
+        durable: impl FnOnce(&RevisionOperation) -> Result<()>,
+    ) -> Result<Receipt> {
+        if !self.exact_current(parent) {
+            return Err(Error::StaleItem);
+        }
+        let old = self.selected(parent).map_err(|_| Error::StaleItem)?;
+        if old.record.deleted.is_some() {
+            return Err(Error::StaleItem);
+        }
+        if old.record.item.hidden() {
+            return Err(Error::Unavailable);
+        }
+        let sequence = self
+            .index
+            .archive_sequence
+            .get(&parent.id)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(Error::TooLarge)?;
+        if sequence > LIMIT as u64 {
+            return Err(Error::TooLarge);
+        }
+        self.add_hidden(
+            request,
+            parent,
+            Item::Archive {
+                parent: parent.id,
+                archived,
+                sequence,
+            },
+            durable,
+        )
+    }
+    fn add_hidden(
+        &mut self,
+        request: Id,
+        parent: ItemRef,
+        item: Item,
+        durable: impl FnOnce(&RevisionOperation) -> Result<()>,
+    ) -> Result<Receipt> {
+        if request == ZERO || self.index.requests.contains_key(&request) {
+            return Err(Error::Conflict);
+        }
+        item.validate()?;
+        let id = fresh()?;
+        let revision = fresh()?;
+        if self.index.roots.contains(&id) || self.index.by_rev.contains_key(&revision) {
+            return Err(Error::Random);
+        }
+        let row = Revision {
+            request,
+            revision,
+            parent: None,
+            also: vec![],
+            conflict: false,
+            record: Record {
+                id,
+                deleted: None,
+                item,
+            },
+        };
+        let operation = RevisionOperation::from_row(&row, None, vec![parent.revision])?;
+        self.commit_row(row, || durable(&operation))
+    }
+    /// One authenticated old opaque snapshot raw union. Only previously
+    /// missing exact immutable revisions are materialized into native
+    /// affected batch, existing duplicate snapshots indexed O(n) exact
+    /// identity. No synthesized convergence or old provider deletion.
+    /// Durable callback always runs, including no-new-row pages, because
+    /// exact historical migration cursor coverage must advance once.
+    pub(crate) fn merge_legacy_raw(
+        &mut self,
+        incoming: &History,
+        reserved: &[Id],
+        durable: impl FnOnce(&[RevisionOperation]) -> Result<()>,
+    ) -> Result<usize> {
+        incoming.validate()?;
+        let mut known = HashMap::<Id, &Revision>::new();
+        let mut visible = HashMap::<Id, Id>::new();
+        let mut notes = HashMap::<Id, Id>::new();
+        let mut by_item = HashMap::<Id, Vec<Id>>::new();
+        let conflict_items: HashSet<Id> = incoming
+            .revisions
+            .iter()
+            .filter(|r| r.conflict)
+            .map(|r| r.record.id)
+            .collect();
+        let mut ops = Vec::new();
+        for row in &incoming.revisions {
+            let id = row.record.id;
+            if let Some(old) = self.index.lookup(&self.history, row.revision) {
+                if !old.same(row) {
+                    return Err(Error::Conflict);
+                }
+            } else {
+                if reserved.contains(&row.request) || self.index.requests.contains_key(&row.request)
+                {
+                    return Err(Error::Conflict);
+                }
+                let prior = row
+                    .parent
+                    .map(|id| known.get(&id).copied().ok_or(Error::Authentication))
+                    .transpose()?;
+                let mut dependencies = if row.conflict {
+                    by_item.get(&id).cloned().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                match &row.record.item {
+                    Item::Attachment { parent, .. } => {
+                        dependencies.push(*notes.get(parent).ok_or(Error::Authentication)?)
+                    }
+                    Item::Archive { parent, .. } => {
+                        dependencies.push(*visible.get(parent).ok_or(Error::Authentication)?)
+                    }
+                    _ => {}
+                }
+                ops.try_reserve(1).map_err(|_| Error::Resource)?;
+                ops.push(RevisionOperation::from_row(row, prior, dependencies)?);
+            }
+            known.insert(row.revision, row);
+            if conflict_items.contains(&id) {
+                by_item.entry(id).or_default().push(row.revision);
+            }
+            if !row.record.item.hidden() {
+                visible.entry(id).or_insert(row.revision);
+            }
+            if attachments::is_note(&row.record.item) {
+                notes.entry(id).or_insert(row.revision);
+            }
+        }
+        if ops.is_empty() {
+            durable(&[])?;
+            return Ok(0);
+        }
+        self.apply_batch(&ops, || Err(Error::Conflict), || durable(&ops))
+    }
+    /// Exact normal deterministic convergence after complete all-replica
+    /// historical source coverage, one native affected batch. Caller must
+    /// prove complete frozen fence set before invoking this.
+    pub(crate) fn converge_legacy_once(
+        &mut self,
+        reserved: &[Id],
+        durable: impl FnOnce(&[RevisionOperation]) -> Result<()>,
+    ) -> Result<usize> {
+        let additions = self.history.convergence_rows()?;
+        let mut ops = Vec::new();
+        ops.try_reserve_exact(additions.len())
+            .map_err(|_| Error::Resource)?;
+        for row in &additions {
+            if reserved.contains(&row.request) {
+                return Err(Error::Conflict);
+            }
+            let prior = row
+                .parent
+                .map(|id| {
+                    self.index
+                        .lookup(&self.history, id)
+                        .ok_or(Error::Authentication)
+                })
+                .transpose()?;
+            ops.push(RevisionOperation::from_row(row, prior, Vec::new())?);
+        }
+        if ops.is_empty() {
+            durable(&[])?;
+            return Ok(0);
+        }
+        self.apply_batch(&ops, || Err(Error::Conflict), || durable(&ops))
+    }
+    /// Reviewed portable import preserves exact original stable roots and
+    /// optional imported deletion revision. Only newly accepted source
+    /// entries are encoded. Existing later edits/tombstones never restore
+    /// or overwrite. Final batch index checks original passkey uniqueness
+    /// and native size/reservation rules before one app-owned durable write.
+    pub(crate) fn import_portable_batch(
+        &mut self,
+        plan: &crate::portable_import::Plan,
+        reserved: &[Id],
+        confirm_existing: impl FnOnce() -> Result<()>,
+        durable: impl FnOnce(&[RevisionOperation]) -> Result<()>,
+    ) -> Result<usize> {
+        if !plan.ready_to_commit() {
+            return Err(Error::Invalid);
+        }
+        let mut roots = HashSet::new();
+        let mut requests = HashSet::new();
+        let mut revisions = HashSet::new();
+        let mut ops = Vec::new();
+        let mut inserted = 0;
+        for entry in &plan.entries {
+            entry.validate()?;
+            if entry.folder_id.is_some() && entry.folder_name.is_none() {
+                return Err(Error::Invalid);
+            }
+            let id = portable_identity(entry, b"item");
+            let root = portable_identity(entry, b"root");
+            let request = portable_identity(entry, b"request");
+            let deleted = entry.deleted_at()?;
+            let item = Item::Portable {
+                entry: entry.clone(),
+            };
+            if self.index.roots.contains(&id) {
+                let prior = self
+                    .index
+                    .lookup(&self.history, root)
+                    .ok_or(Error::Conflict)?;
+                if prior.record.id != id
+                    || prior.parent.is_some()
+                    || prior.record.item != item
+                    || prior.request != request
+                {
+                    return Err(Error::Conflict);
+                }
+                continue;
+            }
+            if [id, root, request].contains(&ZERO)
+                || !roots.insert(id)
+                || !requests.insert(request)
+                || !revisions.insert(root)
+                || self.index.requests.contains_key(&request)
+                || self.index.by_rev.contains_key(&root)
+                || reserved.contains(&request)
+            {
+                return Err(Error::Conflict);
+            }
+            let row = Revision {
+                also: vec![],
+                request,
+                revision: root,
+                parent: None,
+                conflict: false,
+                record: Record {
+                    id,
+                    deleted: None,
+                    item,
+                },
+            };
+            ops.try_reserve(1 + usize::from(deleted.is_some()))
+                .map_err(|_| Error::Resource)?;
+            ops.push(RevisionOperation::from_row(&row, None, Vec::new())?);
+            if let Some(at) = deleted {
+                let revision = portable_identity(entry, b"deleted revision");
+                let request = portable_identity(entry, b"deleted request");
+                if [revision, request].contains(&ZERO)
+                    || !requests.insert(request)
+                    || !revisions.insert(revision)
+                    || self.index.requests.contains_key(&request)
+                    || self.index.by_rev.contains_key(&revision)
+                    || reserved.contains(&request)
+                {
+                    return Err(Error::Conflict);
+                }
+                let mut record = row.record.clone();
+                record.deleted = Some(at);
+                let tomb = Revision {
+                    also: vec![],
+                    request,
+                    revision,
+                    parent: Some(root),
+                    conflict: false,
+                    record,
+                };
+                ops.push(RevisionOperation::from_row(&tomb, Some(&row), Vec::new())?);
+            }
+            inserted += 1;
+            if self
+                .history
+                .count()
+                .checked_add(ops.len())
+                .is_none_or(|n| n > LIMIT)
+            {
+                return Err(Error::TooLarge);
+            }
+        }
+        if ops.is_empty() {
+            confirm_existing()?;
+            return Ok(0);
+        }
+        let count = self.apply_batch(&ops, || Err(Error::Conflict), || durable(&ops))?;
+        if count != ops.len() {
+            return Err(Error::Uncertain);
+        }
+        Ok(inserted)
+    }
+    /// Original deterministic native batch identity and one atomic affected
+    /// revision transaction. No full History clone or unbounded per-item
+    /// scan; exact unique current heads come from the same persistent index.
+    pub(crate) fn move_batch(
+        &mut self,
+        request: Id,
+        items: &[ItemRef],
+        trash_count: usize,
+        created: Id,
+        migrated: Option<Id>,
+        confirm_existing: impl FnOnce() -> Result<()>,
+        durable: impl FnOnce(&[RevisionOperation]) -> Result<()>,
+    ) -> Result<Receipt> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let (first, _) = super::super::trash::batch_identity(request, items, trash_count)?;
+        if request == created || Some(request) == migrated {
+            return Err(Error::Conflict);
+        }
+        if let Some(pos) = self.index.requests.get(&request) {
+            let old = &self.history.revisions[*pos];
+            if old.revision != first
+                || old.record.id != items[0].id
+                || old.parent != Some(items[0].revision)
+                || old.record.deleted.is_some() != (trash_count != 0)
+            {
+                return Err(Error::Conflict);
+            }
+            confirm_existing()?;
+            return Ok(old.receipt());
+        }
+        if self
+            .history
+            .revisions
+            .len()
+            .checked_add(items.len())
+            .is_none_or(|n| n > LIMIT)
+        {
+            return Err(Error::TooLarge);
+        }
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Clock)?
+            .as_secs();
+        let mut ops = Vec::new();
+        ops.try_reserve_exact(items.len())
+            .map_err(|_| Error::Resource)?;
+        let mut requests = HashSet::from([created, migrated.unwrap_or(ZERO)]);
+        let mut revisions = HashSet::new();
+        let mut receipt = None;
+        for (n, item) in items.iter().enumerate() {
+            if !self.exact_current(*item) {
+                return Err(Error::StaleItem);
+            }
+            let old = self.selected(*item).map_err(|_| Error::StaleItem)?;
+            if old.record.deleted.is_some() != (n >= trash_count) {
+                return Err(Error::StaleItem);
+            }
+            if old.record.item.hidden() {
+                return Err(Error::Unavailable);
+            }
+            let operation = if n == 0 { request } else { fresh()? };
+            let revision = if n == 0 { first } else { fresh()? };
+            if revision == ZERO
+                || self.index.by_rev.contains_key(&revision)
+                || !revisions.insert(revision)
+                || self.index.requests.contains_key(&operation)
+                || !requests.insert(operation)
+            {
+                return Err(Error::Random);
+            }
+            let mut record = old.record.clone();
+            record.deleted = (n < trash_count).then_some(time);
+            let row = Revision {
+                request: operation,
+                revision,
+                parent: Some(item.revision),
+                also: vec![],
+                conflict: false,
+                record,
+            };
+            if receipt.is_none() {
+                receipt = Some(row.receipt());
+            }
+            ops.push(RevisionOperation::from_row(&row, Some(old), Vec::new())?);
+        }
+        let count = self.apply_batch(&ops, || Err(Error::Conflict), || durable(&ops))?;
+        if count != items.len() {
+            return Err(Error::Uncertain);
+        }
+        receipt.ok_or(Error::Uncertain)
+    }
     fn commit_row(
         &mut self,
         row: Revision,
         durable: impl FnOnce() -> Result<()>,
     ) -> Result<Receipt> {
-        let mut pending = self.index.prepare(&self.history, &row, true)?;
+        let mut pending = self.index.prepare(&self.history, &[], &row, true)?;
         self.history
             .revisions
             .try_reserve(1)
@@ -1321,5 +1858,100 @@ mod single_portable_tests {
                 .collect::<Vec<_>>(),
             ["old", "new"]
         );
+    }
+}
+
+#[cfg(test)]
+mod raw_migration_tests {
+    use super::*;
+    use crate::token;
+    fn note(body: &str) -> Item {
+        Item::SecureNote {
+            title: "synthetic".into(),
+            body: body.into(),
+        }
+    }
+    #[test]
+    fn exact_raw_all_pages_then_one_convergence_no_lost_forks() {
+        let mut base = History::new();
+        let root = base
+            .apply(token().unwrap(), Change::Insert(note("root")))
+            .unwrap()
+            .item;
+        let mut left = base.clone();
+        let mut right = base.clone();
+        left.apply(token().unwrap(), Change::Replace(root, note("left")))
+            .unwrap();
+        let edited = right
+            .apply(token().unwrap(), Change::Replace(root, note("right")))
+            .unwrap()
+            .item;
+        right
+            .apply(token().unwrap(), Change::Delete(edited))
+            .unwrap();
+        let mut reference = base.clone();
+        reference.merge(&left).unwrap();
+        reference.merge(&right).unwrap();
+        let mut actual = IndexedHistory::new(base).unwrap();
+        assert_eq!(
+            actual.merge_legacy_raw(&left, &[], |ops| {
+                assert_eq!(ops.len(), 1);
+                Err(Error::Canceled)
+            }),
+            Err(Error::Canceled)
+        );
+        assert_eq!(actual.history().count(), 1);
+        assert_eq!(
+            actual
+                .merge_legacy_raw(&left, &[], |ops| {
+                    assert_eq!(ops.len(), 1);
+                    Ok(())
+                })
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            actual
+                .merge_legacy_raw(&right, &[], |ops| {
+                    assert_eq!(ops.len(), 2);
+                    Ok(())
+                })
+                .unwrap(),
+            2
+        );
+        assert!(actual.history().identical(&reference));
+        // Metadata-only exact physical replay must still call the durable
+        // migration receipt callback, never hide missing coverage.
+        assert_eq!(
+            actual
+                .merge_legacy_raw(&left, &[], |ops| {
+                    assert!(ops.is_empty());
+                    Ok(())
+                })
+                .unwrap(),
+            0
+        );
+        let prior = reference.count();
+        reference.converge().unwrap();
+        assert_eq!(
+            actual
+                .converge_legacy_once(&[], |ops| {
+                    assert_eq!(ops.len(), reference.count() - prior);
+                    Ok(())
+                })
+                .unwrap(),
+            reference.count() - prior
+        );
+        assert!(actual.history().identical(&reference));
+        assert_eq!(
+            actual
+                .converge_legacy_once(&[], |ops| {
+                    assert!(ops.is_empty());
+                    Ok(())
+                })
+                .unwrap(),
+            0
+        );
+        assert!(actual.history().identical(&reference));
     }
 }

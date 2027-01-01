@@ -128,6 +128,43 @@ impl Snapshot {
         self.tail.check_locked()?;
         Ok(dir)
     }
+    /// Explicit user backup only: one compact encrypted app artifact,
+    /// not automatic sync or a provider snapshot. Retain source proof and
+    /// nonblocking destination writer exclusion through publication.
+    pub(crate) fn backup<G>(
+        &self,
+        dest: &Path,
+        bytes: &[u8],
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<()> {
+        let source = self.current(&self.base.vault)?;
+        let target = crate::storage::open_directory(parent_dir(dest))?;
+        let locked;
+        let directory = if dir_identity(&source)? == dir_identity(&target)? {
+            &source
+        } else {
+            locked = crate::storage::try_lock(target)?;
+            &locked
+        };
+        no_name(dest)?;
+        let mut guard = None;
+        publish(
+            directory,
+            dest,
+            false,
+            bytes,
+            || {
+                self.check_locked(&source)?;
+                guard = Some(owner()?);
+                Ok(())
+            },
+            File::sync_all,
+        )?;
+        exact(dest, bytes).map_err(|_| Error::Uncertain)?;
+        self.check_locked(&source).map_err(|_| Error::Uncertain)?;
+        drop(guard);
+        Ok(())
+    }
     pub(crate) fn tail(&self) -> journal::Tail {
         self.tail.tail()
     }
