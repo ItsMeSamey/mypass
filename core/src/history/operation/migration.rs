@@ -7,6 +7,7 @@
 use super::*;
 use std::collections::HashMap;
 const MAGIC: &[u8; 8] = b"MPLG\x01\0\0\0";
+const BEGIN: &[u8; 8] = b"MPLB\x01\0\0\0";
 const FINAL: &[u8; 8] = b"MPLF\x01\0\0\0";
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub(crate) struct Source {
@@ -76,7 +77,111 @@ struct Cursor {
     last: Option<Page>,
 }
 #[derive(Default)]
-pub(crate) struct Progress(HashMap<Source, Cursor>, Option<[u8; 32]>);
+pub(crate) struct Progress(HashMap<Source, Cursor>, Option<[u8; 32]>, Option<Freeze>);
+#[derive(Debug, Eq, PartialEq)]
+struct Freeze {
+    required: Vec<Fence>,
+    coverage: [u8; 32],
+    recipient: [u8; 32],
+}
+impl Freeze {
+    fn new(required: &[Fence], coverage: [u8; 32], recipient: [u8; 32]) -> Result<Self> {
+        if required.is_empty() || coverage == [0; 32] || recipient == [0; 32] {
+            return Err(Error::Authentication);
+        }
+        let mut sorted = Vec::new();
+        sorted
+            .try_reserve_exact(required.len())
+            .map_err(|_| Error::Resource)?;
+        sorted.extend_from_slice(required);
+        sorted.sort_unstable_by_key(|f| f.source);
+        let scope = (sorted[0].source.account, sorted[0].source.incarnation);
+        let mut physical = HashSet::new();
+        physical
+            .try_reserve(sorted.len())
+            .map_err(|_| Error::Resource)?;
+        if sorted.iter().any(|f| {
+            !f.valid()
+                || (f.source.account, f.source.incarnation) != scope
+                || !physical.insert((f.source.replica, f.source.core))
+        }) {
+            return Err(Error::Authentication);
+        }
+        Ok(Self {
+            required: sorted,
+            coverage,
+            recipient,
+        })
+    }
+}
+pub(crate) enum BeginAdmission<'a> {
+    New(BeginPrepared<'a>),
+    Replay,
+}
+pub(crate) struct BeginPrepared<'a> {
+    progress: &'a mut Progress,
+    freeze: Freeze,
+}
+impl BeginPrepared<'_> {
+    pub(crate) fn commit(self) {
+        self.progress.2 = Some(self.freeze);
+    }
+}
+impl Progress {
+    /// Durable complete typed freeze before the first page; no inferred
+    /// subset from discovered replicas. A canceled begin never freezes.
+    pub(crate) fn begin(
+        &mut self,
+        required: &[Fence],
+        coverage: [u8; 32],
+        recipient: [u8; 32],
+    ) -> Result<BeginAdmission<'_>> {
+        let freeze = Freeze::new(required, coverage, recipient)?;
+        if let Some(old) = &self.2 {
+            return if *old == freeze {
+                Ok(BeginAdmission::Replay)
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        if self.started() {
+            return Err(Error::Conflict);
+        }
+        Ok(BeginAdmission::New(BeginPrepared {
+            progress: self,
+            freeze,
+        }))
+    }
+    /// Reusable read-only proof for preparing a shadow successor without
+    /// prematurely creating a converged revision in the raw shadow.
+    pub(crate) fn verify_complete(&self, required: &[Fence], coverage: [u8; 32]) -> Result<()> {
+        let recipient = self.2.as_ref().ok_or(Error::Authentication)?.recipient;
+        if !self.pending() || self.2.as_ref() != Some(&Freeze::new(required, coverage, recipient)?)
+        {
+            return Err(Error::Conflict);
+        }
+        self.complete(required)
+    }
+    pub(crate) fn completed_frozen_scope(
+        &self,
+    ) -> Result<([u8; 32], [u8; 32], [u8; 32], [u8; 32])> {
+        if !self.pending() {
+            return Err(Error::Conflict);
+        }
+        let freeze = self.2.as_ref().ok_or(Error::Authentication)?;
+        self.complete(&freeze.required)?;
+        let source = freeze.required[0].source;
+        Ok((
+            source.account,
+            source.incarnation,
+            freeze.recipient,
+            freeze.coverage,
+        ))
+    }
+    pub(crate) fn pending(&self) -> bool {
+        self.started() && self.converged().is_none()
+    }
+}
 pub(crate) enum Admission<'a> {
     New(Prepared<'a>),
     Replay,
@@ -96,6 +201,15 @@ impl Prepared<'_> {
 impl Progress {
     pub(crate) fn prepare(&mut self, page: Page) -> Result<Admission<'_>> {
         if !page.valid() {
+            return Err(Error::Authentication);
+        }
+        let freeze = self.2.as_ref().ok_or(Error::Authentication)?;
+        if freeze
+            .required
+            .binary_search_by_key(&page.fence.source, |f| f.source)
+            .ok()
+            .is_none_or(|i| freeze.required[i] != page.fence)
+        {
             return Err(Error::Authentication);
         }
         let source = page.fence.source;
@@ -198,7 +312,7 @@ impl FinalPrepared<'_> {
 }
 impl Progress {
     pub(crate) fn started(&self) -> bool {
-        !self.0.is_empty() || self.1.is_some()
+        self.2.is_some() || !self.0.is_empty() || self.1.is_some()
     }
     pub(crate) fn converged(&self) -> Option<[u8; 32]> {
         self.1
@@ -213,6 +327,10 @@ impl Progress {
     ) -> Result<FinalAdmission<'_>> {
         if coverage == [0; 32] {
             return Err(Error::Authentication);
+        }
+        let recipient = self.2.as_ref().ok_or(Error::Authentication)?.recipient;
+        if self.2.as_ref() != Some(&Freeze::new(required, coverage, recipient)?) {
+            return Err(Error::Conflict);
         }
         self.complete(required)?;
         if let Some(old) = self.1 {
@@ -266,7 +384,45 @@ fn decode_fence(d: &mut Decoder<'_>) -> Result<Fence> {
 pub(crate) fn is_final(bytes: &[u8]) -> bool {
     bytes.starts_with(FINAL)
 }
+pub(crate) fn is_begin(bytes: &[u8]) -> bool {
+    bytes.starts_with(BEGIN)
+}
+pub(crate) fn encode_begin(
+    required: &[Fence],
+    coverage: [u8; 32],
+    recipient: [u8; 32],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let freeze = Freeze::new(required, coverage, recipient)?;
+    let mut body = encode_marker(BEGIN, &freeze.required, coverage, &[])?;
+    if body.len().checked_add(32).is_none_or(|n| n > MAX_BODY) {
+        return Err(Error::TooLarge);
+    }
+    body.try_reserve_exact(32).map_err(|_| Error::Resource)?;
+    body.extend_from_slice(&recipient);
+    Ok(body)
+}
+pub(crate) fn decode_begin(bytes: &[u8]) -> Result<(Vec<Fence>, [u8; 32], [u8; 32])> {
+    if bytes.len() < 32 || bytes.len() > MAX_BODY {
+        return Err(Error::Authentication);
+    }
+    let end = bytes.len() - 32;
+    let recipient = bytes[end..].try_into().unwrap();
+    let (required, coverage, ops) = decode_marker(BEGIN, &bytes[..end])?;
+    if !ops.is_empty() {
+        return Err(Error::Authentication);
+    }
+    Freeze::new(&required, coverage, recipient)?;
+    Ok((required, coverage, recipient))
+}
 pub(crate) fn encode_final(
+    required: &[Fence],
+    coverage: [u8; 32],
+    ops: &[RevisionOperation],
+) -> Result<Zeroizing<Vec<u8>>> {
+    encode_marker(FINAL, required, coverage, ops)
+}
+fn encode_marker(
+    magic: &[u8; 8],
     required: &[Fence],
     coverage: [u8; 32],
     ops: &[RevisionOperation],
@@ -300,7 +456,7 @@ pub(crate) fn encode_final(
     }
     let mut out = Zeroizing::new(Vec::new());
     out.try_reserve_exact(size).map_err(|_| Error::Resource)?;
-    out.extend_from_slice(FINAL);
+    out.extend_from_slice(magic);
     out.extend_from_slice(&coverage);
     out.extend_from_slice(&count.to_be_bytes());
     for fence in sorted {
@@ -311,11 +467,17 @@ pub(crate) fn encode_final(
     Ok(out)
 }
 pub(crate) fn decode_final(bytes: &[u8]) -> Result<(Vec<Fence>, [u8; 32], Vec<RevisionOperation>)> {
+    decode_marker(FINAL, bytes)
+}
+fn decode_marker(
+    magic: &[u8; 8],
+    bytes: &[u8],
+) -> Result<(Vec<Fence>, [u8; 32], Vec<RevisionOperation>)> {
     if bytes.len() > MAX_BODY {
         return Err(Error::TooLarge);
     }
     let mut d = Decoder(bytes);
-    if d.slice(8)? != FINAL {
+    if d.slice(8)? != magic {
         return Err(Error::Authentication);
     }
     let coverage: [u8; 32] = d.array()?;
@@ -455,8 +617,27 @@ mod tests {
         let empty = fence(13, 0);
         let first = page(a, 0, [6; 32], [14; 32]);
         let second = page(a, 1, [14; 32], [7; 32]);
+        let coverage = [16; 32];
+        let recipient = [17; 32];
         let mut progress = Progress::default();
-        assert!(progress.prepare(second).is_err());
+        // Exact typed freeze is now mandatory before even row zero. A
+        // canceled prepare never admits a page or creates local authority.
+        assert!(matches!(progress.prepare(first), Err(Error::Authentication)));
+        assert!(matches!(progress.prepare(second), Err(Error::Authentication)));
+        let BeginAdmission::New(canceled) = progress.begin(&[a,b,empty],coverage,recipient).unwrap() else {panic!()};
+        drop(canceled);
+        assert!(matches!(progress.prepare(first), Err(Error::Authentication)));
+        let body=encode_begin(&[empty,b,a],coverage,recipient).unwrap();
+        let (frozen,decoded_coverage,decoded_recipient)=decode_begin(&body).unwrap();
+        assert_eq!(frozen,vec![a,b,empty]);
+        assert_eq!(decoded_coverage,coverage);assert_eq!(decoded_recipient,recipient);
+        let BeginAdmission::New(prepared)=progress.begin(&frozen,decoded_coverage,decoded_recipient).unwrap() else {panic!()};
+        prepared.commit();
+        assert!(matches!(progress.begin(&[a,b,empty],coverage,recipient),Ok(BeginAdmission::Replay)));
+        assert!(matches!(progress.begin(&[a,empty],coverage,recipient),Err(Error::Conflict)));
+        assert!(matches!(progress.begin(&[a,b,empty],coverage,[18;32]),Err(Error::Conflict)));
+        assert!(matches!(progress.prepare(page(fence(19,1),0,[6;32],[7;32])),Err(Error::Authentication)));
+        assert!(matches!(progress.prepare(second),Err(Error::Conflict)));
         let Admission::New(prepared) = progress.prepare(first).unwrap() else {
             panic!()
         };
@@ -488,7 +669,6 @@ mod tests {
         };
         prepared.commit();
         progress.complete(&[a, b, empty]).unwrap();
-        let coverage = [16; 32];
         let final_body = encode_final(&[a, b, empty], coverage, &[]).unwrap();
         let (required, decoded, ops) = decode_final(&final_body).unwrap();
         assert_eq!(decoded, coverage);

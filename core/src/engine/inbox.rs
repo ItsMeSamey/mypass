@@ -133,11 +133,14 @@ pub(crate) fn deposit(path: &Path, item: Item) -> Result<()> {
     let key = sidecar(path, "key");
     private(&key)?;
     let public = storage::read(&key, KEY_SIZE)?;
+    let salt = if snapshot.len() >= 64 && snapshot.starts_with(b"MYPASS\x03") {
+        Some(<[u8; 16]>::try_from(&snapshot[8..24]).unwrap())
+    } else {
+        crate::storage::generation::locked_pointer_salt(&snapshot)
+    };
     if public.len() != KEY_SIZE
         || !public.starts_with(MAGIC)
-        || snapshot.len() < 64
-        || !snapshot.starts_with(b"MYPASS\x03")
-        || public[8..24] != snapshot[8..24]
+        || salt.is_none_or(|salt| public[8..24] != salt)
     {
         return Err(Error::Invalid);
     }
@@ -192,7 +195,8 @@ pub(crate) fn desktop() -> bool {
         return false;
     }
     let item = Item::Login {
-        notes: None, totp: None,
+        notes: None,
+        totp: None,
         title: std::mem::take(&mut input.title),
         origin: std::mem::take(&mut input.origin),
         username: std::mem::take(&mut input.username),
@@ -291,6 +295,133 @@ impl Engine {
     }
 }
 
+/// Native same authenticated app-owned mutation backend, including
+/// linked/offline account delta. Caller supplies actual local actor apply
+/// route; this module never falls back to whole vault or provider KV.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct InboxReport {
+    pub accepted: usize,
+    pub pending: usize,
+    pub key_error: Option<Error>,
+    pub scan_error: Option<Error>,
+    pub retained_errors: Vec<(Id, Error)>,
+}
+pub(crate) fn collect_native<G>(
+    engine: &mut super::operation::NativeVault,
+    path: &Path,
+    live: impl Fn() -> bool,
+    mut apply: impl FnMut(
+        &mut super::operation::NativeVault,
+        Id,
+        Item,
+    ) -> Result<crate::history::operation::indexed::LocalMutation>,
+    owner: impl Fn() -> Result<G>,
+) -> Result<InboxReport> {
+    use crate::engine::VaultRead;
+    use crate::history::operation::indexed::LocalMutation;
+    if !live() {
+        return Err(Error::Canceled);
+    }
+    {
+        let _guard = engine.current_proof().current(path)?;
+        let _owner = owner()?;
+    }
+    let (salt, key) = engine.deposit_context();
+    let mut public = Vec::with_capacity(KEY_SIZE);
+    public.extend_from_slice(MAGIC);
+    public.extend_from_slice(&salt);
+    public.extend_from_slice(&key.encapsulation_key().to_bytes());
+    let mut report = InboxReport::default();
+    if let Err(err) = engine.publish_deposit_key(&public, || owner()) {
+        // Exact issue visible to actor UI, but inaccessible/invalid inbox
+        // sidecar itself need not block normal authenticated vault access.
+        {
+            let _guard = engine.current_proof().current(path)?;
+        }
+        report.key_error = Some(err);
+    }
+    let files = match pending(path) {
+        Ok(files) => files,
+        Err(err) => {
+            report.scan_error = Some(err);
+            return Ok(report);
+        }
+    };
+    for (id, file) in files {
+        if !live() {
+            return Err(Error::Canceled);
+        }
+        if let Err(err) = private(&file) {
+            report.pending += 1;
+            report.retained_errors.push((id, err));
+            continue;
+        }
+        let frame = match storage::read(&file, MAX) {
+            Ok(frame) => frame,
+            Err(err) => {
+                report.pending += 1;
+                report.retained_errors.push((id, err));
+                continue;
+            }
+        };
+        let mut record = match open(&key, id, &frame) {
+            Ok(record) => record,
+            Err(err) => {
+                report.pending += 1;
+                report.retained_errors.push((id, err));
+                continue;
+            }
+        };
+
+        let item = std::mem::replace(
+            &mut record.item,
+            Item::SecureNote {
+                title: String::new(),
+                body: String::new(),
+            },
+        );
+        let receipt = match apply(engine, id, item.clone()) {
+            Ok(LocalMutation::Updated(receipt) | LocalMutation::Replayed(receipt))
+                if receipt.request == id =>
+            {
+                receipt
+            }
+            Ok(_) => {
+                report.pending += 1;
+                report.retained_errors.push((id, Error::Authentication));
+                continue;
+            }
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            Err(err) => {
+                // Malformed/conflicting/stale deposit remains sealed;
+                // genuinely stale/uncertain native authority still revokes.
+                if matches!(err, Error::Uncertain | Error::Io) {
+                    return Err(err);
+                }
+                {
+                    let _guard = engine.current_proof().current(path)?;
+                }
+                report.pending += 1;
+                report.retained_errors.push((id, err));
+                continue;
+            }
+        };
+        if !live() {
+            return Err(Error::Canceled);
+        }
+        match engine.retire_deposit_frame(receipt, &item, &frame, || owner()) {
+            Ok(()) => report.accepted += 1,
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            Err(err) => {
+                let _guard = engine.current_proof().current(path)?;
+                report.pending += 1;
+                report.retained_errors.push((id, err));
+            }
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,7 +431,8 @@ mod tests {
     const PASS: &[u8] = b"synthetic-local-unlock";
     fn login(title: &str) -> Item {
         Item::Login {
-            notes: None, totp: None,
+            notes: None,
+            totp: None,
             title: title.into(),
             username: "fixture-user".into(),
             origin: "https://deposit.invalid".into(),
@@ -310,6 +442,197 @@ mod tests {
     fn create(path: &Path) {
         let mut engine = Engine::create(path, PASS, token().unwrap(), || Ok(())).unwrap();
         engine.collect_deposits(path, || true).unwrap();
+    }
+    #[test]
+    fn old_locked_envelope_survives_native_binding_and_new_locked_deposit_replay() {
+        use crate::crypto::Session;
+        use crate::engine::operation::{
+            tests::{open_fixture, seal_fixture},
+            NativeVault,
+        };
+        use crate::history::operation::{
+            migration::{Fence, Source},
+            progress::Writer,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let mut old = Engine::create(&path, PASS, token().unwrap(), || Ok(())).unwrap();
+        old.collect_deposits(&path, || true).unwrap();
+        let public = storage::read(&sidecar(&path, "key"), KEY_SIZE).unwrap();
+        deposit(&path, login("before cutover")).unwrap();
+        let (id, frame_path) = pending(&path).unwrap().pop().unwrap();
+        let sealed = storage::read(&frame_path, MAX).unwrap();
+        let mut shadow = NativeVault::stage_legacy_shadow(&path, &old, PASS, || Ok(())).unwrap();
+        let writer = Writer {
+            account: [31; 32],
+            incarnation: [32; 32],
+            writer: [33; 32],
+        };
+        let fence = Fence {
+            source: Source {
+                account: writer.account,
+                incarnation: writer.incarnation,
+                replica: [34; 32],
+                core: [35; 32],
+                generation: [36; 32],
+            },
+            upper_exclusive: 0,
+            genesis: [37; 32],
+            expected_chain: [37; 32],
+            canonical_digest: [38; 32],
+        };
+        shadow
+            .begin_legacy(
+                &[fence],
+                [39; 32],
+                writer.writer,
+                || -> Result<()> { panic!() },
+                || Ok(()),
+            )
+            .unwrap();
+        let candidate = shadow
+            .prepare_shadow_candidate(&path, &old, &[fence], [39; 32])
+            .unwrap();
+        let mut ready = candidate.stage(PASS, || Ok(())).unwrap();
+        let mut native = ready.activate(|| Ok(()), || Ok(())).unwrap();
+        let pointer = storage::read(&path, crypto::MAX_FILE).unwrap();
+        assert_eq!(
+            storage::read(&sidecar(&path, "key"), KEY_SIZE).unwrap(),
+            public
+        );
+        let before = native.snapshot();
+        deposit(&path, login("after cutover")).unwrap();
+        assert_eq!(storage::read(&path, crypto::MAX_FILE).unwrap(), pointer);
+        assert!(std::sync::Arc::ptr_eq(&before, &native.snapshot()));
+        let session = Session::derive(b"synthetic account inbox", [40; 16]).unwrap();
+        let mut offers = 0;
+        assert_eq!(
+            collect_native(
+                &mut native,
+                &path,
+                || false,
+                |_, _, _| panic!("canceled apply"),
+                || Ok(())
+            ),
+            Err(Error::Canceled)
+        );
+        let report = collect_native(
+            &mut native,
+            &path,
+            || true,
+            |vault, id, item| {
+                vault.change_account(
+                    id,
+                    Change::Insert(item),
+                    false,
+                    writer,
+                    |prior, payload| seal_fixture(&session, writer, prior, payload),
+                    || Ok(()),
+                    || Ok(()),
+                    |_| offers += 1,
+                )
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(report.accepted, 2);
+        assert_eq!(report.pending, 0);
+        assert_eq!(report.key_error, None);
+        assert!(report.retained_errors.is_empty());
+        assert_eq!(offers, 2);
+        assert!(pending(&path).unwrap().is_empty());
+        assert_eq!(
+            storage::read(&sidecar(&path, "key"), KEY_SIZE).unwrap(),
+            public
+        );
+        assert!(native.history().receipt(id).is_some());
+        let expected = native.history().clone();
+        drop(native);
+        let mut native = NativeVault::unlock(
+            &path,
+            PASS,
+            Some(old.id()),
+            |desc, body| open_fixture(&session, desc, body),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(native.history().identical(&expected));
+        // Same valid recipient envelope format and SAME request ID, but
+        // different original semantic input. Even if a caller mistakenly
+        // returns an existing durable receipt as replay, refuse to retire
+        // this distinct authenticated frame. Original identical replay
+        // remains write/offer-free below.
+        let different = seal(
+            &public[24..],
+            &Record {
+                id,
+                deleted: None,
+                item: login("distinct replay collision"),
+            },
+        )
+        .unwrap();
+        storage::write(&frame_path, None, &different).unwrap();
+        let existing = native.history().receipt(id).unwrap();
+        let before = native.snapshot();
+        let collision = collect_native(
+            &mut native,
+            &path,
+            || true,
+            |_, request, _| {
+                assert_eq!(request, id);
+                Ok(crate::history::operation::indexed::LocalMutation::Replayed(
+                    existing,
+                ))
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(collision.pending, 1);
+        assert_eq!(collision.retained_errors, vec![(id, Error::Conflict)]);
+        assert_eq!(storage::read(&frame_path, MAX).unwrap(), different);
+        assert!(std::sync::Arc::ptr_eq(&before, &native.snapshot()));
+        storage::write(&frame_path, Some(&different), &sealed).unwrap();
+        let before = native.snapshot();
+        let report = collect_native(
+            &mut native,
+            &path,
+            || true,
+            |vault, id, item| {
+                vault.change_account(
+                    id,
+                    Change::Insert(item),
+                    false,
+                    writer,
+                    |_, _| -> Result<crate::engine::operation::SealedOrigin> {
+                        panic!("duplicate deposit seal")
+                    },
+                    || Ok(()),
+                    || -> Result<()> { panic!("duplicate deposit write") },
+                    |_| panic!("duplicate deposit offer"),
+                )
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(report.accepted, 1);
+        assert!(pending(&path).unwrap().is_empty());
+        assert!(std::sync::Arc::ptr_eq(&before, &native.snapshot()));
+        let mut damaged = sealed;
+        let end = damaged.len() - 1;
+        damaged[end] ^= 1;
+        storage::write(&frame_path, None, &damaged).unwrap();
+        let report = collect_native(
+            &mut native,
+            &path,
+            || true,
+            |_, _, _| panic!("corrupt deposit apply"),
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(report.pending, 1);
+        assert_eq!(report.retained_errors, vec![(id, Error::Authentication)]);
+        assert_eq!(storage::read(&frame_path, MAX).unwrap(), damaged);
+        assert!(shadow.current().is_ok());
     }
     #[test]
     fn locked_insertion_is_sealed_and_replay_is_idempotent() {
@@ -414,12 +737,12 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         assert_eq!(
             engine.collect_deposits(&path, || {
-                calls.set(calls.get()+1);
-                calls.get()<3
+                calls.set(calls.get() + 1);
+                calls.get() < 3
             }),
             Err(Error::Canceled)
         );
-        assert_eq!(engine.history().count(),0);
+        assert_eq!(engine.history().count(), 0);
         assert_eq!(pending(&path).unwrap().len(), 1);
         let mut engine = Engine::unlock(&path, PASS, None).unwrap();
         engine.collect_deposits(&path, || true).unwrap();

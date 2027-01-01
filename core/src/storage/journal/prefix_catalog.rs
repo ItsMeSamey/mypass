@@ -2,10 +2,12 @@
 //! index prefix commitment. No per-edit whole local index rewrite and no
 //! provider per-item history. Typed OpenChildByKey resolves exact membership
 //! and captures one sealed read-only descriptor in a single owner lock.
+use super::checkpoint_source::{CheckpointSource, Member as CheckpointMember};
 use super::locked_catalog::{capture_entry_locked, read_private, with_suffix, Entry, Head, Scope};
 use super::prefix_index::{AppendIndex, Prefix, ReadPrefix};
 use super::*;
 use crate::crypto::{operation::OperationCipher, Session};
+use std::sync::OnceLock;
 use zeroize::{Zeroize, Zeroizing};
 const MAGIC: &[u8; 8] = b"MPCP\x02\0\0\0";
 const FEED: &[u8; 8] = b"MPCF\x02\0\0\0";
@@ -160,6 +162,15 @@ pub(crate) fn persist_with_current<G>(
     index: &AppendIndex,
     owner: impl FnOnce(&File) -> Result<G>,
 ) -> Result<()> {
+    persist_with_checkpoint_current(base, staged, index, None, owner)
+}
+pub(crate) fn persist_with_checkpoint_current<G>(
+    base: &Path,
+    staged: &Staged,
+    index: &AppendIndex,
+    checkpoint: Option<&CheckpointSource>,
+    owner: impl FnOnce(&File) -> Result<G>,
+) -> Result<()> {
     if check(staged.head, &staged.bytes)? != staged.prefix {
         return Err(Error::Authentication);
     }
@@ -167,6 +178,22 @@ pub(crate) fn persist_with_current<G>(
     let _owner = owner(&directory)?;
     let index_path = index_path(base, staged.prefix.generation)?;
     index.confirm_locked(&index_path, staged.head.scope, staged.prefix, &directory)?;
+    let expected = index.checkpoint()?;
+    if expected != checkpoint.map(|source| source.member()) {
+        return Err(Error::Authentication);
+    }
+    let confirm_checkpoint = || -> Result<()> {
+        if let Some(source) = checkpoint {
+            source.confirm_locked(
+                base,
+                staged.head.scope,
+                expected.ok_or(Error::Authentication)?,
+                &directory,
+            )?;
+        }
+        Ok(())
+    };
+    confirm_checkpoint()?;
     let path = catalog_path(base, staged.head)?;
     match fs::symlink_metadata(&path) {
         Ok(_) => {
@@ -188,6 +215,7 @@ pub(crate) fn persist_with_current<G>(
     let f = matching_file(&path, &staged.bytes)?;
     Stamp::pair(&path, &f)?;
     index.confirm_locked(&index_path, staged.head.scope, staged.prefix, &directory)?;
+    confirm_checkpoint()?;
     Ok(())
 }
 pub(crate) struct LockedPrefixCatalog {
@@ -197,6 +225,20 @@ pub(crate) struct LockedPrefixCatalog {
     file: File,
     stamp: Stamp,
     index: ReadPrefix,
+    checkpoint_cache: OnceLock<CheckpointSource>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChildSource {
+    Operation(Entry),
+    Checkpoint(CheckpointMember),
+}
+impl ChildSource {
+    pub(crate) fn descriptor(self) -> ([u8; 32], [u8; 32], u64) {
+        match self {
+            Self::Operation(e) => (e.child_key, e.digest, e.len),
+            Self::Checkpoint(e) => (e.child_key, e.digest, e.len),
+        }
+    }
 }
 impl LockedPrefixCatalog {
     // Provider current reviewed Head and app owner/peer/roster/incarnation
@@ -228,6 +270,7 @@ impl LockedPrefixCatalog {
             file,
             stamp,
             index,
+            checkpoint_cache: OnceLock::new(),
         })
     }
     fn current(&self) -> Result<()> {
@@ -258,6 +301,45 @@ impl LockedPrefixCatalog {
         drop(directory);
         Ok(file)
     }
+    /// Exact generic source selection: checkpoint child membership is
+    /// authenticated by same immutable index header/prefix chain; operation
+    /// rows remain the existing bounded exact journal source. No checkpoint
+    /// body hash or file open for ordinary operation-only requests.
+    pub(crate) fn open_any_child_by_key<G>(
+        &self,
+        head: Head,
+        key: [u8; 32],
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<(ChildSource, File)> {
+        if head != self.head {
+            return Err(Error::Authentication);
+        }
+        let directory = lock_directory(parent_dir(&self.base))?;
+        let _owner = owner()?;
+        self.current()?;
+        if self.index.checkpoint().is_some_and(|c| c.child_key == key) {
+            let member = self
+                .index
+                .checkpoint_locked(&directory)?
+                .ok_or(Error::Authentication)?;
+            if self.checkpoint_cache.get().is_none() {
+                let source =
+                    CheckpointSource::open_locked(&self.base, head.scope, member, &directory)?;
+                self.checkpoint_cache
+                    .set(source)
+                    .map_err(|_| Error::Conflict)?;
+            }
+            let source = self.checkpoint_cache.get().ok_or(Error::Conflict)?;
+            let file = source.capture_locked(&self.base, head.scope, member, &directory)?;
+            self.current()?;
+            self.index.checkpoint_locked(&directory)?;
+            return Ok((ChildSource::Checkpoint(member), file));
+        }
+        let member = self.index.member_locked(key, &directory)?;
+        let fd = capture_entry_locked(&self.base, head.scope, member, &directory)?;
+        self.current()?;
+        Ok((ChildSource::Operation(member), fd))
+    }
     pub(crate) fn open_child_by_key<G>(
         &self,
         head: Head,
@@ -267,14 +349,14 @@ impl LockedPrefixCatalog {
         if head != self.head {
             return Err(Error::Authentication);
         }
-        let directory = lock_directory(parent_dir(&self.base))?;
-        let _owner = owner()?;
-        self.current()?;
-        let member = self.index.member_locked(key, &directory)?;
-        let fd = capture_entry_locked(&self.base, head.scope, member, &directory)?;
-        self.current()?;
-        drop(directory);
-        Ok((member, fd))
+        if self.index.checkpoint().is_some_and(|c| c.child_key == key) {
+            return Err(Error::Missing);
+        }
+        let (member, fd) = self.open_any_child_by_key(head, key, owner)?;
+        match member {
+            ChildSource::Operation(entry) => Ok((entry, fd)),
+            ChildSource::Checkpoint(_) => Err(Error::Authentication),
+        }
     }
 }
 #[cfg(test)]
@@ -282,6 +364,178 @@ mod tests {
     use super::super::owned_record::Record;
     use super::super::prefix_index::{child_key, ROW};
     use super::*;
+    #[test]
+    fn pending_derived_rows_not_publishable_until_single_exact_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("vault");
+        let scope = Scope {
+            account: [21; 32],
+            incarnation: [22; 32],
+            writer: [23; 32],
+        };
+        let session = Session::derive(b"synthetic pending index", [24; 16]).unwrap();
+        let path = index_path(&base, [25; 32]).unwrap();
+        let mut index = AppendIndex::create(&path, scope, [25; 32], 1, || Ok(())).unwrap();
+        let old = index.prefix().unwrap();
+        let old_catalog = stage(&session, scope, 1, old, b"old").unwrap();
+        persist(&base, &old_catalog, &index, || Ok(())).unwrap();
+        for seq in 1..=100 {
+            index
+                .append_pending_with_current(
+                    Entry {
+                        child_key: child_key(scope, seq),
+                        digest: Sha256::digest(seq.to_be_bytes()).into(),
+                        len: 100,
+                        epoch: [26; 32],
+                        prior: Tail {
+                            next: seq,
+                            chain: [27; 32],
+                            offset: seq * 100,
+                        },
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        let pending = index.prefix().unwrap();
+        assert_eq!(pending.count, 100);
+        assert_eq!(index.durable_prefix().unwrap(), old);
+        let staged = stage(&session, scope, 2, pending, b"coalesced").unwrap();
+        assert_eq!(
+            persist(&base, &staged, &index, || Ok(())),
+            Err(Error::Uncertain)
+        );
+        assert!(!catalog_path(&base, staged.head).unwrap().exists());
+        let old_source = LockedPrefixCatalog::open(&base, old_catalog.head, || Ok(())).unwrap();
+        assert!(matches!(
+            old_source.open_any_child_by_key(old_catalog.head, child_key(scope, 1), || Ok(())),
+            Err(Error::Missing)
+        ));
+        assert_eq!(index.flush_with_current(|_| Ok(())).unwrap(), pending);
+        assert_eq!(index.durable_prefix().unwrap(), pending);
+        persist(&base, &staged, &index, || Ok(())).unwrap();
+        let file = fs::metadata(catalog_path(&base, staged.head).unwrap()).unwrap();
+        assert_eq!(index.flush_with_current(|_| Ok(())).unwrap(), pending);
+        persist(&base, &staged, &index, || Ok(())).unwrap();
+        assert_eq!(
+            fs::metadata(catalog_path(&base, staged.head).unwrap())
+                .unwrap()
+                .ino(),
+            file.ino()
+        );
+    }
+
+    #[test]
+    fn checkpoint_member_in_index_header_locked_source_lazy_exact_fd_and_ordinary_catalog() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("vault");
+        let scope = Scope {
+            account: [1; 32],
+            incarnation: [2; 32],
+            writer: [3; 32],
+        };
+        let session = Session::derive(b"synthetic opaque checkpoint", [4; 16]).unwrap();
+        let mut clear = Zeroizing::new(vec![0x5a; 1_200_000]);
+        let ciphertext = OperationCipher::account_checkpoint(
+            &session,
+            scope.account,
+            scope.incarnation,
+            scope.writer,
+        )
+        .unwrap()
+        .seal(&mut clear)
+        .unwrap();
+        drop(clear);
+        let checkpoint = CheckpointSource::persist(&base, scope, &ciphertext, |_| Ok(())).unwrap();
+        let member = checkpoint.member();
+        let path = index_path(&base, [5; 32]).unwrap();
+        let mut index =
+            AppendIndex::create_with_checkpoint(&path, scope, [5; 32], 1, Some(member), |_| Ok(()))
+                .unwrap();
+        let initial = stage(&session, scope, 1, index.prefix().unwrap(), b"opaque feed").unwrap();
+        assert!(persist(&base, &initial, &index, || Ok(())).is_err());
+        persist_with_checkpoint_current(&base, &initial, &index, Some(&checkpoint), |_| Ok(()))
+            .unwrap();
+        // Ordinary catalog after a new op still same immutable checkpoint
+        // source, exact stamp check only. Header descriptor not repeated.
+        index
+            .append(
+                Entry {
+                    child_key: child_key(scope, 1),
+                    digest: [6; 32],
+                    len: 100,
+                    epoch: [7; 32],
+                    prior: Tail {
+                        next: 1,
+                        chain: [8; 32],
+                        offset: 0,
+                    },
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        let next = stage(
+            &session,
+            scope,
+            2,
+            index.prefix().unwrap(),
+            b"opaque feed v2",
+        )
+        .unwrap();
+        persist_with_checkpoint_current(&base, &next, &index, Some(&checkpoint), |_| Ok(()))
+            .unwrap();
+        let checkpoint_path = with_suffix(
+            &base,
+            &format!(
+                ".checkpoint-body-{}",
+                data_encoding::HEXLOWER.encode(&member.digest)
+            ),
+        )
+        .unwrap();
+        let inode = fs::metadata(&checkpoint_path).unwrap().ino();
+        drop(session);
+        drop(checkpoint);
+        drop(index);
+        let locked = LockedPrefixCatalog::open(&base, next.head, || Ok(())).unwrap();
+        assert!(locked.checkpoint_cache.get().is_none());
+        assert!(matches!(
+            locked.open_any_child_by_key(next.head, [9; 32], || Ok(())),
+            Err(Error::Missing)
+        ));
+        assert!(locked.checkpoint_cache.get().is_none());
+        let (source, mut fd) = locked
+            .open_any_child_by_key(next.head, member.child_key, || Ok(()))
+            .unwrap();
+        assert_eq!(source, ChildSource::Checkpoint(member));
+        assert_eq!(
+            source.descriptor(),
+            (member.child_key, member.digest, member.len)
+        );
+        assert_eq!(
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) } & libc::O_ACCMODE,
+            libc::O_RDONLY
+        );
+        let mut actual = Vec::new();
+        fd.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, ciphertext);
+        assert!(locked.checkpoint_cache.get().is_some());
+        assert_eq!(fs::metadata(&checkpoint_path).unwrap().ino(), inode);
+        assert!(matches!(
+            locked.open_any_child_by_key(initial.head, member.child_key, || Ok(())),
+            Err(Error::Authentication)
+        ));
+        let writer = OpenOptions::new()
+            .write(true)
+            .open(&checkpoint_path)
+            .unwrap();
+        assert_eq!(writer.write_at(&[0x7f], 0).unwrap(), 1);
+        writer.sync_all().unwrap();
+        assert!(locked
+            .open_any_child_by_key(next.head, member.child_key, || Ok(()))
+            .is_err());
+    }
+
     #[test]
     fn constant_catalog_and_exact_locked_opens_after_append() {
         let dir = tempfile::tempdir().unwrap();

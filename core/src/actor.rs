@@ -5,6 +5,9 @@ use zeroize::Zeroizing;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool,Ordering};
 use crate::portable_import::Plan;
+mod native_commands;
+#[cfg(feature = "centeral")]
+mod native_account;
 
 struct ImportJob {
     id:Id, session:Id, generation:u64,
@@ -130,7 +133,8 @@ pub struct Client {
     import_worker: Mutex<Option<JoinHandle<()>>>,
 }
 impl Client {
-    pub fn open(path: PathBuf) -> Result<(Self, Id)> {
+    pub fn open(path:PathBuf)->Result<(Self,Id)>{Self::open_with(path,run)}
+    fn open_with(path:PathBuf,run_backend:fn(&Shared,&Path)->Result<()>)->Result<(Self,Id)>{
         let session = token()?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State { used:HashSet::new(), session, generation: 1, active: false, closed: false,
@@ -140,7 +144,7 @@ impl Client {
         let saved_path = path.clone();
         let control = shared.clone();
         let worker = thread::Builder::new().spawn(move || {
-            let _ = std::panic::catch_unwind(|| run(&control, &path));
+            let _ = std::panic::catch_unwind(|| run_backend(&control,&path));
             if let Ok(mut s) = control.get() {
                 s.closed = true;
                 s.retire_import();
@@ -432,7 +436,7 @@ fn stale_item<T>(engine:&Engine,path:&Path) -> Result<T> {
     crate::storage::confirm(path,&engine.snapshot())?;
     Err(Error::StaleItem)
 }
-fn current_change(engine:&Engine,change:&crate::history::Change,totp:bool) -> Result<bool> {
+fn current_change(engine:&impl crate::engine::VaultRead,change:&crate::history::Change,totp:bool) -> Result<bool> {
     use crate::{history::{Change,View},Item};
     Ok(match change {
         Change::Insert(_) => true,
@@ -690,13 +694,40 @@ impl Worker<'_> {
     }
 }
 
+/// One original queue/session/cancel/response lease loop shared by whole
+/// legacy and future native backends. Current public Client::open still
+/// selects Whole. Private native fixture exercises actual worker/copy;
+/// product linked worker needs actual typed transport and local binding.
+trait WorkerState{
+    fn execute_request(&mut self,r:Request,fence:impl FnOnce()->Result<()>+Send,live:impl Fn()->bool+Sync)
+        ->Result<(Secret,Option<Id>,Option<crate::totp::Window>)>;
+    fn clear(&mut self,full:bool);
+    fn proof(&self)->Option<ReplySnapshot>;
+    #[cfg(target_os="linux")] fn import_key(&self)->Option<Zeroizing<[u8;32]>>;
+}
+impl WorkerState for Worker<'_>{
+    fn execute_request(&mut self,r:Request,fence:impl FnOnce()->Result<()>+Send,live:impl Fn()->bool+Sync)
+        ->Result<(Secret,Option<Id>,Option<crate::totp::Window>)>{self.execute(r,fence,live)}
+    fn clear(&mut self,full:bool){
+        self.engine=None;self.edit_grant=None;
+        #[cfg(all(feature="centeral",target_os="linux"))]
+        if full{self.sync=None;self.portable_ready=None;}
+        #[cfg(not(all(feature="centeral",target_os="linux")))]
+        let _=full;
+    }
+    fn proof(&self)->Option<ReplySnapshot>{self.engine.as_ref().map(|e|ReplySnapshot::Whole(e.snapshot()))}
+    #[cfg(target_os="linux")] fn import_key(&self)->Option<Zeroizing<[u8;32]>>{self.engine.as_ref().map(Engine::import_key)}
+}
 fn run(shared: &Shared, path: &Path) -> Result<()> {
-    let mut w = Worker { path, bound: None, engine: None, edit_grant:None,
+    let w=Worker { path, bound: None, engine: None, edit_grant:None,
         #[cfg(all(feature = "centeral",target_os = "linux"))]
         sync: None,
         #[cfg(all(feature = "centeral",target_os = "linux"))]
         portable_ready:None,
     };
+    run_loop(shared,w)
+}
+fn run_loop(shared:&Shared,mut w:impl WorkerState)->Result<()>{
     let mut generation = 1;
     loop {
         let mut s = shared.get()?;
@@ -707,9 +738,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         if s.generation != generation {
             generation = s.generation;
             drop(s);
-            w.engine = None;w.edit_grant=None;
-            #[cfg(all(feature = "centeral",target_os = "linux"))]
-            { w.sync = None;  w.portable_ready=None; }
+            w.clear(true);
             continue;
         }
         let Phase::Queued(r) = std::mem::replace(&mut s.phase, Phase::Working)
@@ -726,7 +755,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let disclosure = ssh || matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::LoginNotes(_) | Op::Duplicates | Op::Attachments(_) | Op::ReadAttachment(..) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::TotpOptions(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableEditForm(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
         drop(s);
         let result = if skip { Err(Error::Canceled) } else {
-            w.execute(r, || shared.fence(generation,deadline), || {
+            w.execute_request(r, || shared.fence(generation,deadline), || {
                 shared.get().is_ok_and(|s| !s.closed && !s.canceled &&
                     s.generation == generation && wire::now() < deadline)
             })
@@ -744,15 +773,13 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         let storage_failure = matches!(&result, Err(Error::Uncertain | Error::Io | Error::Conflict));
         if storage_failure {
             s.storage_failed()?;
-            w.engine = None;w.edit_grant=None;
+            w.clear(false);
         }
         let canceled = !storage_failure && !published && (s.canceled || wire::now() >= deadline);
         let (code, payload, promote, code_window) = match result {
             _ if canceled => {
                 if !s.active {
-                    w.engine = None;w.edit_grant=None;
-                    #[cfg(all(feature = "centeral",target_os = "linux"))]
-                    { w.sync = None;  w.portable_ready=None; }
+                    w.clear(true);
                 }
                 (Error::Canceled as i32, Zeroizing::new(Vec::new()), None, None)
             }
@@ -762,7 +789,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
             }
         };
         #[cfg(target_os="linux")]
-        if promote.is_some() { s.import_key=w.engine.as_ref().map(Engine::import_key); }
+        if promote.is_some() { s.import_key=w.import_key(); }
         let mut bytes = Zeroizing::new(Vec::with_capacity(36 + payload.len()));
         bytes.extend_from_slice(&id);
         bytes.extend_from_slice(&code.to_le_bytes());
@@ -770,7 +797,7 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
         bytes.extend_from_slice(&payload);
         s.phase = Phase::Ready(Reply {
             snapshot: if needs_snapshot && code >= 0 {
-                Some(ReplySnapshot::Whole(w.engine.as_ref().ok_or(Error::Locked)?.snapshot()))
+                Some(w.proof().ok_or(Error::Locked)?)
             } else { None },
             bytes, lease:None, promote, copied:false, code_window,
             deadline: if promote.is_some() || (registration && code >= 0) || (disclosure && code == 0) { deadline } else { 0 },
@@ -778,6 +805,8 @@ fn run(shared: &Shared, path: &Path) -> Result<()> {
     }
 }
 
+#[cfg(test)]
+mod native_worker_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,6 +943,83 @@ mod recovery_tests {
         reply
     }
 
+    #[test]
+    fn actual_native_worker_local_create_noop_lock_reopen_and_stale_reply(){
+        use crate::engine::operation::NativeVault;
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("native");
+        let (client,locked)=Client::open_with(path.clone(),super::native_worker_fixture::run).unwrap();
+        let pass=b"synthetic native real actor";
+        let created=call(&client,request(locked,1,Op::Create(Zeroizing::new(pass.to_vec()))),2);
+        let session:Id=created[20..36].try_into().unwrap();
+        let note=Item::SecureNote{title:"synthetic".into(),body:"first".into()};
+        let inserted=call(&client,request(session,2,Op::Edit(Change::Insert(note.clone()))),2);
+        let item=crate::history::ItemRef{id:inserted[52..68].try_into().unwrap(),revision:inserted[68..84].try_into().unwrap()};
+        let (_,_,_,paths)=crate::storage::generation::read_pointer(&path,pass).unwrap();
+        let before=std::fs::metadata(&paths.journal).unwrap().len();
+        let unchanged=call(&client,request(session,3,Op::Edit(Change::Replace(item,note.clone()))),0);
+        assert_eq!(unchanged.len(),36);
+        assert_eq!(std::fs::metadata(&paths.journal).unwrap().len(),before);
+        let read=call(&client,request(session,4,Op::Read(item)),0);
+        assert_eq!(&read[36..],&*wire::local_copy(&note).unwrap());
+        #[cfg(target_os="linux")] let import=client.shared.get().unwrap().import_key.clone().unwrap();
+        let locked=client.lock(session).unwrap();
+        let auth=call(&client,request(locked,5,Op::Unlock(Zeroizing::new(pass.to_vec()),None)),0);
+        let session:Id=auth[20..36].try_into().unwrap();
+        #[cfg(target_os="linux")] assert_eq!(&**client.shared.get().unwrap().import_key.as_ref().unwrap(),&*import);
+        let pending=request(session,6,Op::Read(item));let id=pending.id;
+        client.submit(pending).unwrap();let start=Instant::now();
+        let (lease,len)=loop{
+            if let Some(reply)=client.poll(session,id,[99;16]).unwrap(){break reply;}
+            assert!(start.elapsed()<Duration::from_secs(120));thread::sleep(Duration::from_millis(1));
+        };
+        // Actual independently opened same native vault advances exact tail.
+        let mut external=NativeVault::unlock(&path,pass,None,|_,_|->Result<crate::engine::operation::Incoming>{panic!()},||Ok(())).unwrap();
+        external.change_local(token().unwrap(),Change::Insert(Item::SecureNote{title:"external".into(),body:"new".into()}),
+            false,||->Result<()>{panic!()},||Ok(())).unwrap();
+        assert_eq!(client.copy(lease,len,|_|panic!("stale actual native worker disclosure")),Err(Error::Conflict));
+        assert!(!client.shared.get().unwrap().active);
+        client.close().unwrap();
+    }
+    #[cfg(feature="centeral")]
+    #[test]
+    fn actual_linked_native_worker_offline_edit_noop_lock_restart_without_provider(){
+        use crate::engine::operation::{NativeVault,account_codec::{unlock_bound,OpenedNative}};
+        use crate::history::operation::progress::Writer;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("fixture");
+        let pass=b"synthetic linked native real actor";
+        let writer=Writer{account:[61;32],incarnation:[62;32],writer:[63;32]};
+        let mut initial=NativeVault::create(&path,pass,token().unwrap(),||Ok(())).unwrap();
+        initial.bind_account(writer,||->Result<()>{panic!()},||Ok(())).unwrap();
+        let vault_id=initial.id();
+        drop(initial);
+        let (client,locked)=Client::open_with(path.clone(),super::native_worker_fixture::run_linked).unwrap();
+        let auth=call(&client,request(locked,1,Op::Unlock(Zeroizing::new(pass.to_vec()),None)),0);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let note=Item::SecureNote{title:"synthetic linked".into(),body:"offline".into()};
+        let inserted=call(&client,request(session,2,Op::Edit(Change::Insert(note.clone()))),2);
+        let item=crate::history::ItemRef{id:inserted[52..68].try_into().unwrap(),revision:inserted[68..84].try_into().unwrap()};
+        let (_,_,_,paths)=crate::storage::generation::read_pointer(&path,pass).unwrap();
+        let before=std::fs::metadata(&paths.journal).unwrap().len();
+        let unchanged=call(&client,request(session,3,Op::Edit(Change::Replace(item,note.clone()))),0);
+        assert_eq!(unchanged.len(),36);
+        assert_eq!(std::fs::metadata(&paths.journal).unwrap().len(),before);
+        let read=call(&client,request(session,4,Op::Read(item)),0);
+        assert_eq!(&read[36..],&*wire::local_copy(&note).unwrap());
+        client.lock(session).unwrap();
+        client.close().unwrap();
+        let (client,locked)=Client::open_with(path.clone(),super::native_worker_fixture::run_linked).unwrap();
+        let auth=call(&client,request(locked,5,Op::Unlock(Zeroizing::new(pass.to_vec()),None)),0);
+        let session:Id=auth[20..36].try_into().unwrap();
+        let read=call(&client,request(session,6,Op::Read(item)),0);
+        assert_eq!(&read[36..],&*wire::local_copy(&note).unwrap());
+        assert_eq!(std::fs::metadata(&paths.journal).unwrap().len(),before);
+        client.close().unwrap();
+        let OpenedNative{vault,account}=unlock_bound(&path,pass,Some(vault_id),Some(writer.account),||Ok(())).unwrap();
+        assert_eq!(vault.binding(),Some(writer));
+        assert_eq!(account.unwrap().writer(),writer);
+        assert_eq!(vault.cursor(writer).unwrap().sequence,1);
+    }
     #[cfg(target_os="linux")]
     #[test]
     fn portable_ceremony_desktop_creation_through_actor_and_reopen() {

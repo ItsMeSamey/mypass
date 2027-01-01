@@ -40,6 +40,17 @@ fn decode(
     }
 }
 
+/// Read-only native one-time migration. Keep authenticated original
+/// source account/device/vault identity and validated exact History rather
+/// than old verifier's discarded source vault ID. Remote device vault IDs
+/// may differ (existing account merge semantics); own writer must match
+/// actual local vault at reviewed caller.
+pub(crate) fn open_legacy_history(session:&Session,account:&str,source:&str,bytes:&[u8])->Result<(Id,History)>{
+    let (vault,history,_)=decode(session,account,source,bytes)?;
+    history.validate()?;
+    Ok((vault,history))
+}
+
 pub(super) fn verify(
     session: &Session,
     account: &str,

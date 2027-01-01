@@ -318,6 +318,39 @@ pub(crate) struct IndexedHistory {
     index: Index,
 }
 impl IndexedHistory {
+    /// Native locked-inbox retirement verifies original immutable root
+    /// insertion semantic, not latest live edited value or receipt ID
+    /// alone. Exact same normalization as ordinary native Login insert.
+    pub(crate) fn matches_deposit_insert(&self, receipt: Receipt, item: &Item) -> bool {
+        let Some(&pos) = self.index.requests.get(&receipt.request) else {
+            return false;
+        };
+        let row = &self.history.revisions[pos];
+        if row.receipt() != receipt
+            || row.parent.is_some()
+            || !row.also.is_empty()
+            || row.record.deleted.is_some()
+            || row.conflict
+        {
+            return false;
+        }
+        if let Item::Login { notes, totp, .. } = item {
+            if notes.as_deref() == Some("") || totp.as_deref() == Some("") {
+                let mut normalized = item.clone();
+                if let Item::Login { notes, totp, .. } = &mut normalized {
+                    if notes.as_deref() == Some("") {
+                        *notes = None;
+                    }
+                    if totp.as_deref() == Some("") {
+                        *totp = None;
+                    }
+                }
+                return row.record.item == normalized;
+            }
+            return &row.record.item == item;
+        }
+        false
+    }
     pub(crate) fn new(history: History) -> Result<Self> {
         history.validate()?;
         let mut index = Index {

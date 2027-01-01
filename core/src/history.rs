@@ -6,7 +6,6 @@
 //! TOTP snapshots from authenticated storage are validated and retained.
 //! Generic local disclosure and mutation still reject TOTP; dedicated code
 //! operations may access only an exact, live, unconflicted revision.
-#[cfg(feature="centeral")]
 mod converge;
 pub(crate) mod attachments;
 pub(crate) mod operation;
@@ -206,7 +205,6 @@ impl History {
     // Only for authenticated, individually validated incoming snapshots.
     // Revisions may be ordered differently on independently merged devices.
     // Require every field and ancestry link to agree, not just the IDs.
-    #[cfg(feature="centeral")]
     pub(crate) fn contains_snapshot(&self, incoming: &Self) -> bool {
         if incoming.count() > self.count() { return false; }
         if self.revisions.iter().zip(&incoming.revisions).all(|(a,b)| a.same(b)) {

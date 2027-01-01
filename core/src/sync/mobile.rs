@@ -8,6 +8,9 @@ use std::io::BufRead;
 
 mod local_items;
 mod portable_items;
+// Source-held transport test only. No owned-operation route activation.
+#[cfg(test)]
+mod owned_fd_handoff;
 
 #[derive(Deserialize, Default, Zeroize)]
 #[serde(deny_unknown_fields)]

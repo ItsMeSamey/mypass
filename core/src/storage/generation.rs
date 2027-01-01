@@ -29,6 +29,23 @@ use std::{
 };
 const MAGIC: &[u8; 8] = b"MPCG\x01\0\0\0";
 const SIZE: usize = 8 + 16 + 16 + 32 + 8 + 8 + 32 + 32 + 32;
+/// Locked inbox public-only selector framing. This is not an authenticated
+/// native unlock, vault authority or secret read. Locked deposit still
+/// holds exact canonical selector+sidecar current proof during publication.
+pub(crate) fn locked_pointer_salt(raw: &[u8]) -> Option<[u8; 16]> {
+    if raw.len() != SIZE || !raw.starts_with(MAGIC) {
+        return None;
+    }
+    let pointer = Pointer {
+        vault: raw[24..40].try_into().ok()?,
+        epoch: raw[40..72].try_into().ok()?,
+        seq: u64::from_be_bytes(raw[72..80].try_into().ok()?),
+        checkpoint_len: u64::from_be_bytes(raw[80..88].try_into().ok()?),
+        checkpoint_digest: raw[88..120].try_into().ok()?,
+        predecessor: raw[120..152].try_into().ok()?,
+    };
+    pointer.valid().then(|| raw[8..24].try_into().unwrap())
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Pointer {
     pub vault: Id,
@@ -541,3 +558,5 @@ mod tests {
 }
 
 pub(crate) mod current;
+
+pub(crate) mod activation;

@@ -3,11 +3,12 @@
 //! One 120-byte opaque row per durable source operation, no provider store.
 //! Future rotation creates a new generation only after checkpoint/receipt
 //! coverage; older active leases retain exact referenced source data.
+use super::checkpoint_source::Member as CheckpointMember;
 use super::locked_catalog::{Entry, Scope};
 use super::*;
 use std::collections::HashMap;
-const MAGIC: &[u8; 8] = b"MPPI\x01\0\0\0";
-const HEADER: usize = 8 + 32 * 4 + 8;
+const MAGIC: &[u8; 8] = b"MPPI\x02\0\0\0";
+const HEADER: usize = 8 + 32 * 4 + 8 + 1 + 32 + 32 + 8;
 pub(crate) const ROW: usize = 32 + 8 + 32 + 8 + 32 + 8;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Prefix {
@@ -45,7 +46,12 @@ pub(super) fn same_directory(path: &Path, directory: &File) -> Result<()> {
     }
     Ok(())
 }
-fn header(scope: Scope, generation: [u8; 32], base: u64) -> Result<[u8; HEADER]> {
+fn header(
+    scope: Scope,
+    generation: [u8; 32],
+    base: u64,
+    checkpoint: Option<CheckpointMember>,
+) -> Result<[u8; HEADER]> {
     if !scope.valid() || generation == [0; 32] || base == 0 {
         return Err(Error::Authentication);
     }
@@ -56,16 +62,47 @@ fn header(scope: Scope, generation: [u8; 32], base: u64) -> Result<[u8; HEADER]>
     h[72..104].copy_from_slice(&scope.writer);
     h[104..136].copy_from_slice(&generation);
     h[136..144].copy_from_slice(&base.to_be_bytes());
+    if let Some(member) = checkpoint {
+        if !member.valid(scope) {
+            return Err(Error::Authentication);
+        }
+        h[144] = 1;
+        h[145..177].copy_from_slice(&member.child_key);
+        h[177..209].copy_from_slice(&member.digest);
+        h[209..217].copy_from_slice(&member.len.to_be_bytes());
+    }
     Ok(h)
 }
-fn genesis(scope: Scope, generation: [u8; 32], base: u64) -> Result<Prefix> {
-    let h = header(scope, generation, base)?;
+fn checkpoint_from_header(scope: Scope, raw: &[u8; HEADER]) -> Result<Option<CheckpointMember>> {
+    match raw[144] {
+        0 if raw[145..].iter().all(|&b| b == 0) => Ok(None),
+        1 => {
+            let member = CheckpointMember {
+                child_key: raw[145..177].try_into().unwrap(),
+                digest: raw[177..209].try_into().unwrap(),
+                len: u64::from_be_bytes(raw[209..217].try_into().unwrap()),
+            };
+            if !member.valid(scope) {
+                return Err(Error::Authentication);
+            }
+            Ok(Some(member))
+        }
+        _ => Err(Error::Authentication),
+    }
+}
+fn genesis(
+    scope: Scope,
+    generation: [u8; 32],
+    base: u64,
+    checkpoint: Option<CheckpointMember>,
+) -> Result<Prefix> {
+    let h = header(scope, generation, base, checkpoint)?;
     Ok(Prefix {
         generation,
         base,
         count: 0,
         chain: Sha256::new()
-            .chain_update(b"MyPass app opaque index genesis v1\0")
+            .chain_update(b"MyPass app opaque index genesis v2\0")
             .chain_update(h)
             .finalize()
             .into(),
@@ -121,7 +158,11 @@ pub(crate) struct AppendIndex {
     stamp: Stamp,
     scope: Scope,
     prefix: Prefix,
+    durable: Prefix,
+    checkpoint: Option<CheckpointMember>,
     usable: bool,
+    #[cfg(test)]
+    sync_count: usize,
 }
 impl AppendIndex {
     // Index is derived and never a substitute for durable application journal;
@@ -142,9 +183,19 @@ impl AppendIndex {
         base: u64,
         owner: impl FnOnce(&File) -> Result<G>,
     ) -> Result<Self> {
+        Self::create_with_checkpoint(path, scope, generation, base, None, owner)
+    }
+    pub(crate) fn create_with_checkpoint<G>(
+        path: &Path,
+        scope: Scope,
+        generation: [u8; 32],
+        base: u64,
+        checkpoint: Option<CheckpointMember>,
+        owner: impl FnOnce(&File) -> Result<G>,
+    ) -> Result<Self> {
         let directory = lock_directory(parent_dir(path))?;
         let _owner = owner(&directory)?;
-        let h = header(scope, generation, base)?;
+        let h = header(scope, generation, base, checkpoint)?;
         publish(&directory, path, false, &h, || Ok(()), File::sync_all)?;
         let file = OpenOptions::new()
             .read(true)
@@ -159,13 +210,18 @@ impl AppendIndex {
             return Err(Error::Uncertain);
         }
         drop(directory);
+        let prefix = genesis(scope, generation, base, checkpoint)?;
         Ok(Self {
             path: path.into(),
             file,
             stamp,
             scope,
-            prefix: genesis(scope, generation, base)?,
+            prefix,
+            durable: prefix,
+            checkpoint,
             usable: true,
+            #[cfg(test)]
+            sync_count: 0,
         })
     }
     /// Explicit missing/stale derived index reconstruction, not ordinary
@@ -180,19 +236,33 @@ impl AppendIndex {
         entries: &[Entry],
         owner: impl FnOnce(&File) -> Result<G>,
     ) -> Result<Self> {
+        Self::rebuild_with_checkpoint(path, scope, generation, base, None, entries, owner)
+    }
+    pub(crate) fn rebuild_with_checkpoint<G>(
+        path: &Path,
+        scope: Scope,
+        generation: [u8; 32],
+        base: u64,
+        checkpoint: Option<CheckpointMember>,
+        entries: &[Entry],
+        owner: impl FnOnce(&File) -> Result<G>,
+    ) -> Result<Self> {
         if entries.len() > crate::history::LIMIT {
             return Err(Error::TooLarge);
         }
         let directory = lock_directory(parent_dir(path))?;
         let _owner = owner(&directory)?;
-        let mut prefix = genesis(scope, generation, base)?;
+        let mut prefix = genesis(scope, generation, base, checkpoint)?;
         let size = HEADER
             .checked_add(entries.len().checked_mul(ROW).ok_or(Error::TooLarge)?)
             .ok_or(Error::TooLarge)?;
         let mut body = Vec::new();
         body.try_reserve_exact(size).map_err(|_| Error::Resource)?;
-        body.extend_from_slice(&header(scope, generation, base)?);
+        body.extend_from_slice(&header(scope, generation, base, checkpoint)?);
         for entry in entries {
+            if checkpoint.is_some_and(|c| c.child_key == entry.child_key) {
+                return Err(Error::Conflict);
+            }
             let row = encode(scope, prefix.next()?, *entry)?;
             prefix = advance(prefix, &row)?;
             body.extend_from_slice(&row);
@@ -208,14 +278,22 @@ impl AppendIndex {
         if stamp.len != prefix.offset()? {
             return Err(Error::Uncertain);
         }
-        read_prefix(path, &mut file, stamp, scope, prefix).map_err(|_| Error::Uncertain)?;
+        let (actual, _) =
+            read_prefix(path, &mut file, stamp, scope, prefix).map_err(|_| Error::Uncertain)?;
+        if actual != checkpoint {
+            return Err(Error::Uncertain);
+        }
         Ok(Self {
             path: path.into(),
             file,
             stamp,
             scope,
             prefix,
+            durable: prefix,
+            checkpoint,
             usable: true,
+            #[cfg(test)]
+            sync_count: 0,
         })
     }
     /// Unlocked app recovers a derived index only against exact authenticated
@@ -239,7 +317,15 @@ impl AppendIndex {
         if stamp.len != prefix.offset()? {
             return Err(Error::Uncertain);
         }
-        read_prefix(path, &mut file, stamp, scope, prefix)?;
+        let (checkpoint, _) = read_prefix(path, &mut file, stamp, scope, prefix)?;
+        // Complete bytes visible after process death may only be pending
+        // page-cache data, not the previously acknowledged provider
+        // durable prefix. One real same-lock barrier before marking any
+        // resumed exact authenticated prefix durable.
+        file.sync_data().map_err(|_| Error::Uncertain)?;
+        if Stamp::pair(path, &file).map_err(|_| Error::Uncertain)? != stamp {
+            return Err(Error::Uncertain);
+        }
         drop(directory);
         Ok(Self {
             path: path.into(),
@@ -247,7 +333,11 @@ impl AppendIndex {
             stamp,
             scope,
             prefix,
+            durable: prefix,
+            checkpoint,
             usable: true,
+            #[cfg(test)]
+            sync_count: 1,
         })
     }
     pub(super) fn confirm_locked(
@@ -266,7 +356,25 @@ impl AppendIndex {
         {
             return Err(Error::Conflict);
         }
+        if self.durable != prefix {
+            return Err(Error::Uncertain);
+        }
         Ok(())
+    }
+    pub(crate) fn scope(&self) -> Scope {
+        self.scope
+    }
+    pub(crate) fn durable_prefix(&self) -> Result<Prefix> {
+        if !self.usable {
+            return Err(Error::Uncertain);
+        }
+        Ok(self.durable)
+    }
+    pub(crate) fn checkpoint(&self) -> Result<Option<CheckpointMember>> {
+        if !self.usable {
+            return Err(Error::Uncertain);
+        }
+        Ok(self.checkpoint)
     }
     pub(crate) fn prefix(&self) -> Result<Prefix> {
         if self.usable {
@@ -287,6 +395,25 @@ impl AppendIndex {
         e: Entry,
         owner: impl FnOnce(&File) -> Result<G>,
     ) -> Result<Prefix> {
+        self.append_checked(e, owner, true)
+    }
+    /// Authoritative journal already durably committed before this
+    /// DERIVED index row. Buffer exact row before UI reply, do not fsync
+    /// until actual coalesced catalog publication. No head may reference
+    /// pending prefix; crash rebuild from native journal.
+    pub(crate) fn append_pending_with_current<G>(
+        &mut self,
+        e: Entry,
+        owner: impl FnOnce(&File) -> Result<G>,
+    ) -> Result<Prefix> {
+        self.append_checked(e, owner, false)
+    }
+    fn append_checked<G>(
+        &mut self,
+        e: Entry,
+        owner: impl FnOnce(&File) -> Result<G>,
+        sync: bool,
+    ) -> Result<Prefix> {
         if !self.usable {
             return Err(Error::Uncertain);
         }
@@ -306,11 +433,20 @@ impl AppendIndex {
                 return Err(e);
             }
         }
+        if self.checkpoint.is_some_and(|c| c.child_key == e.child_key) {
+            return Err(Error::Conflict);
+        }
         let raw = encode(self.scope, self.prefix.next()?, e)?;
         let next = advance(self.prefix, &raw)?;
         self.usable = false;
         self.file.write_all(&raw).map_err(|_| Error::Uncertain)?;
-        self.file.sync_data().map_err(|_| Error::Uncertain)?;
+        if sync {
+            self.file.sync_data().map_err(|_| Error::Uncertain)?;
+            #[cfg(test)]
+            {
+                self.sync_count += 1;
+            }
+        }
         let mut read = [0; ROW];
         self.file
             .read_exact_at(&mut read, self.prefix.offset()?)
@@ -325,9 +461,51 @@ impl AppendIndex {
         }
         self.stamp = stamp;
         self.prefix = next;
+        if sync {
+            self.durable = next;
+        }
         self.usable = true;
         drop(directory);
         Ok(next)
+    }
+    /// Actual catalog owner first flushes all batched derived rows once.
+    /// Exact prefix identity before/after sync; if any uncertainty, this
+    /// handle is unusable until rebuilt from immutable app journal.
+    pub(crate) fn flush_with_current<G>(
+        &mut self,
+        owner: impl FnOnce(&File) -> Result<G>,
+    ) -> Result<Prefix> {
+        if !self.usable {
+            return Err(Error::Uncertain);
+        }
+        let dir = lock_directory(parent_dir(&self.path))?;
+        let _owner = owner(&dir)?;
+        match Stamp::pair(&self.path, &self.file) {
+            Ok(stamp) if stamp == self.stamp => {}
+            Ok(_) => {
+                self.usable = false;
+                return Err(Error::Conflict);
+            }
+            Err(e) => {
+                self.usable = false;
+                return Err(e);
+            }
+        }
+        if self.durable == self.prefix {
+            return Ok(self.prefix);
+        }
+        self.usable = false;
+        self.file.sync_data().map_err(|_| Error::Uncertain)?;
+        #[cfg(test)]
+        {
+            self.sync_count += 1;
+        }
+        if Stamp::pair(&self.path, &self.file).map_err(|_| Error::Uncertain)? != self.stamp {
+            return Err(Error::Uncertain);
+        }
+        self.durable = self.prefix;
+        self.usable = true;
+        Ok(self.prefix)
     }
 }
 fn read_prefix(
@@ -336,16 +514,17 @@ fn read_prefix(
     stamp: Stamp,
     scope: Scope,
     prefix: Prefix,
-) -> Result<HashMap<[u8; 32], (u64, Entry)>> {
+) -> Result<(Option<CheckpointMember>, HashMap<[u8; 32], (u64, Entry)>)> {
     if prefix.count > crate::history::LIMIT as u64 || prefix.offset()? > stamp.len {
         return Err(Error::Authentication);
     }
     let mut h = [0; HEADER];
     file.read_exact(&mut h).map_err(|_| Error::Io)?;
-    if h != header(scope, prefix.generation, prefix.base)? {
+    let checkpoint = checkpoint_from_header(scope, &h)?;
+    if h != header(scope, prefix.generation, prefix.base, checkpoint)? {
         return Err(Error::Authentication);
     }
-    let mut current = genesis(scope, prefix.generation, prefix.base)?;
+    let mut current = genesis(scope, prefix.generation, prefix.base, checkpoint)?;
     let mut entries = HashMap::new();
     entries
         .try_reserve(prefix.count as usize)
@@ -355,6 +534,9 @@ fn read_prefix(
         file.read_exact(&mut raw).map_err(|_| Error::Io)?;
         let seq = current.next()?;
         let e = decode(scope, seq, &raw)?;
+        if checkpoint.is_some_and(|c| c.child_key == e.child_key) {
+            return Err(Error::Conflict);
+        }
         if entries
             .insert(e.child_key, (current.offset()?, e))
             .is_some()
@@ -366,7 +548,7 @@ fn read_prefix(
     if current != prefix || Stamp::pair(path, file)? != stamp {
         return Err(Error::Authentication);
     }
-    Ok(entries)
+    Ok((checkpoint, entries))
 }
 pub(crate) struct ReadPrefix {
     path: PathBuf,
@@ -374,6 +556,7 @@ pub(crate) struct ReadPrefix {
     stamp: Stamp,
     scope: Scope,
     prefix: Prefix,
+    checkpoint: Option<CheckpointMember>,
     entries: HashMap<[u8; 32], (u64, Entry)>,
 }
 impl ReadPrefix {
@@ -405,13 +588,14 @@ impl ReadPrefix {
             .open(path)
             .map_err(|_| Error::Missing)?;
         let stamp = Stamp::pair(path, &file)?;
-        let entries = read_prefix(path, &mut file, stamp, scope, prefix)?;
+        let (checkpoint, entries) = read_prefix(path, &mut file, stamp, scope, prefix)?;
         Ok(Self {
             path: path.into(),
             file,
             stamp,
             scope,
             prefix,
+            checkpoint,
             entries,
         })
     }
@@ -430,9 +614,15 @@ impl ReadPrefix {
         drop(directory);
         Ok(result)
     }
-    pub(super) fn member_locked(&self, key: [u8; 32], directory: &File) -> Result<Entry> {
+    pub(super) fn checkpoint(&self) -> Option<CheckpointMember> {
+        self.checkpoint
+    }
+    pub(super) fn checkpoint_locked(&self, directory: &File) -> Result<Option<CheckpointMember>> {
+        self.header_stamp_locked(directory)?;
+        Ok(self.checkpoint)
+    }
+    fn header_stamp_locked(&self, directory: &File) -> Result<Stamp> {
         same_directory(&self.path, directory)?;
-        let (offset, e) = self.entries.get(&key).copied().ok_or(Error::Missing)?;
         let current = Stamp::pair(&self.path, &self.file)?;
         if current.dev != self.stamp.dev
             || current.ino != self.stamp.ino
@@ -440,6 +630,26 @@ impl ReadPrefix {
         {
             return Err(Error::Conflict);
         }
+        let mut raw = [0; HEADER];
+        self.file
+            .read_exact_at(&mut raw, 0)
+            .map_err(|_| Error::Io)?;
+        if raw
+            != header(
+                self.scope,
+                self.prefix.generation,
+                self.prefix.base,
+                self.checkpoint,
+            )?
+            || Stamp::pair(&self.path, &self.file)? != current
+        {
+            return Err(Error::Authentication);
+        }
+        Ok(current)
+    }
+    pub(super) fn member_locked(&self, key: [u8; 32], directory: &File) -> Result<Entry> {
+        let current = self.header_stamp_locked(directory)?;
+        let (offset, e) = self.entries.get(&key).copied().ok_or(Error::Missing)?;
         let seq = self
             .prefix
             .base
@@ -458,6 +668,163 @@ impl ReadPrefix {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_derived_pending_rows_do_not_fsync_until_coalesced_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let scope = Scope {
+            account: [31; 32],
+            incarnation: [32; 32],
+            writer: [33; 32],
+        };
+        let mut index = AppendIndex::create(&path, scope, [34; 32], 1, || Ok(())).unwrap();
+        for seq in 1..=100 {
+            index
+                .append_pending_with_current(
+                    Entry {
+                        child_key: child_key(scope, seq),
+                        digest: Sha256::digest(seq.to_be_bytes()).into(),
+                        len: 100,
+                        epoch: [35; 32],
+                        prior: Tail {
+                            next: seq,
+                            chain: [36; 32],
+                            offset: seq * 100,
+                        },
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        assert_eq!(index.sync_count, 0);
+        assert_eq!(index.durable_prefix().unwrap().count, 0);
+        assert_eq!(index.flush_with_current(|_| Ok(())).unwrap().count, 100);
+        assert_eq!(index.sync_count, 1);
+        index.flush_with_current(|_| Ok(())).unwrap();
+        assert_eq!(index.sync_count, 1);
+        index
+            .append(
+                Entry {
+                    child_key: child_key(scope, 101),
+                    digest: [37; 32],
+                    len: 100,
+                    epoch: [35; 32],
+                    prior: Tail {
+                        next: 101,
+                        chain: [36; 32],
+                        offset: 10100,
+                    },
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(index.sync_count, 2);
+        assert_eq!(index.durable_prefix().unwrap().count, 101);
+    }
+    #[test]
+    fn complete_pending_visible_after_drop_resume_requires_real_durability_barrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let scope = Scope {
+            account: [61; 32],
+            incarnation: [62; 32],
+            writer: [63; 32],
+        };
+        let mut index = AppendIndex::create(&path, scope, [64; 32], 1, || Ok(())).unwrap();
+        let pending = index
+            .append_pending_with_current(
+                Entry {
+                    child_key: child_key(scope, 1),
+                    digest: [65; 32],
+                    len: 100,
+                    epoch: [66; 32],
+                    prior: Tail {
+                        next: 1,
+                        chain: [67; 32],
+                        offset: 0,
+                    },
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(index.sync_count, 0);
+        assert_eq!(index.durable_prefix().unwrap().count, 0);
+        {
+            let lock = lock_directory(parent_dir(&path)).unwrap();
+            assert_eq!(
+                index.confirm_locked(&path, scope, pending, &lock),
+                Err(Error::Uncertain)
+            );
+        }
+        // Process-like dropped owner leaves complete bytes visible, not a
+        // previous durability receipt. Actual native journal supplies exact
+        // reviewed prefix on restart.
+        drop(index);
+        let resumed = AppendIndex::resume(&path, scope, pending, || Ok(())).unwrap();
+        assert_eq!(resumed.sync_count, 1);
+        assert_eq!(resumed.durable_prefix().unwrap(), pending);
+        let lock = lock_directory(parent_dir(&path)).unwrap();
+        resumed
+            .confirm_locked(&path, scope, pending, &lock)
+            .unwrap();
+    }
+    #[test]
+    #[ignore = "explicit actual native derived-index storage benchmark"]
+    fn benchmark_pending_vs_per_row_durable_1000() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            account: [51; 32],
+            incarnation: [52; 32],
+            writer: [53; 32],
+        };
+        let a = dir.path().join("immediate");
+        let b = dir.path().join("pending");
+        let mut immediate = AppendIndex::create(&a, scope, [54; 32], 1, || Ok(())).unwrap();
+        let mut pending = AppendIndex::create(&b, scope, [55; 32], 1, || Ok(())).unwrap();
+        let entries = (1u64..=1000)
+            .map(|seq| Entry {
+                child_key: child_key(scope, seq),
+                digest: Sha256::digest(seq.to_be_bytes()).into(),
+                len: 300,
+                epoch: [56; 32],
+                prior: Tail {
+                    next: seq,
+                    chain: [57; 32],
+                    offset: seq * 500,
+                },
+            })
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+        for e in &entries {
+            immediate.append(*e, || Ok(())).unwrap();
+        }
+        let direct_us = start.elapsed().as_micros();
+        let start = Instant::now();
+        for e in &entries {
+            pending.append_pending_with_current(*e, |_| Ok(())).unwrap();
+        }
+        let buffered_us = start.elapsed().as_micros();
+        let start = Instant::now();
+        pending.flush_with_current(|_| Ok(())).unwrap();
+        let flush_us = start.elapsed().as_micros();
+        assert_eq!((immediate.sync_count, pending.sync_count), (1000, 1));
+        let a_bytes = fs::metadata(&a).unwrap().len();
+        let b_bytes = fs::metadata(&b).unwrap().len();
+        assert_eq!(a_bytes, b_bytes);
+        let left =
+            ReadPrefix::open(&a, scope, immediate.durable_prefix().unwrap(), || Ok(())).unwrap();
+        let right =
+            ReadPrefix::open(&b, scope, pending.durable_prefix().unwrap(), || Ok(())).unwrap();
+        for &i in &[0, 1, 511, 999] {
+            assert_eq!(
+                left.member(entries[i].child_key, || Ok(())).unwrap(),
+                right.member(entries[i].child_key, || Ok(())).unwrap()
+            );
+        }
+        println!("MYPASS_DERIVED_INDEX_BUFFERED rows=1000 direct_syncs={} pending_syncs={} direct_us={} buffered_us={} flush_us={} each_bytes={}",
+            immediate.sync_count,pending.sync_count,direct_us,buffered_us,flush_us,a_bytes);
+    }
     #[test]
     fn exact_prefix_survives_append_and_rejects_committed_tampering() {
         let dir = tempfile::tempdir().unwrap();

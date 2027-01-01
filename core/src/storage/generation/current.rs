@@ -46,6 +46,60 @@ impl Base {
         session: &Session,
         raw: &[u8; SIZE],
     ) -> Result<(Arc<Self>, Identity, IndexedHistory, Frontier)> {
+        let (base, id, history, progress, activation) = Self::open_state(vault, session, raw)?;
+        if activation.is_some() {
+            return Err(Error::Authentication);
+        }
+        Ok((base, id, history, progress))
+    }
+    pub(crate) fn open_state(
+        vault: &Path,
+        session: &Session,
+        raw: &[u8; SIZE],
+    ) -> Result<(
+        Arc<Self>,
+        Identity,
+        IndexedHistory,
+        Frontier,
+        Option<checkpoint::Activation>,
+    )> {
+        let (base, id, history, progress, activation, binding) =
+            Self::open_state_wrapped(vault, session, raw)?;
+        if binding.is_some() && activation.is_none() {
+            return Err(Error::Authentication);
+        }
+        Ok((base, id, history, progress, activation))
+    }
+    pub(crate) fn open_native_state(
+        vault: &Path,
+        session: &Session,
+        raw: &[u8; SIZE],
+    ) -> Result<(
+        Arc<Self>,
+        Identity,
+        IndexedHistory,
+        Frontier,
+        Option<checkpoint::Activation>,
+        Option<crate::history::operation::progress::Writer>,
+    )> {
+        let result = Self::open_state_wrapped(vault, session, raw)?;
+        if !result.3.matches_binding(result.5) {
+            return Err(Error::Authentication);
+        }
+        Ok(result)
+    }
+    fn open_state_wrapped(
+        vault: &Path,
+        session: &Session,
+        raw: &[u8; SIZE],
+    ) -> Result<(
+        Arc<Self>,
+        Identity,
+        IndexedHistory,
+        Frontier,
+        Option<checkpoint::Activation>,
+        Option<crate::history::operation::progress::Writer>,
+    )> {
         let pointer = Pointer::decode(session, raw)?;
         let paths = Paths::new(vault, pointer.epoch)?;
         let dir = lock_directory(parent_dir(vault))?;
@@ -70,8 +124,11 @@ impl Base {
         {
             return Err(Error::Authentication);
         }
-        let (identity, history, frontier) =
-            checkpoint::open_local_progress(session, pointer.epoch, &body, Some(pointer.vault))?;
+        let (identity, history, frontier, activation, binding) =
+            checkpoint::open_native_wrapped(session, pointer.epoch, &body, Some(pointer.vault))?;
+        if pointer.seq == 1 && activation.is_some_and(|m| m.active_digest != pointer.predecessor) {
+            return Err(Error::Authentication);
+        }
         let base = Arc::new(Self {
             vault: vault.into(),
             paths,
@@ -81,7 +138,7 @@ impl Base {
             stamp,
         });
         base.check_locked(&dir)?;
-        Ok((base, identity, history, frontier))
+        Ok((base, identity, history, frontier, activation, binding))
     }
     /// Caller already holds original directory lock; this is also the
     /// checkpoint/selector half of the append/rotation native owner fence.
@@ -164,6 +221,109 @@ impl Snapshot {
         self.check_locked(&source).map_err(|_| Error::Uncertain)?;
         drop(guard);
         Ok(())
+    }
+    /// Publish deterministic public-only inbox key once, or exact same
+    /// bytes no-op. Original native current directory lock + actor owner
+    /// retained through sidecar publish/fsync; no full vault rewrite.
+    pub(crate) fn publish_deposit_key<G>(
+        &self,
+        bytes: &[u8],
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<()> {
+        const KEY_SIZE: usize = 8 + 16 + 1184;
+        if bytes.len() != KEY_SIZE {
+            return Err(Error::Invalid);
+        }
+        let dest = appended(&self.base.vault, ".deposit-key")?;
+        let dir = self.current(&self.base.vault)?;
+        let _owner = owner()?;
+        let existing = match fs::symlink_metadata(&dest) {
+            Ok(_) => {
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+                    .open(&dest)
+                    .map_err(|_| Error::Io)?;
+                let stamp = Stamp::pair(&dest, &file)?;
+                let mut old = Vec::new();
+                (&mut file)
+                    .take(KEY_SIZE as u64 + 1)
+                    .read_to_end(&mut old)
+                    .map_err(|_| Error::Io)?;
+                if old.len() > KEY_SIZE || Stamp::pair(&dest, &file)? != stamp {
+                    return Err(Error::Conflict);
+                }
+                if old == bytes {
+                    return Ok(());
+                }
+                Some((file, stamp))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(Error::Io),
+        };
+        publish(
+            &dir,
+            &dest,
+            existing.is_some(),
+            bytes,
+            || {
+                self.check_locked(&dir)?;
+                if let Some((file, stamp)) = &existing {
+                    if Stamp::pair(&dest, file)? != *stamp {
+                        return Err(Error::Conflict);
+                    }
+                } else {
+                    no_name(&dest)?;
+                }
+                Ok(())
+            },
+            File::sync_all,
+        )?;
+        exact(&dest, bytes).map_err(|_| Error::Uncertain)?;
+        self.check_locked(&dir).map_err(|_| Error::Uncertain)
+    }
+    /// Only caller with exact native durable receipt for this request may
+    /// retire one accepted opaque encrypted inbox frame. Exact private
+    /// same FD/name stamp before bounded byte compare and immediately
+    /// before unlink, original native lock + actor through dir fsync.
+    pub(crate) fn retire_deposit_frame<G>(
+        &self,
+        id: Id,
+        bytes: &[u8],
+        owner: impl FnOnce() -> Result<G>,
+    ) -> Result<()> {
+        if id == [0; 16] || bytes.is_empty() || bytes.len() > 65536 {
+            return Err(Error::Invalid);
+        }
+        let dest = appended(
+            &self.base.vault,
+            &format!(".deposit-{}", data_encoding::HEXLOWER.encode(&id)),
+        )?;
+        let dir = self.current(&self.base.vault)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&dest)
+            .map_err(|_| Error::Missing)?;
+        let stamp = Stamp::pair(&dest, &file)?;
+        super::super::matching_reader(&file, bytes)?;
+        if Stamp::pair(&dest, &file)? != stamp {
+            return Err(Error::Conflict);
+        }
+        let _owner = owner()?;
+        self.check_locked(&dir)?;
+        if Stamp::pair(&dest, &file)? != stamp {
+            return Err(Error::Conflict);
+        }
+        fs::remove_file(&dest).map_err(|_| Error::Uncertain)?;
+        dir.sync_all().map_err(|_| Error::Uncertain)?;
+        self.check_locked(&dir).map_err(|_| Error::Uncertain)
+    }
+    pub(crate) fn belongs_to(&self, path: &Path) -> bool {
+        self.base.vault == path
+    }
+    pub(crate) fn pointer_digest(&self) -> [u8; 32] {
+        Sha256::digest(self.base.raw).into()
     }
     pub(crate) fn tail(&self) -> journal::Tail {
         self.tail.tail()

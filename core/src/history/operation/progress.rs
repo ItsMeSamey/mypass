@@ -76,6 +76,15 @@ impl PreparedCheckpoint<'_> {
     }
 }
 impl Frontier {
+    pub(crate) fn matches_binding(&self, binding: Option<Writer>) -> bool {
+        match binding {
+            Some(local) if local.valid() => self.0.keys().all(|w| {
+                w.account == local.account && w.incarnation == local.incarnation && w.valid()
+            }),
+            None => self.0.is_empty(),
+            _ => false,
+        }
+    }
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

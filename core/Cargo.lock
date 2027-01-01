@@ -740,6 +740,7 @@ dependencies = [
  "hmac 0.13.0",
  "libc",
  "ml-kem",
+ "mysync-operation-codec",
  "openssl",
  "p256 0.14.0",
  "psl",
@@ -752,6 +753,14 @@ dependencies = [
  "time",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "mysync-operation-codec"
+version = "0.1.0"
+source = "git+https://github.com/ItsMeSamey/mysync.git?rev=0f85e0af1f2f16f26d5df0679d0a76da7df0448f#0f85e0af1f2f16f26d5df0679d0a76da7df0448f"
+dependencies = [
+ "sha2 0.10.9",
 ]
 
 [[package]]

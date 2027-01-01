@@ -2,11 +2,12 @@
 name = "mypass-core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.91"
 publish = false
 license = "MIT"
 
 [dependencies]
+mysync-operation-codec = { git = "https://github.com/ItsMeSamey/mysync.git", rev = "0f85e0af1f2f16f26d5df0679d0a76da7df0448f", optional = true }
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { version = "=0.10.1", default-features = false }
 getrandom = "=0.2.15"
@@ -42,7 +43,7 @@ opt-level = 2
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
-centeral = []
+centeral = ["dep:mysync-operation-codec"]
 mysync-api = ["centeral"]
 
 [[bin]]

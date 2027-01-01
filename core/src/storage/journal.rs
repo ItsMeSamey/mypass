@@ -5,6 +5,7 @@
 //! directly from its exact immutable committed range.
 use super::{lock_directory, matching_file, parent_dir, publish};
 pub(crate) mod locked_catalog;
+pub(crate) mod checkpoint_source;
 pub(crate) mod owned_record;
 pub(crate) mod prefix_catalog;
 pub(crate) mod prefix_index;
