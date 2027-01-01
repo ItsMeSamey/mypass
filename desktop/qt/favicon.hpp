@@ -4,6 +4,7 @@
 #include <QIcon>
 #include <QPixmap>
 #include <cerrno>
+#include <fcntl.h>
 #include <QImageReader>
 #include <QTreeWidget>
 #include <atomic>
@@ -17,7 +18,7 @@
 namespace mp::site_icons {
 constexpr int Limit=256*1024, Count=512, Parallel=4, Pending=64;
 constexpr qint64 Retry=60000;
-constexpr qint64 Week=7LL*24*60*60*1000;
+constexpr qint64 Week=7LL*24*60*60*1000, MaxAge=4*Week;
 
 inline QString singleHostname(const QString &origin,const QUrl &url) {
   if(origin.size()>2048 || origin.contains('\\'))return {};
@@ -273,23 +274,52 @@ inline QString cacheRoot() {
   return root;
 }
 
-struct Entry { QImage image; qint64 expiry; };
-inline Entry cached(const QString &path) {
-  if(!path.isEmpty()){
-    const QFileInfo info(path);
-    const auto now=QDateTime::currentMSecsSinceEpoch();
-    const auto expires=info.lastModified().toMSecsSinceEpoch()+Week;
-    if(info.isFile() && !info.isSymLink() && expires>now && expires<=now+Week && info.size()<=Limit){
-      QFile file(path);
-      if(file.open(QIODevice::ReadOnly)){
-        const auto image=decode(file.read(Limit+1));
-        if(!image.isNull())return {image,expires};
-      }
-    }
-  }
-  return {};
+struct Entry { QImage image; qint64 expiry=0, validUntil=0; };
+struct CacheRead { Entry entry; struct stat stamp{}; };
+inline bool sameGeneration(const struct stat &a,const struct stat &b) {
+  return S_ISREG(a.st_mode) && S_ISREG(b.st_mode) &&
+      a.st_dev==b.st_dev && a.st_ino==b.st_ino && a.st_size==b.st_size &&
+      a.st_mtim.tv_sec==b.st_mtim.tv_sec && a.st_mtim.tv_nsec==b.st_mtim.tv_nsec &&
+      a.st_ctim.tv_sec==b.st_ctim.tv_sec && a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;
 }
+inline CacheRead readCache(const QString &path) {
+  if(path.isEmpty())return {};
+  const auto name=QFile::encodeName(path);
+  const int fd=::open(name.constData(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+  if(fd<0)return {};
+  QFile file;
+  if(!file.open(fd,QIODevice::ReadOnly,QFileDevice::AutoCloseHandle)){::close(fd);return {};}
+  struct stat stamp{},after{},named{};
+  if(::fstat(fd,&stamp)||!S_ISREG(stamp.st_mode)||stamp.st_size<=0||stamp.st_size>Limit)return {};
+  const auto now=QDateTime::currentMSecsSinceEpoch();
+  const auto modified=qint64(stamp.st_mtim.tv_sec)*1000+stamp.st_mtim.tv_nsec/1000000;
+  if(modified>now || modified<=now-MaxAge)return {};
+  const auto image=decode(file.read(Limit+1));
+  if(image.isNull() || ::fstat(fd,&after) || ::lstat(name.constData(),&named) ||
+     !sameGeneration(stamp,after) || !sameGeneration(stamp,named))return {};
+  return {{image,modified+Week,modified+MaxAge},stamp};
+}
+inline Entry cached(const QString &path) {return readCache(path).entry;}
 
+inline bool samePixels(const QImage &a,const QImage &b) {
+  return !a.isNull() && !b.isNull() && a.size()==b.size() &&
+      a.convertToFormat(QImage::Format_ARGB32)==b.convertToFormat(QImage::Format_ARGB32);
+}
+inline bool refreshTimestamp(const QString &path,const struct stat &expected,const Cancel &cancel) {
+  if(path.isEmpty())return false;
+  const auto name=QFile::encodeName(path);
+  const auto touch=[&]{
+    const int fd=::open(name.constData(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if(fd<0)return false;
+    struct stat actual{},named{};
+    const struct timespec times[2]={{0,UTIME_OMIT},{0,UTIME_NOW}};
+    const bool updated=!::fstat(fd,&actual) && !::lstat(name.constData(),&named) &&
+        sameGeneration(expected,actual) && sameGeneration(expected,named) && ::futimens(fd,times)==0;
+    ::close(fd);
+    return updated;
+  };
+  return cancel?cancel->commit(touch):touch();
+}
 inline std::unique_ptr<QTemporaryFile> stageIcon(const QString &path,const QImage &image) {
   auto file=std::make_unique<QTemporaryFile>(QFileInfo(path).dir().filePath(".icon-XXXXXX"));
   if(!file->open()||!file->setPermissions(QFile::ReadOwner|QFile::WriteOwner)||
@@ -322,9 +352,15 @@ struct Target {
   QPointer<QTreeWidget> tree;
   QPersistentModelIndex index;
   QVariant id;
+  bool valid() const {
+    return tree && tree->isVisible() && index.isValid() && index.model()==tree->model() &&
+        index.data(Qt::UserRole+1)==id && tree->visualRect(index).intersects(tree->viewport()->rect());
+  }
+  bool same(const Target &other) const {
+    return tree==other.tree && index==other.index && id==other.id;
+  }
   void show(const QImage &image) const {
-    if(!image.isNull() && tree && tree->isVisible() && index.isValid() && index.model()==tree->model() &&
-       index.data(Qt::UserRole+1)==id && tree->visualRect(index).intersects(tree->viewport()->rect()))
+    if(!image.isNull() && valid())
       tree->model()->setData(index,QIcon(QPixmap::fromImage(image)),Qt::DecorationRole);
   }
 };
@@ -337,6 +373,8 @@ struct Loader final: QObject {
     Phase phase=DiskQueued;
     unsigned rank=0;
     QString path;
+    CacheRead diskHit;
+    Entry fallback;
   };
   QCache<QString,Entry> memory{128};
   QHash<QString,Job> waiting;
@@ -344,6 +382,7 @@ struct Loader final: QObject {
   QThreadPool disk,network;
   int diskCount=0,networkCount=0;
   unsigned priority=0;
+  quint64 visibilityEpoch=0;
 #ifdef MYPASS_TEST_HARNESS
   std::function<void()> syntheticMiss;
 #endif
@@ -353,6 +392,7 @@ struct Loader final: QObject {
   }
   ~Loader() override {cancelAll();disk.waitForDone();network.waitForDone();}
   void cancelAll(){
+    ++visibilityEpoch;
     for(auto &job:waiting)job.cancel->store(true);
     // Scheduled workers—including cancelled ones—each return one
     // completion, preserving the physical admission counts. Do not clear
@@ -361,8 +401,9 @@ struct Loader final: QObject {
     visible.clear();
   }
   void clear(){cancelAll();memory.clear();}
-  void beginVisible(){visible.clear();}
+  void beginVisible(){++visibilityEpoch;visible.clear();}
   void endVisible(QTreeWidget *owner){
+    ++visibilityEpoch;
     for(auto it=waiting.begin();it!=waiting.end();){
       auto &targets=it->targets;
       targets.removeIf([&](const Target &target){
@@ -376,13 +417,30 @@ struct Loader final: QObject {
     visible.clear();
   }
   void pause(QTreeWidget *owner){beginVisible();endVisible(owner);}
+  bool ownsTarget(const QString &host,const Cancel &cancel,const Target &target) const {
+    const auto it=waiting.constFind(host);
+    if(cancel->load() || it==waiting.cend() || it->cancel!=cancel)return false;
+    for(const auto &owned:it->targets)if(owned.same(target))return target.valid();
+    return false;
+  }
+  void paintOwned(const QString &host,const Cancel &cancel,const QList<Target> &targets,const QImage &image){
+    // Qt model signals are synchronous and can retire this generation,
+    // including every other target in our copied snapshot.
+    for(const auto &target:targets)if(ownsTarget(host,cancel,target))target.show(image);
+  }
   void publish(const QString &host,const Cancel &cancel,const Entry &entry){
     auto it=waiting.find(host);
     if(cancel->load()||it==waiting.end()||it->cancel!=cancel)return;
-    memory.insert(host,new Entry(entry));
-    const auto targets=std::move(it->targets);
-    waiting.erase(it);
-    for(const auto &target:targets)target.show(entry.image);
+    auto current=entry;
+    const auto now=QDateTime::currentMSecsSinceEpoch();
+    if(!current.image.isNull() && current.validUntil<=now)current={QImage{},now+Retry,0};
+    memory.insert(host,new Entry(current));
+    const auto targets=it->targets;
+    paintOwned(host,cancel,targets,current.image);
+    // Never use the iterator across setData(): a nested viewport pass can
+    // erase it or insert a different generation.
+    it=waiting.find(host);
+    if(it!=waiting.end() && it->cancel==cancel)waiting.erase(it);
   }
   auto next(Phase phase){
     auto selected=waiting.end();
@@ -398,19 +456,32 @@ struct Loader final: QObject {
       it->phase=DiskActive;++diskCount;
       disk.start([this,host,cancel]{
         QString path;
-        Entry hit{};
+        CacheRead hit{};
         if(!cancel->load()){
           const auto root=cacheRoot();
           const auto hash=QCryptographicHash::hash(host.toLatin1(),QCryptographicHash::Sha256).toHex();
           path=root.isEmpty()?QString():root+"/"+QString::fromLatin1(hash);
-          if(!cancel->load())hit=cached(path);
+          if(!cancel->load())hit=readCache(path);
         }
         QMetaObject::invokeMethod(this,[this,host,cancel,path,hit]{
           --diskCount;
           auto it=waiting.find(host);
           if(!cancel->load() && it!=waiting.end() && it->cancel==cancel){
-            if(!hit.image.isNull())publish(host,cancel,hit);
-            else {it->phase=NetworkQueued;it->path=path;}
+            const auto now=QDateTime::currentMSecsSinceEpoch();
+            if(!hit.entry.image.isNull() && hit.entry.expiry>now)publish(host,cancel,hit.entry);
+            else {
+              // Complete the state transition before emitting model signals.
+              // Reentrant viewport passes can now retire this pending refresh
+              // before pump(), rather than leaving an invalid iterator.
+              it->diskHit=hit;it->phase=NetworkQueued;it->path=path;
+              if(!hit.entry.image.isNull() && hit.entry.validUntil>now &&
+                 (it->fallback.image.isNull() || hit.entry.validUntil>=it->fallback.validUntil)){
+                it->fallback=hit.entry;
+                memory.insert(host,new Entry(hit.entry));
+                const auto targets=it->targets;
+                paintOwned(host,cancel,targets,hit.entry.image);
+              }
+            }
           }
           pump();
         },Qt::QueuedConnection);
@@ -420,8 +491,9 @@ struct Loader final: QObject {
       auto it=next(NetworkQueued);
       if(it==waiting.end())break;
       const auto host=it.key(),path=it->path;const auto cancel=it->cancel;
+      const auto diskHit=it->diskHit;const auto fallback=it->fallback;
       it->phase=NetworkActive;++networkCount;
-      network.start([this,host,cancel,path]{
+      network.start([this,host,cancel,path,diskHit,fallback]{
         QImage image;
         if(!cancel->load()){
 #ifdef MYPASS_TEST_HARNESS
@@ -430,10 +502,24 @@ struct Loader final: QObject {
           image=fetch(host,cancel);
 #endif
         }
-        if(!cancel->load() && !image.isNull() && !path.isEmpty())store(path,image,cancel);
-        QMetaObject::invokeMethod(this,[this,host,cancel,image]{
+        const auto now=QDateTime::currentMSecsSinceEpoch();
+        Entry result;
+        if(image.isNull()){
+          result=fallback.validUntil>now?fallback:Entry{};
+          result.expiry=result.image.isNull()?now+Retry:qMin(now+Retry,result.validUntil);
+        }else{
+          result={image,now+Week,now+MaxAge};
+          if(!cancel->load() && !path.isEmpty()){
+            if(samePixels(diskHit.entry.image,image)){
+              // Do not encode, fsync, rename or overwrite another cache
+              // generation solely to advance freshness.
+              if(!refreshTimestamp(path,diskHit.stamp,cancel))result.expiry=now+Retry;
+            }else store(path,image,cancel);
+          }
+        }
+        QMetaObject::invokeMethod(this,[this,host,cancel,result]{
           --networkCount;
-          publish(host,cancel,{image,QDateTime::currentMSecsSinceEpoch()+(image.isNull()?Retry:Week)});
+          publish(host,cancel,result);
           pump();
         },Qt::QueuedConnection);
       });
@@ -441,8 +527,17 @@ struct Loader final: QObject {
   }
   void bind(const QString &host,const Target &target){
     visible.insert(host);
-    if(auto e=memory.object(host);e && e->expiry>QDateTime::currentMSecsSinceEpoch()){
-      target.show(e->image);return;
+    Entry fallback;
+    const auto now=QDateTime::currentMSecsSinceEpoch();
+    if(const auto e=memory.object(host)){
+      const auto entry=*e; // immutable snapshot, QCache may clear in setData()
+      const auto epoch=visibilityEpoch;
+      if(!entry.image.isNull() && entry.validUntil>now){
+        target.show(entry.image);
+        if(epoch!=visibilityEpoch || !target.valid())return;
+        fallback=entry;
+      }
+      if(entry.expiry>now && (entry.image.isNull() || entry.validUntil>now))return;
     }
     if(auto it=waiting.find(host);it!=waiting.end()){
       for(const auto &pending:std::as_const(it->targets))
@@ -452,7 +547,7 @@ struct Loader final: QObject {
     }
     if(waiting.size()>=Pending)return;
     const auto cancel=std::make_shared<Cancellation>();
-    waiting.insert(host,{cancel,{target},DiskQueued,++priority,{}});
+    waiting.insert(host,{cancel,{target},DiskQueued,++priority,{}, {},fallback});
     pump();
   }
 };
