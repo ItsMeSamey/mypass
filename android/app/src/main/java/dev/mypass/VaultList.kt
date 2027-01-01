@@ -6,11 +6,25 @@ import org.json.JSONArray
 internal class VaultPosition(private val first: Int, val top: Int, private val visible: List<String>) {
     fun resolve(count: Int, key: (Int) -> String?): Int {
         if (count == 0) return -1
-        for (id in visible) {
-            val index = (0 until count).firstOrNull { key(it) == id }
-            if (index != null) return index
+        val fallback = first.coerceIn(0, count - 1)
+        val anchor = visible.firstOrNull() ?: return fallback
+        for (i in 0 until count) if (key(i) == anchor) return i
+        if (visible.size == 1) return fallback
+
+        // Only index the remaining visible rows when the original anchor disappeared.
+        val priority = HashMap<String, Int>()
+        for (i in visible.lastIndex downTo 1) priority[visible[i]] = i
+        var best = visible.size
+        var position = fallback
+        for (i in 0 until count) {
+            val rank = priority[key(i)] ?: continue
+            if (rank == 1) return i
+            if (rank < best) {
+                best = rank
+                position = i
+            }
         }
-        return first.coerceIn(0, count - 1)
+        return position
     }
 }
 

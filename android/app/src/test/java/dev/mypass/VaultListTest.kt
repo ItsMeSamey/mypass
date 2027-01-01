@@ -10,6 +10,16 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class VaultListTest {
+    @Test fun restorePrefersEarlierVisibleKeysInAtMostTwoPasses() {
+        val saved = VaultPosition(5, 0, List(20) { "item$it" })
+        val rows = List(1000) { if (it == 900) "item18" else "item19" }
+        var calls = 0
+        assertEquals(900, saved.resolve(rows.size) { calls++; rows[it] })
+        assertTrue(calls <= 2 * rows.size)
+        assertEquals(0, saved.resolve(3) { "item19" })
+        assertEquals(5, saved.resolve(10) { null })
+    }
+
     @Test fun scrollAnchorSurvivesDeleteAndReload() {
         val saved = VaultPosition(7, -16, listOf("a", "b", "c"))
         fun restore(vararg keys: String) = saved.resolve(keys.size) { keys[it] }
