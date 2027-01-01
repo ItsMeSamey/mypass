@@ -22,6 +22,7 @@ pkgbase = itsmesamey.mypass
 	depends = libstdc++
 	depends = hicolor-icon-theme
 	depends = zint
+	depends = libpsl
 	depends = libmysync
 	depends = mysync-client-vault=1
 	options = !debug

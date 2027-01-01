@@ -6,7 +6,7 @@ pkgdesc='Local personal password manager with encrypted Rust vault and Qt deskto
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
 license=('MIT')
-depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'hicolor-icon-theme' 'zint' 'libmysync' 'mysync-client-vault=1')
+depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'hicolor-icon-theme' 'zint' 'libpsl' 'libmysync' 'mysync-client-vault=1')
 makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf' 'openssl')
 checkdepends=('systemd' 'openssh')
 _ui_pin=b70dfc474b8cca1abb09a919369a6d102a83270f
