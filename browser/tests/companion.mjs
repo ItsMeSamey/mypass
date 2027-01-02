@@ -23,6 +23,7 @@ test('one approved origin, no permanent tab access', () => {
   const host = JSON.parse(readFileSync('native/dev.itsmesamey.mypass.json'))
   const id = createHash('sha256').update(Buffer.from(manifest.key,'base64')).digest('hex')
     .slice(0,32).replace(/./g,c=>String.fromCharCode(97+parseInt(c,16)))
+  assert.equal(manifest.version,'0.1.0')
   assert.deepEqual(manifest.permissions,['nativeMessaging','activeTab','scripting','favicon'])
   for(const prop of ['host_permissions','content_scripts','optional_permissions','externally_connectable'])
     assert.equal(manifest[prop],undefined)
