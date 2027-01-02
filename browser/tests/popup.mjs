@@ -24,6 +24,7 @@ function setup() {
   Object.defineProperty(navigator, 'userActivation', {value:{isActive:true}, configurable:true})
   globalThis.chrome = {
     extension:{getViews:()=>[window]},
+    scripting:{executeScript:async ({args})=>args.length===4 ? new Promise(()=>{}) : [{frameId:0,documentId:'same',result:true}]},
     runtime:{sendNativeMessage:async()=>true}
   }
   return get
@@ -38,12 +39,12 @@ test('new launch replaces the previous checkmark and gets its full display time'
   assert.equal(open.ariaLabel, 'Launch requested')
   t.mock.timers.tick(1000)
   const next = open.onclick({isTrusted:true})
-  assert.equal(open.ariaLabel, null)
+  assert.equal(open.ariaLabel, 'Open vault')
   await next
   t.mock.timers.tick(500)
   assert.equal(open.ariaLabel, 'Launch requested')
   t.mock.timers.tick(1000)
-  assert.equal(open.ariaLabel, null)
+  assert.equal(open.ariaLabel, 'Open vault')
 })
 
 test('host permission is serialized and failed registration releases the grant', async () => {
@@ -200,6 +201,7 @@ test('late launch and copy errors cannot overwrite a newer fill prompt', async (
   chrome.runtime.sendNativeMessage = () => launch.promise
   chrome.runtime.sendMessage = () => fill.promise
   await import('../companion/popup.mjs?overlap')
+  await new Promise(setImmediate)
   const tap = id => get(id).onclick({isTrusted:true})
   const pending = [tap('open'), tap('copy')]
   const approval = tap('fill')
@@ -366,4 +368,66 @@ test('the popup uses only the local origin icon and rejects late or foreign artw
   images[1].onload()
   assert.equal(icon.rendered,images[1])
   assert.equal(get('site').textContent,'www.example.org')
+})
+
+
+test('icon-only actions retain accessible names and collapsed preferences are inert', async t => {
+  t.mock.timers.enable({apis:['setTimeout']})
+  const get = setup()
+  const panel = get('preferences'), generator = get('generatorPanel')
+  panel.hidden = panel.inert = generator.hidden = generator.inert = true
+  await import('../companion/popup.mjs?compact-accessible')
+  assert.equal(get('copy').ariaLabel, 'Copy password')
+  get('generatorToggle').onclick()
+  assert.equal(generator.hidden, false)
+  assert.equal(generator.inert, false)
+  assert.equal(get('generatorToggle').getAttribute('aria-expanded'),'true')
+  get('options').onclick()
+  assert.equal(panel.hidden, false)
+  assert.equal(panel.inert, false)
+  assert.equal(get('options').getAttribute('aria-expanded'), 'true')
+  get('options').onclick()
+  assert.equal(panel.hidden, true)
+  assert.equal(panel.inert, true)
+  assert.equal(get('options').getAttribute('aria-expanded'), 'false')
+  Object.defineProperty(navigator, 'clipboard', {configurable:true,value:{writeText:async()=>{}}})
+  await get('copy').onclick({isTrusted:true})
+  assert.equal(get('copy').ariaLabel, 'Copied')
+  t.mock.timers.tick(1500)
+  assert.equal(get('copy').ariaLabel, 'Copy password')
+  get('show').onclick()
+  assert.equal(get('password').type, 'text')
+  get('generatorToggle').onclick()
+  assert.equal(generator.hidden, true)
+  assert.equal(generator.inert, true)
+  assert.equal(get('password').type, 'password')
+  assert.equal(get('generatorToggle').getAttribute('aria-expanded'),'false')
+})
+
+
+test('automatic popup detection follows real document eligibility and invalidates old controls',async()=>{
+  const get=setup(), first=Promise.withResolvers(), second=Promise.withResolvers(), third=Promise.withResolvers()
+  const tab={id:1,windowId:2,url:'https://login.example.test/signin',status:'complete'}
+  let activated, probes=0, sent=[]
+  chrome.tabs={query:async()=>[tab],onActivated:{addListener:f=>{activated=f}}}
+  chrome.scripting={executeScript:async ({target,world,args})=>{
+    assert.equal(world,'ISOLATED');assert.equal(args[0],tab.url);assert.equal(args[1],null)
+    if (++probes===1) {assert.deepEqual(target,{tabId:1,frameIds:[0]});return [{frameId:0,documentId:'one',result:false}]}
+    assert.deepEqual(target,{tabId:1,documentIds:['one']});assert.equal(args[2],null)
+    if(probes===2){assert.equal(args[3],false);return first.promise}
+    if(probes===3){assert.equal(args[3],true);return second.promise}
+    assert.equal(args[3],false);return third.promise
+  }}
+  chrome.runtime.sendMessage=async x=>{sent.push(x);return true}
+  await import('../companion/popup.mjs?automatic-dynamic')
+  await new Promise(setImmediate)
+  assert.equal(get('fill').hidden,true);assert.equal(get('siteStatus').textContent,'No sign-in fields detected');assert.equal(get('siteStatus').hidden,false);assert.equal(sent.length,0)
+  first.resolve([{frameId:0,documentId:'one',result:true}]);await new Promise(setImmediate)
+  assert.equal(get('fill').hidden,false);assert.equal(get('siteStatus').hidden,true)
+  const old=get('fill').onclick;await old({isTrusted:true})
+  assert.deepEqual(sent,[{action:'fill',origin:'https://login.example.test',tabId:1,windowId:2,documentId:'one',documentUrl:tab.url}])
+  second.resolve([{frameId:0,documentId:'one',result:false}]);await new Promise(setImmediate)
+  assert.equal(get('fill').hidden,true);await old({isTrusted:true});assert.equal(sent.length,1)
+  activated({tabId:2});third.resolve([{frameId:0,documentId:'one',result:true}]);await new Promise(setImmediate)
+  assert.equal(get('fill').hidden,true);assert.equal(sent.length,1)
 })

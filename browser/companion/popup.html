@@ -8,54 +8,60 @@
 </head>
 <body>
 <header>
-  <svg class="brand" viewBox="0 0 32 32" aria-hidden="true">
-    <rect x="2" y="2" width="28" height="28" rx="6" fill="currentColor"/>
-    <path d="M8 2v28M26 10h4M26 22h4"/>
-    <circle cx="18" cy="14" r="4"/><path d="M18 16v6"/>
-  </svg>MyPass
-  <button id="open" title="Open desktop MyPass">Open vault
-    <svg viewBox="0 0 24 24"><path d="M13 4h7v7M20 4 10 14M9 5H4v15h15v-5"/></svg>
+  <img class="brand" src="mypass-32.png" alt=""><span>MyPass</span>
+  <button id="open" class="icon" title="Open desktop MyPass" aria-label="Open vault">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 4h7v7M20 4 10 14M9 5H4v15h15v-5"/></svg>
   </button>
 </header>
 <main>
   <button id="fill" hidden><span id="siteIcon" aria-hidden="true"></span><span id="site"></span><strong>Fill login</strong></button>
-  <button id="passkeys" aria-pressed="false" disabled aria-busy="true"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="7" r="3.5"/><path d="M2 20v-2c0-5 8-6 11-3M18 14v7l2-2-2-2"/><circle cx="18" cy="11" r="3"/></svg>Passkeys<span id="passkeyState">…</span></button>
+  <p id="siteStatus" role="status" aria-live="polite" hidden></p>
   <div class="generator">
-  <h1>Password generator</h1>
-  <section class="secret">
-    <input id="password" dir="ltr" aria-label="Generated password" type="password" readonly autocomplete="off" spellcheck="false">
-    <button id="show" aria-label="Show password" title="Show password">
-      <svg viewBox="0 0 24 24"><path d="M2 12Q12-5 22 12Q12 29 2 12Z"/><circle cx="12" cy="12" r="3"/><path id="slash" d="M3 3l18 18"/></svg>
+    <button id="generatorToggle" aria-controls="generatorPanel" aria-expanded="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="10" r="5"/><path d="M12 13l8 8m-4-4 3-3m-1 5 2-2"/></svg>
+      <span>Password generator</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
     </button>
-    <button id="again" title="New password" aria-label="New password">
-      <svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0 0 5M15 10h5V5"/></svg>
-    </button>
-  </section>
-  <div class="actions">
-  <button id="options" aria-controls="preferences" aria-expanded="false" title="Password options">
-    <svg viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
-    <span id="lengthLabel">24 characters</span>
-  </button>
-  <button id="copy" title="Copy password">
-    <svg viewBox="0 0 24 24"><path d="M9 8h11v13H9zM5 16H4V3h11v1"/></svg>Copy
-  </button>
+    <div id="generatorPanel" hidden inert>
+    <div class="generator-content">
+    <div class="generator-heading">
+      <button id="options" class="icon" aria-controls="preferences" aria-expanded="false" aria-label="Password options" title="Password options">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
+      </button>
+      <span id="lengthLabel" aria-live="polite">24 characters</span>
+    </div>
+    <section class="secret" aria-label="Generated password actions">
+      <input id="password" dir="ltr" aria-label="Generated password" type="password" readonly autocomplete="off" spellcheck="false">
+      <button id="show" class="icon" aria-label="Show password" title="Show password">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12Q12-5 22 12Q12 29 2 12Z"/><circle cx="12" cy="12" r="3"/><path id="slash" d="M3 3l18 18"/></svg>
+      </button>
+      <button id="again" class="icon" title="New password" aria-label="New password">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0 0 5M15 10h5V5"/></svg>
+      </button>
+      <button id="copy" class="icon" title="Copy password" aria-label="Copy password">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 8h11v13H9zM5 16H4V3h11v1"/></svg>
+      </button>
+    </section>
+    <div id="preferences" hidden inert>
+      <div class="preferences-content">
+        <section class="length">
+          <label for="size">Length</label>
+          <input id="size" type="range" min="12" max="64" value="24">
+          <output for="size" id="count">24</output>
+        </section>
+        <fieldset>
+          <legend>Characters</legend>
+          <label><input type="checkbox" checked>Lowercase</label>
+          <label><input type="checkbox" checked>Uppercase</label>
+          <label><input type="checkbox" checked>Numbers</label>
+          <label><input type="checkbox" checked>Symbols</label>
+        </fieldset>
+        <label class="avoid" title="Exclude 0, O, 1, I and l"><input type="checkbox" id="simple">Avoid similar characters</label>
+      </div>
+    </div>
+    </div>
+    </div>
   </div>
-  <div id="preferences" hidden>
-  <section class="length">
-    <label for="size">Length</label>
-    <input id="size" type="range" min="12" max="64" value="24">
-    <output for="size" id="count">24</output>
-  </section>
-  <fieldset>
-    <legend>Characters</legend>
-    <label><input type="checkbox" checked>Lowercase</label>
-    <label><input type="checkbox" checked>Uppercase</label>
-    <label><input type="checkbox" checked>Numbers</label>
-    <label><input type="checkbox" checked>Symbols</label>
-  </fieldset>
-  <label class="avoid" title="Exclude 0, O, 1, I and l"><input type="checkbox" id="simple">Avoid similar characters</label>
-  </div>
-  </div>
+  <button id="passkeys" disabled aria-busy="true"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="7" r="3.5"/><path d="M2 20v-2c0-5 8-6 11-3M18 14v7l2-2-2-2"/><circle cx="18" cy="11" r="3"/></svg><span>Passkeys</span><span id="passkeyState">…</span></button>
 </main>
 <footer role="status" aria-live="polite"></footer>
 </body>

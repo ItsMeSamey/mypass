@@ -16,4 +16,4 @@ stage:
 	  install -Dm644 native/dev.itsmesamey.mypass.json "$(DESTDIR)/etc/$$browser/native-messaging-hosts/dev.itsmesamey.mypass.json" || exit; \
 	done
 	install -d "$(DESTDIR)/usr/share/mypass/companion"
-	install -m644 companion/*.mjs companion/*.js companion/popup.html companion/popup.css companion/manifest.json companion/mypass.png "$(DESTDIR)/usr/share/mypass/companion"
+	install -m644 companion/*.mjs companion/*.js companion/popup.html companion/popup.css companion/manifest.json companion/mypass-16.png companion/mypass-32.png companion/mypass-48.png companion/mypass-128.png "$(DESTDIR)/usr/share/mypass/companion"

@@ -13,10 +13,11 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "MyPass"
+    "default_title": "MyPass",
+    "default_icon": {"16": "mypass-16.png", "32": "mypass-32.png"}
   },
   "icons": {
-    "128": "mypass.png"
+    "16": "mypass-16.png", "32": "mypass-32.png", "48": "mypass-48.png", "128": "mypass-128.png"
   },
   "incognito": "not_allowed",
   "content_security_policy": {

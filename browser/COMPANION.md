@@ -38,12 +38,16 @@ make -f Companion.mk check HOST=/path/to/mypass
 make -f Companion.mk stage DESTDIR="$PWD/build/package"
 ```
 
-Optional synthetic browser test with Playwright and Chromium, without installing an extension or accessing websites.
+Optional synthetic browser tests without installing an extension or accessing websites. Run the C++ layout fixture only in a private network/mount namespace with a fresh `HOME`, isolated temporary output and browser profile; never point it at an existing browser profile. The fixture uses actual Chromium/Brave DOM and a simulated extension API, not the native actor.
 
 ```sh
 python3 tests/companion_forms.py
-python3 tests/popup_layout.py
+c++ -std=c++17 -O2 -fPIC tests/popup_layout.cpp $(pkg-config --cflags --libs Qt6Core) -o popup-layout-test
+# Inside an isolated namespace, with fresh empty output/profile directories:
+./popup-layout-test /opt/brave-bin/brave "$PWD/companion" "$PRIVATE_OUTPUT" "$PRIVATE_PROFILE"
 ```
+
+The C++ baseline covers comfortable light/narrow dark layout, contextual login detection, trusted keyboard Fill and disclosure, real DOM mutation, unsafe forms and explicit synthetic fill without submission. Separate follow-up visual cases remain: enabled passkey state, favicon size and unrelated-origin fallback, generator length 64 and regeneration re-hides the secret, long-domain overflow and tab-loading transition. These are not part of the baseline result. Native bridge and optional permission UI require separate real tests.
 
 To test two accounts on the same site, install Python Playwright, cryptography and Chromium at `/usr/bin/chromium`. The test registers both passkeys, locks and reopens the Rust vault after each registration, and verifies six signatures in a temporary browser profile. It checks both discoverable and explicitly requested credentials, including the selected user handle. It simulates the extension transport and the approval screen.
 

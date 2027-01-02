@@ -24,6 +24,14 @@ test('one approved origin, no permanent tab access', () => {
   const id = createHash('sha256').update(Buffer.from(manifest.key,'base64')).digest('hex')
     .slice(0,32).replace(/./g,c=>String.fromCharCode(97+parseInt(c,16)))
   assert.equal(manifest.version,'0.1.0')
+  assert.deepEqual(manifest.action.default_icon,{'16':'mypass-16.png','32':'mypass-32.png'})
+  assert.deepEqual(manifest.icons,{'16':'mypass-16.png','32':'mypass-32.png','48':'mypass-48.png','128':'mypass-128.png'})
+  for (const [size,path] of Object.entries(manifest.icons)) {
+    const png=readFileSync('companion/'+path)
+    assert.equal(png.subarray(0,8).toString('hex'),'89504e470d0a1a0a')
+    assert.equal(png.readUInt32BE(16),Number(size))
+    assert.equal(png.readUInt32BE(20),Number(size))
+  }
   assert.deepEqual(manifest.permissions,['nativeMessaging','activeTab','scripting','favicon'])
   for(const prop of ['host_permissions','content_scripts','optional_permissions','externally_connectable'])
     assert.equal(manifest[prop],undefined)
@@ -33,7 +41,7 @@ test('one approved origin, no permanent tab access', () => {
 
 import {fill,site} from '../companion/fill.mjs'
 const origin = 'https://login.example.test'
-const target = {origin,tabId:6,windowId:1}
+const target = {origin,tabId:6,windowId:1,documentId:'same',documentUrl:origin+'/signin'}
 function fixture(change = () => {}) {
   const tab = {url:origin+'/signin',active:true,windowId:1,status:'complete'}
   let receive
@@ -248,4 +256,17 @@ test('native send failure retires its approval deadline and disconnects once',as
   assert.equal(schedule.mock.callCount(),1)
   assert.equal(clear.mock.callCount(),1)
   assert.equal(clear.mock.calls[0].arguments[0],deadline)
+})
+
+
+test('popup detected document and full URL fence native approval before any disclosure',async()=>{
+  for (const changed of [{documentId:''},{documentId:'old-document'},{documentUrl:origin+'/other'}]) {
+    const f=fixture()
+    assert.equal(await fill(f.api,{...target,...changed}),false)
+    assert.equal(f.messages.length,0)
+  }
+  const f=fixture()
+  f.api.scripting.executeScript=async()=>[{frameId:1,documentId:target.documentId,result:true}]
+  assert.equal(await fill(f.api,target),false)
+  assert.equal(f.messages.length,0)
 })

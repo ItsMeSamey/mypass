@@ -1,6 +1,6 @@
 import {launchDesktop} from './launch.mjs'
 import {generate} from './generate.mjs'
-import {site} from './fill.mjs'
+import {site,login} from './fill.mjs'
 
 const el = id => document.getElementById(id)
 const notice = document.querySelector('footer')
@@ -25,11 +25,12 @@ function reveal(on) {
   el('show').ariaLabel = el('show').title = on ? 'Hide password' : 'Show password'
 }
 const feedback = new WeakMap()
+const feedbackLabels = new Map([[el('open'), 'Open vault'], [el('copy'), 'Copy password']])
 function clearFeedback(button) {
   clearTimeout(feedback.get(button))
   feedback.delete(button)
   button.classList.remove('done')
-  button.removeAttribute('aria-label')
+  button.ariaLabel = feedbackLabels.get(button)
 }
 function confirmAction(button, label) {
   clearFeedback(button)
@@ -56,9 +57,17 @@ document.querySelector('main').oninput = event => {
 }
 el('show').onclick = () => reveal(password.type === 'password')
 el('again').onclick = reset
+el('generatorToggle').onclick = () => {
+  const panel = el('generatorPanel')
+  panel.hidden = !panel.hidden
+  panel.inert = panel.hidden
+  el('generatorToggle').setAttribute('aria-expanded', String(!panel.hidden))
+  if (panel.hidden) reveal(false)
+}
 el('options').onclick = () => {
   const panel = el('preferences')
   panel.hidden = !panel.hidden
+  panel.inert = panel.hidden
   el('options').setAttribute('aria-expanded', String(!panel.hidden))
 }
 el('copy').onclick = async event => {
@@ -90,7 +99,8 @@ el('open').onclick = async event => {
   }
 }
 window.addEventListener('blur', () => reveal(false))
-window.addEventListener('pagehide', () => { ++copyRevision; ++noticeRevision; password.value = '' })
+let popupAlive = true
+window.addEventListener('pagehide', () => { popupAlive = false; ++fillRevision; ++copyRevision; ++noticeRevision; password.value = '' })
 reset()
 
 
@@ -117,15 +127,20 @@ function showSiteIcon(origin, icon) {
   }
   image.src = url.href
 }
+function hideFill() {
+  el('fill').hidden = true
+  el('fill').onclick = null
+  el('siteStatus').hidden = true
+}
 async function prepareFill() {
   ++iconRevision
   const revision = ++fillRevision
   if (fillNotice === noticeRevision) beginNotice()
   const button = el('fill')
-  button.hidden = true
-  button.onclick = null
+  hideFill()
+  const current = () => popupAlive && revision === fillRevision
   const [tab] = await chrome.tabs.query({currentWindow:true,active:true})
-  if (revision !== fillRevision || !Number.isInteger(tab?.id) || tab.id < 0) return
+  if (!current() || !Number.isInteger(tab?.id) || tab.id < 0) return
   if (originalTab === undefined) {
     originalTab = tab.id
     if (updatedDuringOpen) return prepareFill()
@@ -133,25 +148,61 @@ async function prepareFill() {
   const origin = site(tab.url)
   if (tab.id !== originalTab || !origin || tab.incognito || tab.discarded ||
       tab.pendingUrl || tab.status !== 'complete') return
-  el('site').textContent = origin.slice(8)
-  showSiteIcon(origin,tab.favIconUrl)
-  button.hidden = false
-  button.onclick = async event => {
-    if (revision !== fillRevision || button.disabled || !event.isTrusted || !document.hasFocus() || !navigator.userActivation.isActive ||
-        !chrome.extension.getViews({type:'popup'}).includes(window)) return
-    button.disabled = true
-    button.ariaBusy = 'true'
-    const report = beginNotice('Confirm in MyPass.')
-    fillNotice = noticeRevision
-    try {
-      const ok = await chrome.runtime.sendMessage({action:'fill',origin,tabId:tab.id,windowId:tab.windowId})
-      report(ok === true ? 'Login filled.' : 'Check the login form and approve in MyPass.')
-    } catch {
-      report('Could not reach MyPass.')
-    } finally {
-      button.ariaBusy = 'false'
-      button.disabled = false
+  let eligible = null, documentId
+  try {
+    const [probe] = await chrome.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},
+      world:'ISOLATED',func:login,args:[tab.url,null]})
+    if (!current() || probe?.frameId !== 0 || typeof probe.documentId !== 'string' || !probe.documentId ||
+        typeof probe.result !== 'boolean') return
+    documentId = probe.documentId
+    const render = value => {
+      if (!current() || eligible === value) return
+      eligible = value
+      if (!value) {
+        ++iconRevision
+        button.hidden = true
+        button.onclick = null
+        el('siteStatus').textContent = 'No sign-in fields detected'
+        el('siteStatus').hidden = false
+        return
+      }
+      el('siteStatus').hidden = true
+      el('site').textContent = origin.slice(8)
+      showSiteIcon(origin,tab.favIconUrl)
+      button.hidden = false
+      button.onclick = async event => {
+        if (!current() || !eligible || button.disabled || !event.isTrusted || !document.hasFocus() || !navigator.userActivation.isActive ||
+            !chrome.extension.getViews({type:'popup'}).includes(window)) return
+        button.disabled = true
+        button.ariaBusy = 'true'
+        const report = beginNotice('Confirm in MyPass.')
+        fillNotice = noticeRevision
+        try {
+          const ok = await chrome.runtime.sendMessage({action:'fill',origin,tabId:tab.id,windowId:tab.windowId,documentId,documentUrl:tab.url})
+          report(ok === true ? 'Login filled.' : 'Check the login form and approve in MyPass.')
+        } catch {
+          report('Could not reach MyPass.')
+        } finally {
+          button.ariaBusy = 'false'
+          button.disabled = false
+        }
+      }
     }
+    render(probe.result)
+    // Every watch is event-driven, at most 1.5 seconds and exact-document
+    // scoped. Closing the popup or changing tab retires the owner; the last
+    // in-page watch has its own cleanup deadline even if the popup is gone.
+    while (current()) {
+      const [watched] = await chrome.scripting.executeScript({target:{tabId:tab.id,documentIds:[documentId]},
+        world:'ISOLATED',func:login,args:[tab.url,null,null,eligible]})
+      if (!current()) return
+      if (watched?.frameId !== 0 || watched.documentId !== documentId || typeof watched.result !== 'boolean') {
+        ++iconRevision; hideFill(); return
+      }
+      render(watched.result)
+    }
+  } catch {
+    if (current()) { ++iconRevision; hideFill() }
   }
 }
 // A popup opened during navigation otherwise loses Fill until it is reopened.
@@ -166,6 +217,13 @@ chrome.tabs?.onUpdated?.addListener((id, change) => {
     return
   }
   if (id === originalTab) prepareFill().catch(() => {})
+})
+chrome.tabs?.onActivated?.addListener(({tabId}) => {
+  if (originalTab !== undefined && tabId !== originalTab) {
+    ++fillRevision; ++iconRevision
+    if (fillNotice === noticeRevision) beginNotice()
+    hideFill()
+  }
 })
 prepareFill().catch(() => {})
 

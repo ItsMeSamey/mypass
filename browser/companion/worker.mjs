@@ -4,7 +4,8 @@ import {fill} from './fill.mjs'
 let busy = false
 chrome.runtime.onMessage.addListener((message,sender,reply) => {
   if (busy || sender.id !== chrome.runtime.id || sender.tab ||
-      sender.url !== chrome.runtime.getURL('popup.html') || message?.action !== 'fill') return false
+      sender.url !== chrome.runtime.getURL('popup.html') || message?.action !== 'fill' ||
+      typeof message.documentId !== 'string' || !message.documentId || typeof message.documentUrl !== 'string') return false
   busy = true
   fill(chrome,message).then(reply, () => reply(false)).finally(() => { busy = false })
   return true
