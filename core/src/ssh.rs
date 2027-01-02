@@ -98,7 +98,7 @@ mod tests {
     // Genuine independent test keys with existing system OpenSSL + ssh-key
     // serializer. No external ssh-keygen executable dependency, no
     // production crypto changes or static fixture private keys.
-    fn generated(_dir: &Path, kind: &str) -> PortableSshKey {
+    fn generated(dir: &Path, kind: &str) -> PortableSshKey {
         use ssh_key::{private::{Ed25519Keypair,Ed25519PrivateKey,RsaKeypair,RsaPrivateKey},
             public::{Ed25519PublicKey,RsaPublicKey},LineEnding};
         let data=match kind{
@@ -117,8 +117,12 @@ mod tests {
             _=>panic!("unknown synthetic SSH key kind"),
         };
         let key=PrivateKey::new(data,"fixture").unwrap();
+        let public_key=key.public_key().to_openssh().unwrap();
+        // The genuine OpenSSH linked fixture needs the corresponding public
+        // files for list comparison and ssh-add -T. Never write private keys.
+        fs::write(dir.join(format!("{kind}.pub")),format!("{public_key}\n")).unwrap();
         PortableSshKey{private_key:key.to_openssh(LineEnding::LF).unwrap().to_string(),
-            public_key:key.public_key().to_openssh().unwrap(),key_fingerprint:"synthetic".into()}
+            public_key,key_fingerprint:"synthetic".into()}
     }
 
     #[test]

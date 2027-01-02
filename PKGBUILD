@@ -21,13 +21,51 @@ _mypass_approved(){
         { echo 'MyPass desktop release is not approved' >&2; return 1; }
 }
 
+# Generate a complete fresh tree from the current resolved graph. Warm builds
+# reuse an identical owned tree only after exact contents and modes agree;
+# never delete or replace an unexpected existing notice directory.
+_mypass_collect_notices() (
+    set -o pipefail
+    local destination="$srcdir/mypass-notices" stage stamp owner previous generated unsafe foreign
+    [[ -d "$srcdir" && ! -L "$srcdir" && -O "$srcdir" ]] || return 1
+    stage=$(mktemp -d "$srcdir/.mypass-notices.XXXXXXXX") || return 1
+    stamp=$(stat -c '%d:%i:%u' "$stage") || return 1
+    trap 'if [[ -d "$stage" && ! -L "$stage" && $(stat -c "%d:%i:%u" "$stage") == "$stamp" ]]; then rm -rf --one-file-system -- "$stage"; fi' EXIT
+    python3 -I -B packaging/rust-notices.py "$srcdir/mypass-metadata.json" "${CARGO_HOME:-$HOME/.cargo}" "$(rustc --print sysroot)" "$stage/tree" || return 1
+    owner=$(id -u) || return 1
+    if [[ -e "$destination" || -L "$destination" ]]; then
+        [[ -d "$destination" && ! -L "$destination" && -O "$destination" ]] || return 1
+        previous=$(stat -c '%d:%i:%u' "$destination") || return 1
+        local device=${previous%%:*}
+        # No symlinks, special files, unexpected owners or other mounted
+        # devices in a tree eligible for verified reuse.
+        unsafe=$(find -P "$destination" -xdev \( ! -uid "$owner" -o \( ! -type d -a ! -type f \) \) -print -quit) || return 1
+        [[ -z "$unsafe" ]] || return 1
+        foreign=$(find -P "$destination" -xdev -printf '%D\n' | awk -v dev="$device" '$0 != dev {print; exit}') || return 1
+        [[ -z "$foreign" ]] || return 1
+        find -P "$destination" -xdev -printf '%P\t%y\t%m\t%U\t%G\0' | LC_ALL=C sort -z >"$stage/prior.inventory" || return 1
+        find -P "$stage/tree" -xdev -printf '%P\t%y\t%m\t%U\t%G\0' | LC_ALL=C sort -z >"$stage/current.inventory" || return 1
+        if ! cmp -s "$stage/prior.inventory" "$stage/current.inventory" ||
+           ! diff -qr --no-dereference -- "$destination" "$stage/tree" >/dev/null; then
+            echo 'Existing MyPass notice tree differs; retain it and use a fresh package build directory.' >&2
+            return 1
+        fi
+        [[ $(stat -c '%d:%i:%u' "$destination") == "$previous" ]] || return 1
+    else
+        generated=$(stat -c '%d:%i:%u' "$stage/tree") || return 1
+        mv -T -n -- "$stage/tree" "$destination" || return 1
+        [[ ! -e "$stage/tree" && ! -L "$destination" &&
+           $(stat -c '%d:%i:%u' "$destination") == "$generated" ]] || return 1
+    fi
+)
+
 build(){
     _mypass_approved || return 1
     cd "$startdir" || return 1
     export CARGO_TARGET_DIR="$srcdir/target" CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
     export MAKEFLAGS=-j1
     # Resolve the exact locked public graph once, before any compilation.
-    cargo metadata --manifest-path core/Cargo.toml --locked --offline --filter-platform x86_64-unknown-linux-gnu --format-version=1 >"$srcdir/mypass-metadata.json" || return 1
+    cargo metadata --features mysync-api --manifest-path core/Cargo.toml --locked --offline --filter-platform x86_64-unknown-linux-gnu --format-version=1 >"$srcdir/mypass-metadata.json" || return 1
     cargo rustc --features mysync-api --manifest-path core/Cargo.toml --release --lib --crate-type staticlib --locked --offline || return 1
     local lib="$CARGO_TARGET_DIR/release/libmypass_core.a" digest
     digest=$(sha256sum "$lib"|cut -d ' ' -f1) || return 1
@@ -41,12 +79,25 @@ build(){
       -DMYPASS_MYSYNC_API=ON -DBUILD_TESTING=ON -DMYPASS_PEER_APPROVED=ON -DMYPASS_QT_SYNTHETIC_ONLY=OFF || return 1
     cmake --build "$srcdir/qt" --parallel 1 || return 1
     # Collect licenses from the actual locked normal/build dependency graph.
-    python3 -I -B packaging/rust-notices.py "$srcdir/mypass-metadata.json" "${CARGO_HOME:-$HOME/.cargo}" "$(rustc --print sysroot)" "$srcdir/mypass-notices" || return 1
+    _mypass_collect_notices || return 1
 }
 
 check(){
     _mypass_approved || return 1
     local fixture registry_fixture
+    local cargo_bin rustup_bin active_toolchain
+    cargo_bin=$(command -v cargo) || return 1
+    rustup_bin=$(command -v rustup || :)
+    # Arch's rustup proxies are hardlinks. Preserve the exact already-active
+    # toolchain before replacing HOME for tests; a direct system cargo needs
+    # no rustup environment and no global toolchain setting changes.
+    if [[ -n "$rustup_bin" && "$cargo_bin" -ef "$rustup_bin" ]]; then
+        export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+        active_toolchain=$("$rustup_bin" show active-toolchain) || return 1
+        active_toolchain=${active_toolchain%% *}
+        [[ -n "$active_toolchain" ]] || return 1
+        export RUSTUP_TOOLCHAIN="$active_toolchain"
+    fi
     # Preserve the already-authorized offline dependency cache when HOME becomes synthetic.
     export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
     export CARGO_TARGET_DIR="$srcdir/target" CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
