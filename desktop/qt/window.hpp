@@ -103,6 +103,28 @@ inline QString loginLabel(const QString &host,const QString &user) {
 inline QString loginDisplay(const QString &origin,const QString &user) {
   return loginLabel(loginHosts(origin).value(0),user);
 }
+// The normal Qt view may advance the cursor on Space when focus has created
+// a current row but no selection. Credential approval must select that exact
+// focused row, not silently choose a different credential.
+class LoginChoiceList final : public QListWidget {
+ protected:
+  void keyPressEvent(QKeyEvent *event) override {
+    if(event->key()==Qt::Key_Space&&event->modifiers()==Qt::NoModifier){
+      if(auto *item=currentItem())setCurrentItem(item,QItemSelectionModel::ClearAndSelect);
+      event->accept();return;
+    }
+    QListWidget::keyPressEvent(event);
+  }
+  void keyReleaseEvent(QKeyEvent *event) override {
+    if(event->key()==Qt::Key_Space&&event->modifiers()==Qt::NoModifier){event->accept();return;}
+    QListWidget::keyReleaseEvent(event);
+  }
+};
+// Focus may establish a current row without the user selecting it.
+inline QListWidgetItem *selectedLoginChoice(QListWidget &choices) {
+  auto *item=choices.currentItem();
+  return item&&item->isSelected()?item:nullptr;
+}
 inline std::u16string foldSearch(const QString &text) { return text.toUpper().toLower().toStdU16String(); }
 inline QByteArray note(const QString &title, const QString &body) {
   return QJsonDocument(
@@ -1746,7 +1768,7 @@ class Window final : public QWidget {
     dialog.setObjectName(create?"portablePasskeyCreate":"portablePasskeyChooser");
     QVBoxLayout layout(&dialog);
     auto origin=new QLabel(passkeyRequest->origin,&dialog);origin->setTextFormat(Qt::PlainText);layout.addWidget(origin);
-    QListWidget choices;smallthingz::compact(choices);
+    LoginChoiceList choices;smallthingz::compact(choices);
     if(create){
       auto target=new QLabel("Save a passkey in MyPass for "+passkeyRequest->rpId,&dialog);
       target->setTextFormat(Qt::PlainText);target->setWordWrap(true);layout.addWidget(target);
@@ -1768,7 +1790,7 @@ class Window final : public QWidget {
       option->setData(Qt::UserRole+1,*credential);
     }
     if(!valid){passkeyDialog.clear();setVaultEditor(nullptr);finishPasskey(nullptr);return;}
-    if(choices.count()==1)choices.setCurrentRow(0);
+    if(choices.count()==1)choices.setCurrentRow(0,QItemSelectionModel::ClearAndSelect);
     SecretLineEdit verify{QString()};verify.setEchoMode(QLineEdit::Password);
     verify.setPlaceholderText("MyPass password");verify.setAccessibleName("Verify MyPass password");
     layout.addWidget(&verify);
@@ -1777,8 +1799,9 @@ class Window final : public QWidget {
     auto browser=buttons.addButton("Use browser",QDialogButtonBox::ActionRole);
     bool browserFallback=false;connect(browser,&QPushButton::clicked,&dialog,[&]{browserFallback=true;dialog.reject();});
     layout.addWidget(&buttons);
-    auto enabled=[&]{buttons.button(QDialogButtonBox::Ok)->setEnabled(choices.currentItem()&&!verify.text().isEmpty());};
-    connect(&choices,&QListWidget::currentItemChanged,&dialog,[&](QListWidgetItem*,QListWidgetItem*){enabled();});
+    auto enabled=[&]{buttons.button(QDialogButtonBox::Ok)->setEnabled(selectedLoginChoice(choices)&&!verify.text().isEmpty());};
+    connect(&choices,&QListWidget::currentItemChanged,&dialog,[&](QListWidgetItem*,QListWidgetItem*){verify.clear();enabled();});
+    connect(&choices,&QListWidget::itemSelectionChanged,&dialog,[&]{verify.clear();enabled();});
     connect(&verify,&QLineEdit::textChanged,&dialog,[&](const QString&){enabled();});
     connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
     connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
@@ -1788,7 +1811,7 @@ class Window final : public QWidget {
     enabled();dialog.resize(380,280);
     const bool accepted=dialog.exec()==QDialog::Accepted;
     Buffer localPassword;auto text=verify.text();verify.clear();if(accepted)localPassword.bytes=text.toUtf8();wipeText(text);
-    auto choice=choices.currentItem();
+    auto choice=selectedLoginChoice(choices);
     QByteArray ref,credential;
     if(choice){ref=choice->data(Qt::UserRole).toByteArray();credential=choice->data(Qt::UserRole+1).toByteArray();}
     passkeyDialog.clear();setVaultEditor(nullptr);
@@ -1891,7 +1914,7 @@ class Window final : public QWidget {
     }
     QDialog dialog(this);setVaultEditor(&dialog);nativeFillDialog=&dialog;dialog.setWindowTitle("Fill login");dialog.setObjectName("portableFillChooser");
     QVBoxLayout layout(&dialog);auto site=new QLabel(nativeFillRequest->origin,&dialog);site->setTextFormat(Qt::PlainText);layout.addWidget(site);
-    QListWidget choices;smallthingz::compact(choices);layout.addWidget(&choices);bool valid=true;
+    LoginChoiceList choices;smallthingz::compact(choices);layout.addWidget(&choices);bool valid=true;
     for(const auto &value:rows){
       const auto row=value.toObject();const auto id=passkeyBase64(row["itemId"].toString(),16,16),revision=passkeyBase64(row["revisionId"].toString(),16,16);
       if(row.size()!=5||!id||!revision||!row["reprompt"].isBool()||!row["title"].isString()||!row["username"].isString()){valid=false;break;}
@@ -1899,12 +1922,13 @@ class Window final : public QWidget {
       choice->setData(Qt::UserRole,*id+*revision);choice->setData(Qt::UserRole+1,row["reprompt"].toBool());
     }
     if(!valid){nativeFillDialog.clear();setVaultEditor(nullptr);finishNativeFill(nullptr);return;}
-    if(choices.count()==1)choices.setCurrentRow(0);
+    if(choices.count()==1)choices.setCurrentRow(0,QItemSelectionModel::ClearAndSelect);
     SecretLineEdit verify{QString()};verify.setEchoMode(QLineEdit::Password);verify.setPlaceholderText("MyPass password");layout.addWidget(&verify);
     QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);buttons.button(QDialogButtonBox::Ok)->setText("Fill");layout.addWidget(&buttons);
-    auto reprompt=[&]{return choices.currentItem()&&choices.currentItem()->data(Qt::UserRole+1).toBool();};
-    auto enabled=[&]{verify.setVisible(reprompt());buttons.button(QDialogButtonBox::Ok)->setEnabled(choices.currentItem()&&(!reprompt()||!verify.text().isEmpty()));};
+    auto reprompt=[&]{auto *choice=selectedLoginChoice(choices);return choice&&choice->data(Qt::UserRole+1).toBool();};
+    auto enabled=[&]{verify.setVisible(reprompt());buttons.button(QDialogButtonBox::Ok)->setEnabled(selectedLoginChoice(choices)&&(!reprompt()||!verify.text().isEmpty()));};
     connect(&choices,&QListWidget::currentItemChanged,&dialog,[&](QListWidgetItem*,QListWidgetItem*){verify.clear();enabled();});
+    connect(&choices,&QListWidget::itemSelectionChanged,&dialog,[&]{verify.clear();enabled();});
     connect(&verify,&QLineEdit::textChanged,&dialog,[&](const QString&){enabled();});
     connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
     connect(qApp,&QGuiApplication::applicationStateChanged,&dialog,[&](Qt::ApplicationState state){if(state!=Qt::ApplicationActive)dialog.reject();});
@@ -1912,7 +1936,7 @@ class Window final : public QWidget {
     QTimer::singleShot(55000,&dialog,&QDialog::reject);enabled();dialog.resize(380,280);
     const bool accepted=dialog.exec()==QDialog::Accepted;
     Buffer proof;auto entered=verify.text();verify.clear();if(accepted&&reprompt())proof.bytes=entered.toUtf8();wipeText(entered);
-    const auto choice=choices.currentItem();const auto ref=choice?choice->data(Qt::UserRole).toByteArray():QByteArray{};
+    const auto choice=selectedLoginChoice(choices);const auto ref=choice?choice->data(Qt::UserRole).toByteArray():QByteArray{};
     const bool need=reprompt();nativeFillDialog.clear();setVaultEditor(nullptr);
 #ifdef MYPASS_TEST_HARNESS
     std::fprintf(stderr,"Portable native fill selection: accepted=%d ref=%d proof=%d active=%d\n",int(accepted),int(ref.size()==32),int(!proof.bytes.isEmpty()),int(active));

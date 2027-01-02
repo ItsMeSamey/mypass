@@ -720,7 +720,7 @@ inline bool priorMarkerWindowTest(const QString &root) {
 // Private standalone fixture only. It never uses the real user's data root,
 // runtime, session keyring or browser. Seed and verify are separate processes
 // around the actual unified foreground import command.
-static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=false){
+static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=false,bool multiChoice=false){
   using namespace mp;
   auto fail=[](const char *stage){std::fprintf(stderr,"Portable native fixture stage failed: %s\n",stage);return false;};
   if(qgetenv("MYPASS_TEST_PORTABLE_NATIVE")!="1")return fail("fixture opt-in");
@@ -749,14 +749,14 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
     auto *add=window->findChild<QPushButton*>("newLogin");if(!add||!add->isEnabled())return fail("ordinary login action");
     auto form=startForm(*window,add);
     if(!form)return fail("ordinary inline login form");
-    for(auto pair:std::array<std::pair<const char*,const char*>,4>{{{"loginTitle","ordinary"},{"loginOrigin","https://login.example.test/signin"},{"loginUsername","ordinary-user"},{"loginPassword","ordinary-secret"}}}){
+    for(auto pair:std::array<std::pair<const char*,const char*>,3>{{{"loginOrigin","https://login.example.test/signin"},{"loginUsername","ordinary-user"},{"loginPassword","ordinary-secret"}}}){
       auto field=form->findChild<QLineEdit*>(pair.first);if(!field)return fail("ordinary form fields");field->setText(QString::fromLatin1(pair.second));
     }
     if(!formClick(form,QDialogButtonBox::Save)||!wait([&]{return window->settled()&&!nativeForm(*window)&&tree->topLevelItemCount()==1;}))
       return fail("ordinary login commit/list");
     window->deactivate();return wait([&]{return window->canSwitch();})||fail("seed retirement");
   }
-  if(tree->topLevelItemCount()!=2)return fail("imported and ordinary list count");
+  if(tree->topLevelItemCount()!=(serve?3:2))return fail("imported, ordinary and exact registered list count");
   if(editOnly){
 #ifdef MYPASS_TEST_REGISTRY
     window->fixtureHelperDir(QFileInfo(QStringLiteral(MYPASS_TEST_REGISTRY)).absolutePath());
@@ -909,6 +909,26 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
     std::fprintf(stderr,"PASS portable inline edit, proof, cancellation, exact no-op, full save, authenticator and passkey\n");
     return true;
   }
+  QByteArray ordinaryRef,importedRef,registeredRef;
+  for(int i=0;i<tree->topLevelItemCount();++i){
+    auto *row=tree->topLevelItem(i);
+    const auto ref=row->data(0,Qt::UserRole+2).toByteArray();
+    if(row->text(1)!="Login"||ref.size()!=32)return fail("native login revision shape");
+    const bool ordinary=row->text(0)==loginDisplay("https://login.example.test/signin","ordinary-user")&&row->text(2)=="ordinary-user";
+    const bool registered=serve&&row->text(0)=="enroll.test"&&row->text(2)=="fixture-user";
+    auto &owned=ordinary?ordinaryRef:registered?registeredRef:importedRef;
+    if(!owned.isEmpty()||(!ordinary&&!registered&&!row->text(2).isEmpty()))return fail("native login identity");
+    owned=ref;
+  }
+  if(ordinaryRef.size()!=32||importedRef.size()!=32||ordinaryRef.left(16)==importedRef.left(16)||
+      (serve&&(registeredRef.size()!=32||registeredRef.left(16)==ordinaryRef.left(16)||registeredRef.left(16)==importedRef.left(16)))||(!serve&&!registeredRef.isEmpty()))return fail("distinct native login revisions");
+  auto choiceRow=[](QListWidget *list,const QByteArray &ref){
+    int found=-1;
+    for(int i=0;i<list->count();++i)if(list->item(i)->data(Qt::UserRole).toByteArray()==ref){
+      if(found>=0)return -1;found=i;
+    }
+    return found;
+  };
   if(serve){
     auto connectorShell=[&]() -> VaultShell* {return &shell;};
     BrowserServer browser(connectorShell);PasskeyServer passkeys(connectorShell);
@@ -918,8 +938,9 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
       auto list=dialog->findChild<QListWidget*>();auto edit=dialog->findChild<QLineEdit*>();auto buttons=dialog->findChild<QDialogButtonBox*>();
       if(!list||!edit||!buttons){dialog->reject();return;}
       if(dialog->objectName()=="portableFillChooser"){
-        for(int row=0;row<list->count();++row)if(list->item(row)->text().startsWith("imported")){list->setCurrentRow(row);break;}
-        if(!list->currentItem()||!list->currentItem()->text().startsWith("imported")){dialog->reject();return;}
+        const int row=choiceRow(list,importedRef);
+        if(row>=0)list->setCurrentRow(row,QItemSelectionModel::ClearAndSelect);
+        if(row<0||!selectedLoginChoice(*list)||selectedLoginChoice(*list)->data(Qt::UserRole).toByteArray()!=importedRef||!edit->isVisible()){dialog->reject();return;}
       }
       if(edit->isVisible())edit->setText("synthetic-native-import-password");
       auto ok=buttons->button(QDialogButtonBox::Ok);if(ok&&ok->isEnabled()){++approved;ok->click();QApplication::setActiveWindow(&shell);QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});}
@@ -937,15 +958,23 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
   if(!wait([&]{return window->settled()&&folder->currentText()=="Trash";}))return fail("Trash navigation");
   // The actual actor/query and native choice dialog. No simulated actor reply.
   const BrowserFillRequest input{"https://login.example.test","01234567-89ab-4def-8012-3456789abcde","https://login.example.test/signin"};
-  auto exercise=[&](const QString &title,bool reprompt,const QString &username,const QString &password){
+  auto exercise=[&](const QByteArray &ref,bool reprompt,const QString &username,const QString &password){
     bool finished=false,accepted=false;QTimer poll;
     QObject::connect(&poll,&QTimer::timeout,window,[&]{
       auto dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog||dialog->objectName()!="portableFillChooser")return;
       auto list=dialog->findChild<QListWidget*>();auto edit=dialog->findChild<QLineEdit*>();auto buttons=dialog->findChild<QDialogButtonBox*>();
       if(!list||list->count()!=2||!edit||!buttons){std::fputs("Portable fill fixture choice count/shape failed\n",stderr);poll.stop();dialog->reject();return;}
-      for(int row=0;row<list->count();++row)if(list->item(row)->text().startsWith(title)){list->setCurrentRow(row);break;}
-      if(!list->currentItem()||!list->currentItem()->text().startsWith(title)||edit->isVisible()!=reprompt){std::fputs("Portable fill fixture selection/reprompt visibility failed\n",stderr);poll.stop();dialog->reject();return;}
-      if(reprompt)edit->setText("synthetic-native-import-password");poll.stop();buttons->button(QDialogButtonBox::Ok)->click();QApplication::setActiveWindow(&shell);QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});
+      const int row=choiceRow(list,ref);auto *ok=buttons->button(QDialogButtonBox::Ok);
+      auto key=[&](int value){QKeyEvent press(QEvent::KeyPress,value,Qt::NoModifier);QApplication::sendEvent(list,&press);QKeyEvent release(QEvent::KeyRelease,value,Qt::NoModifier);QApplication::sendEvent(list,&release);};
+      if(row<0||!ok||!list->hasFocus()||selectedLoginChoice(*list)||ok->isEnabled()){std::fputs("Portable fill fixture initial choice authority failed\n",stderr);poll.stop();dialog->reject();return;}
+      key(Qt::Key_Return);
+      if(!dialog->isVisible()||selectedLoginChoice(*list)||ok->isEnabled()||finished){std::fputs("Portable fill fixture unselected Enter failed\n",stderr);poll.stop();dialog->reject();return;}
+      key(row==0?Qt::Key_Home:Qt::Key_End);
+      if(!selectedLoginChoice(*list))key(Qt::Key_Space);
+      if(list->currentRow()!=row||!selectedLoginChoice(*list)||selectedLoginChoice(*list)->data(Qt::UserRole).toByteArray()!=ref||edit->isVisible()!=reprompt||ok->isEnabled()==reprompt){std::fputs("Portable fill fixture selection/reprompt visibility failed\n",stderr);poll.stop();dialog->reject();return;}
+      if(reprompt)edit->setText("synthetic-native-import-password");
+      if(!ok->isEnabled()){std::fputs("Portable fill fixture deliberate choice approval failed\n",stderr);poll.stop();dialog->reject();return;}
+      std::fputs("PASS actual unselected Enter denied and deliberate keyboard login selected\n",stderr);poll.stop();ok->click();QApplication::setActiveWindow(&shell);QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});
     });
     QApplication::setActiveWindow(&shell);
     if(!window->offerNativeFill(input,[&](const QByteArray *bytes){
@@ -957,8 +986,8 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
     if(!complete||!accepted)std::fprintf(stderr,"Portable fill fixture callback: complete=%d accepted=%d\n",int(complete),int(accepted));
     return complete&&accepted;
   };
-  const bool ordinary=exercise("ordinary",false,"ordinary-user","ordinary-secret");
-  const bool imported=ordinary&&exercise("imported",true,"imported-user","imported-secret");
+  const bool ordinary=exercise(ordinaryRef,false,"ordinary-user","ordinary-secret");
+  const bool imported=ordinary&&exercise(importedRef,true,"imported-user","imported-secret");
   std::fprintf(stderr,"Portable native fill verified: ordinary=%d imported=%d\n",int(ordinary),int(imported));
   bool passed=false,finished=false;
   if(imported){
@@ -1034,11 +1063,99 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
     };
     if(!run(true,false)||!run(false,true))return false;
     const auto id=result["credentialId"].toString();
+    const auto firstPublic=result["publicKey"].toString();
     result["publicKey"]="AQID";if(validPasskeyResult(pk,result))return false;
     pk.allow=QJsonArray{id};
     if(!run(false,false))return false;
     pk.create=false;
-    return run(false,true)&&result["credentialId"]==id&&result["userHandle"]==pk.userHandle;
+    if(!run(false,true)||result["credentialId"]!=id||result["userHandle"]!=pk.userHandle)return false;
+    // A newly generated vault key is backup eligible, not yet backed up.
+    // Verify the actual new credential's signed data against its exact
+    // registration SPKI before separately checking the validator boundary.
+    const auto der=passkeyBase64(firstPublic,91,91),auth=passkeyBase64(result["authenticatorData"].toString(),37,37),
+      client=passkeyBase64(result["clientDataJSON"].toString(),1,4096),signature=passkeyBase64(result["signature"].toString(),1,80);
+    if(!der||!auth||!client||!signature||quint8(auth->at(32))!=0x0d)return false;
+    const auto *begin=reinterpret_cast<const unsigned char*>(der->constData());const auto *cursor=begin;
+    EVP_PKEY *key=d2i_PUBKEY(nullptr,&cursor,der->size());
+    if(!key||cursor!=begin+der->size()){EVP_PKEY_free(key);return false;}
+    const QByteArray message=*auth+QCryptographicHash::hash(*client,QCryptographicHash::Sha256);
+    EVP_MD_CTX *ctx=EVP_MD_CTX_new();
+    const bool verified=ctx&&EVP_DigestVerifyInit(ctx,nullptr,EVP_sha256(),nullptr,key)==1&&
+      EVP_DigestVerify(ctx,reinterpret_cast<const unsigned char*>(signature->constData()),size_t(signature->size()),
+                      reinterpret_cast<const unsigned char*>(message.constData()),size_t(message.size()))==1;
+    EVP_MD_CTX_free(ctx);EVP_PKEY_free(key);if(!verified)return false;
+    // These modified copies exercise the structural validator only; the
+    // actual unmodified assertion above was cryptographically verified.
+    for(int flags=0;flags<256;++flags){
+      auto modified=*auth;modified[32]=char(flags);
+      auto candidate=result;candidate["authenticatorData"]=QString::fromLatin1(modified.toBase64(QByteArray::Base64UrlEncoding|QByteArray::OmitTrailingEquals));
+      if(validPasskeyAssertion(pk,candidate)!=(flags==0x0d||flags==0x1d))return false;
+    }
+    auto changed=*auth;changed[36]=1;
+    auto invalid=result;invalid["authenticatorData"]=QString::fromLatin1(changed.toBase64(QByteArray::Base64UrlEncoding|QByteArray::OmitTrailingEquals));
+    if(validPasskeyAssertion(pk,invalid))return false;
+    std::fputs("PASS newly registered passkey exact 0x0d assertion signature and all 256 flag boundaries\n",stderr);
+    if(!multiChoice)return true;
+    const QString firstHandle=pk.userHandle;
+    pk.create=true;pk.allow=QJsonArray{};pk.username="fixture-second";pk.userHandle="BAUG";
+    pk.id="b1234567-89ab-4def-8012-3456789abcde";
+    pk.challenge=QString::fromLatin1(QByteArray(32,'z').toBase64(QByteArray::Base64UrlEncoding|QByteArray::OmitTrailingEquals));
+    if(!run(false,true))return false;
+    const auto secondId=result["credentialId"].toString(),secondPublic=result["publicKey"].toString();
+    if(secondId.isEmpty()||secondId==id)return false;
+    const QString secondHandle=pk.userHandle;
+    pk.create=false;pk.allow=QJsonArray{};pk.id="c1234567-89ab-4def-8012-3456789abcde";
+    pk.challenge=QString::fromLatin1(QByteArray(32,'q').toBase64(QByteArray::Base64UrlEncoding|QByteArray::OmitTrailingEquals));
+    if(!wait([&]{return window->canOfferBrowser();}))return false;
+    QTimer poll;bool shown=false,done=false,signedChoice=false;
+    QString expectedId,expectedPublic,expectedHandle;
+    QObject::connect(&poll,&QTimer::timeout,window,[&]{
+      auto dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+      if(!dialog||dialog->objectName()!="portablePasskeyChooser")return;
+      poll.stop();
+      auto list=dialog->findChild<QListWidget*>();auto edit=dialog->findChild<QLineEdit*>();auto buttons=dialog->findChild<QDialogButtonBox*>();
+      if(!list||list->count()!=2||!edit||!buttons){dialog->reject();return;}
+      auto ok=buttons->button(QDialogButtonBox::Ok);list->setFocus(Qt::OtherFocusReason);
+      auto target=list->currentItem();
+      if(!ok||!target||selectedLoginChoice(*list)||ok->isEnabled()){dialog->reject();return;}
+      const auto raw=target->data(Qt::UserRole+1).toByteArray();
+      expectedId=QString::fromLatin1(raw.toBase64(QByteArray::Base64UrlEncoding|QByteArray::OmitTrailingEquals));
+      if(expectedId==id){expectedPublic=firstPublic;expectedHandle=firstHandle;}
+      else if(expectedId==secondId){expectedPublic=secondPublic;expectedHandle=secondHandle;}
+      else{dialog->reject();return;}
+      edit->setFocus(Qt::OtherFocusReason);edit->setText("synthetic-native-import-password");
+      if(ok->isEnabled()||edit->text().isEmpty()||selectedLoginChoice(*list)){dialog->reject();return;}
+      list->setFocus(Qt::OtherFocusReason);
+      if(list->currentItem()!=target||selectedLoginChoice(*list)){dialog->reject();return;}
+      QKeyEvent press(QEvent::KeyPress,Qt::Key_Space,Qt::NoModifier);QApplication::sendEvent(list,&press);
+      QKeyEvent release(QEvent::KeyRelease,Qt::Key_Space,Qt::NoModifier);QApplication::sendEvent(list,&release);
+      // The same current row gained a deliberate selection. A current-row
+      // change cannot clear the previously typed proof in this test.
+      if(selectedLoginChoice(*list)!=target||!edit->text().isEmpty()||ok->isEnabled()){dialog->reject();return;}
+      edit->setText("synthetic-native-import-password");if(!ok->isEnabled()){dialog->reject();return;}
+      shown=true;ok->click();QApplication::setActiveWindow(&shell);
+      QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});
+    });
+    QApplication::setActiveWindow(&shell);
+    if(!window->offerPasskey(pk,[&](const QByteArray *bytes,bool unavailable){
+      done=true;if(!bytes||unavailable)return;
+      const auto obj=QJsonDocument::fromJson(*bytes).object();
+      if(!validPasskeyAssertion(pk,obj)||obj["credentialId"]!=expectedId||obj["userHandle"]!=expectedHandle)return;
+      const auto der=passkeyBase64(expectedPublic,91,91),auth=passkeyBase64(obj["authenticatorData"].toString(),37,37),
+        client=passkeyBase64(obj["clientDataJSON"].toString(),1,4096),signature=passkeyBase64(obj["signature"].toString(),1,80);
+      if(!der||!auth||!client||!signature)return;
+      const auto *begin=reinterpret_cast<const unsigned char*>(der->constData());const auto *cursor=begin;
+      EVP_PKEY *key=d2i_PUBKEY(nullptr,&cursor,der->size());if(!key||cursor!=begin+der->size()){EVP_PKEY_free(key);return;}
+      const QByteArray message=*auth+QCryptographicHash::hash(*client,QCryptographicHash::Sha256);
+      EVP_MD_CTX *ctx=EVP_MD_CTX_new();
+      if(ctx)signedChoice=EVP_DigestVerifyInit(ctx,nullptr,EVP_sha256(),nullptr,key)==1&&
+        EVP_DigestVerify(ctx,reinterpret_cast<const unsigned char*>(signature->constData()),size_t(signature->size()),
+                          reinterpret_cast<const unsigned char*>(message.constData()),size_t(message.size()))==1;
+      EVP_MD_CTX_free(ctx);EVP_PKEY_free(key);
+    }))return false;
+    poll.start(20);const bool complete=wait([&]{return done;});poll.stop();if(!complete)window->finishPasskey(nullptr);
+    if(shown&&complete&&signedChoice)std::fputs("PASS actual multi-passkey pre-choice proof retired and exact selected assertion signature verified\n",stderr);
+    return shown&&complete&&signedChoice;
   };
   const bool registered=passed&&registration();
   std::fprintf(stderr,"Portable native passkey registration, exclusion and sign-in: %d\n",int(registered));
@@ -1062,9 +1179,9 @@ int main(int argc, char **argv) {
       app.setPalette(p);
     }
   }
-  if(app.arguments().contains("--portable-seed")||app.arguments().contains("--portable-verify")||app.arguments().contains("--portable-serve")||app.arguments().contains("--portable-edit-only")){
-    const bool serve=app.arguments().contains("--portable-serve"),editOnly=app.arguments().contains("--portable-edit-only");
-    const bool ok=portableNativeFixture(serve||editOnly||app.arguments().contains("--portable-verify"),serve,editOnly);
+  if(app.arguments().contains("--portable-seed")||app.arguments().contains("--portable-verify")||app.arguments().contains("--portable-serve")||app.arguments().contains("--portable-edit-only")||app.arguments().contains("--portable-multi-choice")){
+    const bool serve=app.arguments().contains("--portable-serve"),editOnly=app.arguments().contains("--portable-edit-only"),multiChoice=app.arguments().contains("--portable-multi-choice");
+    const bool ok=portableNativeFixture(serve||editOnly||multiChoice||app.arguments().contains("--portable-verify"),serve,editOnly,multiChoice);
     std::fprintf(stderr,"MYPASS private portable native fixture: %s\n",ok?"PASS":"FAIL");return ok?0:1;
   }
   QTemporaryDir temp(QDir::tempPath() + "/mypass-qt-XXXXXX");

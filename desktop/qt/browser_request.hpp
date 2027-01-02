@@ -122,7 +122,7 @@ inline bool validPasskeyAssertion(const BrowserPasskeyRequest &request,const QJs
   const auto client=passkeyBase64(obj["clientDataJSON"].toString(),1,4096);
   if(!id||!request.validHandle(obj)||!auth||!signature||!client)return false;
   if(auth->left(32)!=QCryptographicHash::hash(request.rpId.toUtf8(),QCryptographicHash::Sha256)||
-     quint8(auth->at(32))!=0x1d||auth->mid(33)!=QByteArray(4,0))return false;
+     (quint8(auth->at(32))!=0x0d&&quint8(auth->at(32))!=0x1d)||auth->mid(33)!=QByteArray(4,0))return false;
   return validPasskeyClient(request,*client);
 }
 inline bool validPasskeyRegistration(const BrowserPasskeyRequest &request,const QJsonObject &obj) {
