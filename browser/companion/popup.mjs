@@ -176,6 +176,7 @@ const passkeyScripts=[
 ]
 const hostAccess = {origins:['https://*/*']}
 const scriptIds = {ids:passkeyScripts.map(s=>s.id)}
+let passkeyAccessKnown = false
 function pendingAccess(pending) {
   passkeyButton.disabled = pending
   passkeyButton.ariaBusy = String(pending)
@@ -186,8 +187,10 @@ async function clearPasskeyScripts() {
 }
 async function refreshPasskeys() {
   pendingAccess(true)
+  passkeyAccessKnown = false
   try {
     const granted = await chrome.permissions.contains(hostAccess)
+    if (typeof granted !== 'boolean') throw Error()
     const scripts = granted
       ? await chrome.scripting.getRegisteredContentScripts(scriptIds).catch(() => [])
       : []
@@ -199,14 +202,24 @@ async function refreshPasskeys() {
       script.matches?.length === 1 && script.matches[0] === expected.matches[0] &&
       !script.allFrames && script.persistAcrossSessions !== false))
     el('passkeyState').textContent = !granted ? 'Off' : ready ? 'On' : 'Incomplete'
-    pendingAccess(false)
+    passkeyButton.title = ''
+    passkeyAccessKnown = true
   } catch {
-    passkeyButton.ariaBusy = 'false'
+    // Unknown permission status is not an Off state. Allow a fresh probe,
+    // but never grant or revoke access based on the previous or absent value.
+    passkeyButton.removeAttribute('aria-pressed')
+    passkeyButton.title = 'Retry passkey status'
     el('passkeyState').textContent = 'Unavailable'
+  } finally {
+    pendingAccess(false)
   }
 }
 passkeyButton.onclick = async event => {
   if (passkeyButton.disabled || !event.isTrusted || !navigator.userActivation.isActive) return
+  if (!passkeyAccessKnown) {
+    await refreshPasskeys()
+    return
+  }
   pendingAccess(true)
   const report = beginNotice()
   try {

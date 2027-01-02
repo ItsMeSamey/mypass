@@ -8,7 +8,10 @@ function setup() {
       setAttribute(key, value) { this[key] = value },
       getAttribute(key) { return this[key] },
       classList: {add() {}, remove() {}},
-      removeAttribute() { this.ariaLabel = null },
+      removeAttribute(key) {
+        if (key === 'aria-label') this.ariaLabel = null
+        else delete this[key]
+      },
       valueAsNumber: 24
     })
     return nodes.get(id)
@@ -104,6 +107,85 @@ test('permission can be removed even when the scripting service is offline', asy
   await get('passkeys').onclick({isTrusted:true})
   assert.equal(granted, false)
   assert.equal(get('passkeyState').textContent, 'Off')
+})
+
+test('unknown passkey status enables retry without requesting or revoking access', async () => {
+  const get = setup()
+  const retry = Promise.withResolvers()
+  let probes = 0, requests = 0, removals = 0, granted = true
+  chrome.permissions = {
+    contains: async () => {
+      if (++probes === 1) throw Error('temporary status failure')
+      if (probes === 2) await retry.promise
+      return granted
+    },
+    request: async () => { requests++; granted = true; return true },
+    remove: async () => { removals++; granted = false; return true }
+  }
+  chrome.scripting = {getRegisteredContentScripts:async()=>[]}
+  await import('../companion/popup.mjs?statusretry')
+  await new Promise(setImmediate)
+  const button = get('passkeys')
+  assert.equal(get('passkeyState').textContent, 'Unavailable')
+  assert.equal(button.disabled, false)
+  assert.equal(button.ariaBusy, 'false')
+  assert.equal(button.getAttribute('aria-pressed'), undefined)
+  assert.equal(button.title, 'Retry passkey status')
+  await button.onclick({isTrusted:false})
+  assert.equal(probes, 1)
+  const pending = button.onclick({isTrusted:true})
+  assert.equal(button.disabled, true)
+  await button.onclick({isTrusted:true})
+  assert.equal(probes, 2)
+  assert.equal(requests, 0)
+  assert.equal(removals, 0)
+  retry.resolve()
+  await pending
+  assert.equal(get('passkeyState').textContent, 'Incomplete')
+  assert.equal(button.getAttribute('aria-pressed'), 'true')
+  assert.equal(button.disabled, false)
+  assert.equal(requests, 0)
+  assert.equal(removals, 0)
+  await button.onclick({isTrusted:true})
+  assert.equal(removals, 1)
+  assert.equal(requests, 0)
+  assert.equal(get('passkeyState').textContent, 'Off')
+})
+
+test('passkey status failure after registration allows retry without a second grant', async () => {
+  const get = setup()
+  let probes = 0, requests = 0, removals = 0, granted = false
+  let scripts = []
+  chrome.permissions = {
+    contains: async () => {
+      if (++probes === 2) throw Error('temporary status failure')
+      return granted
+    },
+    request: async () => { requests++; granted = true; return true },
+    remove: async () => { removals++; granted = false; return true }
+  }
+  chrome.scripting = {
+    getRegisteredContentScripts: async () => scripts,
+    registerContentScripts: async value => { scripts = value },
+    unregisterContentScripts: async () => { scripts = [] }
+  }
+  await import('../companion/popup.mjs?poststatusretry')
+  await new Promise(setImmediate)
+  const button = get('passkeys')
+  assert.equal(get('passkeyState').textContent, 'Off')
+  await button.onclick({isTrusted:true})
+  assert.equal(requests, 1)
+  assert.equal(removals, 0)
+  assert.equal(get('passkeyState').textContent, 'Unavailable')
+  assert.equal(button.disabled, false)
+  assert.equal(button.getAttribute('aria-pressed'), undefined)
+  await button.onclick({isTrusted:true})
+  assert.equal(probes, 3)
+  assert.equal(requests, 1)
+  assert.equal(removals, 0)
+  assert.equal(get('passkeyState').textContent, 'On')
+  assert.equal(button.getAttribute('aria-pressed'), 'true')
+  assert.equal(button.disabled, false)
 })
 
 test('late launch and copy errors cannot overwrite a newer fill prompt', async () => {
