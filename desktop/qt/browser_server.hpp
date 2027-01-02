@@ -2,6 +2,7 @@
 #include "vault_shell.hpp"
 #include "native_host.hpp"
 #include "native_endpoint.hpp"
+#include "browser_list.hpp"
 #include <functional>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -46,6 +47,10 @@ class BrowserServer final : public QObject {
   QPointer<QLocalSocket> peer,incoming;
   ConnectorHost incomingKind=ConnectorHost::None;
   bool activating=false;
+  std::optional<BrowserListRequest> metadata;
+  bool metadataConfirmed=false;
+  QPointer<Window> metadataOwner;
+  QTimer metadataPoll;
   QTimer admission;
   QDeadlineTimer incomingDeadline;
   QPointer<Window> offered;
@@ -106,15 +111,48 @@ class BrowserServer final : public QObject {
     poll.start(150);
   }
   void clearIncoming(){
-    admission.stop();auto socket=incoming;incoming.clear();
-    incomingKind=ConnectorHost::None;activating=false;
+    admission.stop();metadataPoll.stop();auto socket=incoming;incoming.clear();
+    metadata.reset();metadataConfirmed=false;metadataOwner.clear();incomingKind=ConnectorHost::None;activating=false;
     if(socket)socket->abort();
+  }
+  void finishMetadata(QString state,const QByteArray *page=nullptr){
+    if(!incoming||!metadata)return clearIncoming();
+    auto socket=incoming;const auto response=browserListReply(*metadata,state,page);
+    admission.stop();metadataPoll.stop();incoming.clear();metadata.reset();metadataConfirmed=false;metadataOwner.clear();
+    incomingKind=ConnectorHost::None;activating=false;
+    Buffer frame;frame.bytes=QJsonDocument(response).toJson(QJsonDocument::Compact);frame.bytes+='\n';
+    if(frame.bytes.size()<=65536)socket->write(frame.bytes);
+    socket->disconnectFromServer();
+  }
+  void pollMetadata(){
+    if(!incoming||!metadata||!metadataConfirmed)return clearIncoming();
+    if(incomingDeadline.hasExpired())return finishMetadata("busy");
+    if(metadataOwner)return;
+    auto *window=shell();
+    if(!incoming||!metadata)return;
+    if(!window)return finishMetadata("unavailable");
+    const auto state=window->browserMetadataState();
+    if(state=="busy")return;
+    if(state!="ready")return finishMetadata(state);
+    auto *actor=window->browserWindow();
+    if(!actor)return finishMetadata("busy");
+    const auto socket=incoming;const auto original=metadata->request;
+    metadataOwner=actor;
+    if(!actor->offerList(metadata->core(),[this,socket,original](const QByteArray *data){
+      if(incoming==socket&&metadata&&metadata->request==original)finishMetadata(data?"ready":"unavailable",data);
+    }))finishMetadata("busy");
   }
   void admit(){
     if(!incoming||incomingDeadline.hasExpired()||incoming->bytesAvailable()>16384)return clearIncoming();
     if(!incoming->canReadLine())return;
     const auto line=incoming->readLine();
     if(incoming->bytesAvailable())return clearIncoming();
+    if(metadata){
+      if(metadataConfirmed||line!="OK\n")return clearIncoming();
+      metadataConfirmed=true;
+      incomingDeadline=QDeadlineTimer(5000);admission.start(5000);
+      metadataPoll.start(40);pollMetadata();return;
+    }
     if(activating){
       if(line!="OK\n")return clearIncoming();
       const auto original=incoming;
@@ -133,6 +171,9 @@ class BrowserServer final : public QObject {
     }
     if(line=="\"open-desktop\"\n"){
       activating=true;incoming->write("READY\n");return;
+    }
+    if(incomingKind==ConnectorHost::Browser){
+      if(auto list=BrowserListRequest::parse(line)){metadata=*list;incoming->write("READY\n");return;}
     }
     if(incomingKind!=ConnectorHost::Browser||peer)return clearIncoming();
     if(auto input=BrowserFillRequest::parse(line))nativeRequest=*input;
@@ -171,7 +212,8 @@ public:
     const auto name=QFile::decodeName(socketPath);
     server.setSocketOptions(QLocalServer::UserAccessOption);
     limit.setSingleShot(true);admission.setSingleShot(true);
-    connect(&admission,&QTimer::timeout,this,[this]{clearIncoming();});
+    connect(&admission,&QTimer::timeout,this,[this]{if(metadata&&metadataConfirmed)finishMetadata("busy");else clearIncoming();});
+    connect(&metadataPoll,&QTimer::timeout,this,[this]{pollMetadata();});
     connect(&limit,&QTimer::timeout,this,[this]{closeRequest();});
     connect(&poll,&QTimer::timeout,this,[this]{
       if (limitExpired()) return closeRequest();

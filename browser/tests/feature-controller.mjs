@@ -17,34 +17,37 @@ function fixture({grants=[],scripts=[],stored}={}){
     tabs:{get:async id=>tabs.get(id)}
   }
   const controller=createFeatureController(api,{retireNative:()=>{retiredNative++;calls.push('retire-native')},invalidateDetectors:()=>{calls.push('retire-detectors')},tabGeneration:()=>generation})
-  const set=(feature,enabled,status)=>controller.set(feature,enabled,status.revision)
-  return {api,controller,set,calls,registered,tabs,get state(){return state},get origins(){return origins},get retiredNative(){return retiredNative},
+  const owner=()=>controller.passkeyOwner('https://login.example.test')
+  return {api,controller,owner,calls,registered,tabs,get state(){return state},get origins(){return origins},get retiredNative(){return retiredNative},
     add:async x=>{origins.push(x);await controller.permissionsChanged(true,{origins:[x]})},
     remove:async x=>{origins=origins.filter(p=>p!==x);await controller.permissionsChanged(false,{origins:[x]})},
     failRegister:()=>failRegister=true,failRead:()=>failRead=true,navigate:()=>generation++,delayProbe:value=>probe=value}
 }
-test('existing narrow consent enables passive detection only; disabling never revokes browser managed sites',async()=>{
+test('existing exact narrow grant enables both features, never revokes managed sites',async()=>{
   const f=fixture({grants:[narrow]});const status=await f.controller.status()
-  assert.equal(status.detect,true);assert.equal(status.passkeys,false);assert.equal(status.matches,1);assert.equal(status.broad,false)
+  assert.equal(status.detect,true);assert.equal(status.passkeys,true);assert.equal(status.matches,1);assert.equal(status.broad,false)
   assert.deepEqual(f.registered.get('mypass-login-detector').matches,[narrow])
-  const off=await f.set('detect',false,status)
-  assert.equal(off.detect,false);assert.equal(f.registered.size,0);assert.deepEqual(f.origins,[narrow]);assert.equal(f.calls.includes('remove'),false)
+  assert.ok(await f.owner());assert.equal(await f.controller.passkeyOwner('https://foreign.test'),null)
+  assert.deepEqual(f.origins,[narrow]);assert.equal(f.calls.includes('remove'),false)
+  const prior=f.retiredNative;await f.remove(narrow);assert.equal(await f.owner(),null);assert.equal(f.registered.size,0);assert.ok(f.retiredNative>prior)
 })
-test('passkeys automatically reconcile under existing broad grant; detector toggles do not retire them',async()=>{
-  const f=fixture({grants:[broad]});const initial=await f.controller.status(),owner=await f.controller.passkeyOwner()
+test('passkeys automatically reconcile under existing broad grant and retire on actual loss',async()=>{
+  const f=fixture({grants:[broad]});const initial=await f.controller.status(),owner=await f.owner()
   assert.equal(initial.passkeys,true);assert.ok(owner);assert.deepEqual([...f.registered.keys()].filter(k=>k.startsWith('mypass-passkey')).sort(),passkeyScripts().map(x=>x.id).sort())
-  const off=await f.set('detect',false,initial);assert.equal(off.passkeys,true);assert.equal((await f.controller.passkeyOwner()).revision,owner.revision)
-  await assert.rejects(f.set('passkeys',false,off));assert.deepEqual(f.origins,[broad]);assert.equal(f.calls.includes('remove'),false)
-  await f.remove(broad);assert.equal(await f.controller.passkeyOwner(),null);assert.equal(f.registered.size,0);assert.deepEqual(f.origins,[])
+  await f.remove(broad);assert.equal(await f.owner(),null);assert.equal(f.registered.size,0);assert.deepEqual(f.origins,[])
 })
-test('concurrent browser-managed or deliberate broad grant enables exact passkeys but never removes permission',async()=>{
-  for(const event of ['external-before-request-resolves','explicit-request-resolves']){
-    const f=fixture();await f.controller.status();await f.add(broad);const state=await f.controller.status();assert.equal(state.passkeys,true,event)
-    await f.set('detect',false,state);assert.deepEqual(f.origins,[broad]);assert.equal(f.registered.size,2);assert.equal(f.calls.includes('remove'),false)
-  }
+test('old disabled detection is restored, wildcard grant projects only HTTPS',async()=>{
+  const initial=fixture({grants:[broad]});await initial.controller.status()
+  const f=fixture({grants:[broad],stored:{...initial.state,detect:false}})
+  assert.equal((await f.controller.status()).detect,true);assert.equal(f.registered.size,3)
+  assert.equal(f.calls.includes('remove'),false)
+  const wild=fixture({grants:['*://*/*']})
+  wild.api.permissions.contains=async()=>true
+  assert.equal((await wild.controller.status()).matches,1)
+  assert.deepEqual(wild.registered.get('mypass-login-detector').matches,[broad])
 })
 test('failed registration remains unavailable without revoking actual broad or narrow grants',async()=>{
-  const f=fixture({grants:[narrow]});await f.controller.status();f.failRegister();await assert.rejects(f.add(broad));assert.equal(await f.controller.passkeyOwner(),null)
+  const f=fixture({grants:[narrow]});await f.controller.status();f.failRegister();await assert.rejects(f.add(broad));assert.equal(await f.owner(),null)
   assert.deepEqual(f.origins,[narrow,broad]);assert.equal(f.calls.includes('remove'),false);f.failRead();await assert.rejects(f.controller.status())
 })
 test('active granted document wake probes one exact main frame and never injects a raced navigation',async()=>{

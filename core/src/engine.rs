@@ -118,6 +118,27 @@ impl Engine {
         Ok(Self { session, document, committed: Arc::new(committed) })
     }
 
+    #[cfg(target_os="linux")]
+    pub(crate) fn boot_material(&self) -> Zeroizing<[u8;48]> {
+        self.session.boot_material()
+    }
+
+    // A kernel-held capability can avoid Argon2 only with the authenticated
+    // original creation identity. A matching ciphertext salt alone is
+    // insufficient: decrypt and decode the actual current vault, including
+    // its authenticated immutable creation receipt.
+    #[cfg(target_os="linux")]
+    pub(crate) fn unlock_boot(path:&Path, material:&[u8], creation:Id,
+                              bound:Option<Id>) -> Result<Self> {
+        if creation==[0;16] {return Err(Error::Authentication);}
+        let committed=storage::read(path,MAX_FILE)?;
+        let session=Session::from_boot_material(material)?;
+        let plain=session.decrypt(&committed)?;
+        let document=Document::decode(&plain,bound)?;
+        if document.created_by!=creation {return Err(Error::Authentication);}
+        Ok(Self{session,document,committed:Arc::new(committed)})
+    }
+
     // Historical fixture constructor only. Keep testing authenticated
     // schema-3 snapshots that carry migration provenance.
     #[cfg(test)]
@@ -881,5 +902,39 @@ mod unchanged_save_tests {
             empty_size,empty_allocated,created.logical,created.syscalls,created.physical,
             reopen.logical,reopen.syscalls,reopen.physical,m.len(),m.blocks()*512,
             inserted.logical,inserted.syscalls,inserted.physical,noop.logical,noop.syscalls,noop.physical);
+    }
+}
+
+
+#[cfg(all(test,target_os="linux"))]
+mod boot_resume_fixture {
+    use super::*;
+    #[test]
+    fn derived_boot_key_authenticates_actual_vault_and_creation_without_password() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("vault");
+        let other=dir.path().join("other");
+        let password=b"synthetic fixture password, never cached";
+        let original=Engine::create(&path,password,[71;16],||Ok(())).unwrap();
+        let material=original.boot_material();
+        let vault=original.id();
+        let bytes=std::fs::read(&path).unwrap();
+        let second=Engine::create(&other,password,[72;16],||Ok(())).unwrap();
+        drop(original);
+        let reopened=Engine::unlock_boot(&path,&*material,[71;16],Some(vault)).unwrap();
+        assert_eq!(reopened.id(),vault);
+        assert_eq!(reopened.creation(),[71;16]);
+        assert_eq!(&*reopened.boot_material(),&*material);
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        assert!(Engine::unlock_boot(&path,&*material,[72;16],None).is_err());
+        assert!(Engine::unlock_boot(&path,&*material,[0;16],None).is_err());
+        assert!(Engine::unlock_boot(&path,&*material,[71;16],Some(second.id())).is_err());
+        assert!(Engine::unlock_boot(&other,&*material,[72;16],None).is_err());
+        assert!(Engine::unlock_boot(&path,&material[..47],[71;16],None).is_err());
+        let mut changed=material.clone();changed[47]^=1;
+        assert!(Engine::unlock_boot(&path,&*changed,[71;16],None).is_err());
+        let mut corrupt=bytes;let n=corrupt.len();corrupt[n-1]^=1;
+        std::fs::write(&path,corrupt).unwrap();
+        assert!(Engine::unlock_boot(&path,&*material,[71;16],None).is_err());
     }
 }

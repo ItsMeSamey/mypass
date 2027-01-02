@@ -72,7 +72,10 @@ class VaultShell final : public QWidget {
     for (const auto &v : catalog.vaults) if (v.slot == name) return &v;
     return nullptr;
   }
+  bool hibernatePending=false;
+  std::function<void()> hibernateExit;
   void controls() {
+    if(hibernatePending){if((!current||current->canSwitch())&&service.state()==QProcess::NotRunning&&hibernateExit)hibernateExit();return;}
     const bool change = ready && service.state() == QProcess::NotRunning &&
                         (!current || current->canSwitch());
     stack.setVisible(current);
@@ -330,10 +333,21 @@ public:
   void explicitDesktopNavigation() {
     if(current&&connectorNavigationOwners.isEmpty())current->explicitDesktopNavigation();
   }
+  QString browserMetadataState()const{
+    if(!ready||service.state()!=QProcess::NotRunning)return "busy";
+    return current?current->metadataState():QStringLiteral("unavailable");
+  }
   Window *browserWindow() const { return ready && current && current->canOfferBrowser() ? current : nullptr; }
   Window *passkeyWindow() const { return browserWindow(); }
   std::function<void()> revokeSsh;
   Window *sshWindow() const { return ready && current && current->canOfferSsh() ? current : nullptr; }
+  bool hibernateRetire(std::function<void()> exit){
+    if(hibernatePending)return true;
+    if(!connectorNavigationOwners.isEmpty()||service.state()!=QProcess::NotRunning||!exit)return false;
+    hibernatePending=true;hibernateExit=std::move(exit);
+    if(current&&!current->hibernateRetire()){hibernatePending=false;hibernateExit={};return false;}
+    setEnabled(false);controls();return true;
+  }
   void deactivate() { if (current) current->deactivate(); }
 #ifdef MYPASS_TEST_HARNESS
   void fixtureCatalog(Catalog next) { apply(std::move(next), false); }

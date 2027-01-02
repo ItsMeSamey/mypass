@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool,Ordering};
 use crate::portable_import::Plan;
 mod native_commands;
+#[cfg(target_os="linux")]
+mod browser_list;
 #[cfg(feature = "centeral")]
 mod native_account;
 #[cfg(feature = "centeral")]
@@ -286,7 +288,7 @@ impl Client {
         if s.closed { return Err(Error::Closed); }
         if s.session != r.expected { return Err(Error::Locked); }
         if !matches!(s.phase, Phase::Idle) { return Err(Error::Busy); }
-        if s.active == matches!(&r.op, Op::Unlock(..) | Op::Create(_)) {
+        if s.active == r.op.auth_gate() {
             return Err(Error::Locked);
         }
         if wire::now() >= r.deadline { return Err(Error::Canceled); }
@@ -424,6 +426,8 @@ struct Worker<'a> {
     bound: Option<Id>,
     engine: Option<Engine>,
     edit_grant:Option<crate::portable_edit::Grant>,
+    #[cfg(target_os="linux")]
+    browser_list:Option<browser_list::Owner>,
     #[cfg(all(feature = "centeral",target_os = "linux"))]
     sync: Option<(String,crate::crypto::Session)>,
     #[cfg(all(feature = "centeral",target_os = "linux"))]
@@ -457,6 +461,8 @@ impl Worker<'_> {
     fn execute(&mut self, r: Request, fence: impl FnOnce() -> Result<()> + Send, _live: impl Fn() -> bool + Sync)
         -> Result<(Secret, Option<Id>, Option<crate::totp::Window>)> {
         if !matches!(&r.op,Op::PortableEditCommit(..)|Op::PortableEditBatch(..)){self.edit_grant=None;}
+        #[cfg(target_os="linux")]
+        if !matches!(&r.op,Op::BrowserList(..)){self.browser_list=None;}
         let payload = match r.op {
             Op::Create(pass) => {
                 if self.bound.is_some() { return Err(Error::Conflict); }
@@ -465,6 +471,25 @@ impl Worker<'_> {
                 engine.collect_deposits(self.path, || true)?;
                 self.bound = Some(engine.id());
                 self.engine = Some(engine);
+                return Ok((Zeroizing::new(Vec::new()),Some(session),None));
+            }
+            #[cfg(target_os="linux")]
+            Op::UnlockBoot(creation,material) => {
+                if !matches!(material.len(),48|160){return Err(Error::Invalid);}
+                let session=token()?;
+                let mut engine=Engine::unlock_boot(self.path,&material[..48],creation,self.bound)?;
+                #[cfg(feature="centeral")]
+                {
+                    self.portable_ready=None;
+                    self.sync=if material.len()==160 {
+                        let account=std::str::from_utf8(&material[48..112]).map_err(|_|Error::Invalid)?;
+                        Some((account.to_owned(),crate::sync::boot_key(account,&material[112..])?))
+                    }else{None};
+                }
+                #[cfg(not(feature="centeral"))]
+                if material.len()!=48{return Err(Error::Unavailable);}
+                engine.collect_deposits(self.path,_live)?;
+                self.bound=Some(engine.id());self.engine=Some(engine);
                 return Ok((Zeroizing::new(Vec::new()),Some(session),None));
             }
             Op::Unlock(pass, _link) => {
@@ -491,6 +516,21 @@ impl Worker<'_> {
                 #[cfg(not(all(feature="centeral",target_os="linux")))]
                 let linked:Option<&str>=None;
                 match other {
+                    #[cfg(target_os="linux")]
+                    Op::BrowserList(id,offset)=>browser_list::Owner::page(&mut self.browser_list,engine,id,offset)?,
+                    #[cfg(target_os="linux")]
+                    Op::BootMaterial=>{
+                        let material=engine.boot_material();
+                        let mut bytes=Zeroizing::new(Vec::with_capacity(160));
+                        bytes.extend_from_slice(&*material);
+                        #[cfg(feature="centeral")]
+                        if let Some((account,session))=&self.sync{
+                            bytes.extend_from_slice(account.as_bytes());
+                            let material=session.boot_material();
+                            bytes.extend_from_slice(&*material);
+                        }
+                        bytes
+                    }
                     #[cfg(all(feature = "centeral",target_os = "linux"))]
                     Op::Exchange(expected) => {
                         self.portable_ready=None;
@@ -712,6 +752,8 @@ impl WorkerState for Worker<'_>{
         ->Result<(Secret,Option<Id>,Option<crate::totp::Window>)>{self.execute(r,fence,live)}
     fn clear(&mut self,full:bool){
         self.engine=None;self.edit_grant=None;
+        #[cfg(target_os="linux")]
+        {self.browser_list=None;}
         #[cfg(all(feature="centeral",target_os="linux"))]
         if full{self.sync=None;self.portable_ready=None;}
         #[cfg(not(all(feature="centeral",target_os="linux")))]
@@ -722,6 +764,8 @@ impl WorkerState for Worker<'_>{
 }
 fn run(shared: &Shared, path: &Path) -> Result<()> {
     let w=Worker { path, bound: None, engine: None, edit_grant:None,
+        #[cfg(target_os="linux")]
+        browser_list:None,
         #[cfg(all(feature = "centeral",target_os = "linux"))]
         sync: None,
         #[cfg(all(feature = "centeral",target_os = "linux"))]
@@ -753,8 +797,8 @@ fn run_loop(shared:&Shared,mut w:impl WorkerState)->Result<()>{
         let ssh = matches!(&r.op,Op::SshIdentities | Op::SshSign(..));
         #[cfg(not(target_os="linux"))]
         let ssh = false;
-        let needs_snapshot = ssh || registration || matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::LoginNotes(_) | Op::Duplicates | Op::Attachments(_) | Op::ReadAttachment(..) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::TotpOptions(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::ImportPlan(_) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableEditForm(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
-        let disclosure = ssh || matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::LoginNotes(_) | Op::Duplicates | Op::Attachments(_) | Op::ReadAttachment(..) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::TotpOptions(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableEditForm(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
+        let needs_snapshot = ssh || registration || r.op.boot_disclosure() || matches!(&r.op,Op::Unlock(..) | Op::Create(_) | Op::Read(_) | Op::LoginNotes(_) | Op::Duplicates | Op::Attachments(_) | Op::ReadAttachment(..) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::TotpOptions(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::ImportPlan(_) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableEditForm(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
+        let disclosure = ssh || r.op.boot_disclosure() || matches!(&r.op, Op::Unlock(..) | Op::Read(_) | Op::LoginNotes(_) | Op::Duplicates | Op::Attachments(_) | Op::ReadAttachment(..) | Op::List(_) | Op::Preview(_, _) | Op::PreviewTotp(_, _) | Op::Receipt(_) | Op::TotpCode(_) | Op::TotpOptions(_) | Op::SupplementalField(..) | Op::SupplementalPreview(..) | Op::PreviewPortable(..) | Op::PortablePreview(..) | Op::PortableEditPrepare(..) | Op::PortableEditForm(..) | Op::PortableField(..) | Op::PortableTotp(..) | Op::DesktopPasskeyDiscover(_) | Op::DesktopPasskeyAssert(..) | Op::DesktopFillDiscover(_) | Op::DesktopFillSelected(..));
         drop(s);
         let result = if skip { Err(Error::Canceled) } else {
             w.execute_request(r, || shared.fence(generation,deadline), || {
@@ -920,6 +964,30 @@ mod recovery_tests {
     use super::*;
     use crate::{history::{Change,View},Item,storage};
     use std::time::{Duration,Instant};
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn boot_actor_derived_material_only_after_authentication_and_exact_creation(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("boot");
+        let (client,locked)=Client::open(path.clone()).unwrap();
+        assert!(matches!(client.submit(request(locked,1,Op::BootMaterial)),Err(Error::Locked)));
+        let created=call(&client,request(locked,2,Op::Create(Zeroizing::new(b"synthetic boot secret".to_vec()))),2);
+        let active:Id=created[20..36].try_into().unwrap();
+        let material=call(&client,request(active,3,Op::BootMaterial),0);
+        assert_eq!(material.len(),36+48);
+        assert!(!material.windows(21).any(|x|x==b"synthetic boot secret"));
+        client.close().unwrap();
+        let (again,locked)=Client::open(path.clone()).unwrap();
+        let input=Zeroizing::new(material[36..].to_vec());
+        let denied=call(&again,request(locked,4,Op::UnlockBoot([9;16],input.clone())),Error::Authentication as i32);
+        assert_eq!(denied.len(),36);
+        let restored=call(&again,request(locked,5,Op::UnlockBoot([102;16],input.clone())),0);
+        let current:Id=restored[20..36].try_into().unwrap();
+        let same=call(&again,request(current,6,Op::BootMaterial),0);
+        assert_eq!(&same[36..],&*input);
+        assert!(matches!(again.submit(request(current,7,Op::UnlockBoot([102;16],input))),Err(Error::Locked)));
+        again.close().unwrap();
+    }
 
     fn request(token:Id,n:u8,op:Op) -> Request {
         Request {
@@ -1452,7 +1520,7 @@ mod normal_item_selection_tests {
         let s=std::fs::metadata(path).unwrap(); (s.ino(),s.mtime(),s.mtime_nsec())
     }
     fn worker(path:&Path,e:Engine)->Worker<'_> {
-        Worker{path,bound:Some(e.id()),engine:Some(e),edit_grant:None,#[cfg(target_os="linux")] sync:None,
+        Worker{path,bound:Some(e.id()),engine:Some(e),edit_grant:None,#[cfg(target_os="linux")] browser_list:None,#[cfg(target_os="linux")] sync:None,
             #[cfg(target_os="linux")] portable_ready:None}
     }
     fn supplemental_card(title:&str)->Item {

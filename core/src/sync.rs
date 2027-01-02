@@ -43,6 +43,15 @@ pub(crate) fn key(account: &str, password: &[u8]) -> Result<Session> {
     let salt = Sha256::digest(format!("MyPass/Centeral/logins/v1/{account}"));
     Session::derive(password, salt[..16].try_into().unwrap())
 }
+#[cfg(target_os="linux")]
+pub(crate) fn boot_key(account:&str, material:&[u8])->Result<Session>{
+    if account.len()!=64||!account.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())||material.len()!=48{
+        return Err(Error::Invalid);
+    }
+    let salt=Sha256::digest(format!("MyPass/Centeral/logins/v1/{account}"));
+    if material[..16]!=salt[..16]{return Err(Error::Authentication);}
+    Session::from_boot_material(material)
+}
 fn read<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
     let mut b = [0; N];
     r.read_exact(&mut b).map_err(|_| Error::Io)?;
@@ -489,4 +498,21 @@ pub fn remote_vault(verify: Option<&str>) -> bool {
         Ok(())
     };
     check().is_ok()
+}
+
+#[cfg(all(test,target_os="linux"))]
+mod linked_boot_fixture {
+    use super::*;
+    #[test]
+    fn same_linked_legacy_derived_key_and_exact_account_salt() {
+        let account="a".repeat(64);
+        let foreign="b".repeat(64);
+        let key=key(&account,b"synthetic linked master").unwrap();
+        let material=key.boot_material();
+        drop(key);
+        let restored=boot_key(&account,&*material).unwrap();
+        assert_eq!(&*restored.boot_material(),&*material);
+        assert!(boot_key(&foreign,&*material).is_err());
+        assert!(boot_key(&account,&material[..47]).is_err());
+    }
 }

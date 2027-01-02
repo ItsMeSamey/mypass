@@ -1,3 +1,4 @@
+#include <QtTest/QTest>
 #include <ctime>
 #include <tuple>
 #include <type_traits>
@@ -64,12 +65,12 @@ inline bool onboardingTest(const QString &root) {
     QApplication::setActiveWindow(w->window());
     pw->setFocus(Qt::OtherFocusReason);
     if (!wait([&] { return pw->hasFocus(); })) return failed("password-focus");
-    pw->setText("synthetic-onboarding-password");
+    if(!fixtureSetMaster(pw,"synthetic-onboarding-password"))return failed("secure-password-input");
     QLineEdit *submitField=pw;
     if (create) {
       pressEnter(pw);
       if (!wait([&] { return confirm->hasFocus(); }) || !w->settled()) return failed("confirmation-focus");
-      confirm->setText("synthetic-onboarding-password");
+      if(!fixtureSetMaster(confirm,"synthetic-onboarding-password"))return failed("secure-confirm-input");
       submitField=confirm;
     }
     auto *gateBar=w->findChild<QProgressBar*>("gateProgress");
@@ -152,10 +153,10 @@ inline bool onboardingTest(const QString &root) {
     ONBOARD_CHECK(command.open(QIODevice::WriteOnly|QIODevice::NewOnly) &&
                   command.write(script)==script.size() && fchmod(command.handle(),0700)==0);
     command.close();
-    pw->setText("synthetic draft");
+    ONBOARD_CHECK(fixtureSetMaster(pw,"synthetic draft"));
     retry->click();
-    ONBOARD_CHECK(pw->text()=="synthetic draft" && confirmation->isVisible() && retry->isEnabled());
-    pw->clear();
+    ONBOARD_CHECK(fixtureMasterEquals(pw,"synthetic draft") && confirmation->isVisible() && retry->isEnabled());
+    fixtureClearMaster(pw);
     retry->click();
     ONBOARD_CHECK(wait([&]{return !retry->isVisible() && !confirmation->isVisible();}));
     ONBOARD_CHECK(w.message().isEmpty() && pw->isVisible() && pw->text().isEmpty() && VaultDir("personal").inspect()==Presence::Absent);
@@ -201,13 +202,19 @@ inline bool onboardingTest(const QString &root) {
     ONBOARD_CHECK(shell.fixtureSlot()=="personal" && VaultDir("personal").inspect()==Presence::Absent);
     ONBOARD_CHECK(enter(shell.fixtureWindow(),true));
     ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureCatalogState().selected=="personal";}));
-    ONBOARD_CHECK(shell.fixtureWindow()->fixtureIdle());
+    ONBOARD_CHECK(shell.fixtureWindow()->fixtureBootUntilExplicitLock());
     ONBOARD_CHECK(wait([&]{return shell.fixtureWindow()->canSwitch();}));
     ONBOARD_CHECK(!shell.fixtureWindow()->findChild<QTreeWidget *>()->isVisible());
     auto *w = shell.fixtureWindow();
     auto *settings = w->findChild<QToolButton *>("vaultSettings");
     auto *pw = w->findChild<QLineEdit *>("password");
     ONBOARD_CHECK(settings && !settings->isVisible() && pw && pw->isVisible());
+    QApplication::setActiveWindow(&shell);
+    ONBOARD_CHECK(w->fixtureBootMissFocus()&&QApplication::focusWidget()==pw);
+    QTest::keyClicks(QApplication::focusWidget(),"synthetic-focus");
+    ONBOARD_CHECK(fixtureMasterEquals(pw,"synthetic-focus")&&pw->text()==QString(15,QChar(0x2022)));
+    fixtureClearMaster(pw);
+    std::fputs("MYPASS_ACTUAL_BOOT_MISS_PASSWORD_FOCUS_PASS\n",stderr);
     w->fixtureHelperDir(root);
     ONBOARD_CHECK(enter(w,false));
     ONBOARD_CHECK(shell.fixtureReady());
@@ -535,12 +542,12 @@ inline bool lockedInboxTest(const QString &root) {
     return w.settled();
   };
   auto enterVault = [&] {
-    master->setText("synthetic-inbox-pass");
+    if(!fixtureSetMaster(master,"synthetic-inbox-pass"))return false;
     button("enter")->click();
     return wait() && button("lock")->isVisible() && !deposit->isVisible();
   };
   ONBOARD_CHECK(wait() && deposit && !deposit->isVisible() && master && tree);
-  w.findChild<QLineEdit *>("confirmation")->setText("synthetic-inbox-pass");
+  ONBOARD_CHECK(fixtureSetMaster(w.findChild<QLineEdit *>("confirmation"),"synthetic-inbox-pass"));
   ONBOARD_CHECK(enterVault());
   button("lock")->click();
   ONBOARD_CHECK(wait() && enterVault() && tree->topLevelItemCount() == 0);
@@ -552,7 +559,7 @@ inline bool lockedInboxTest(const QString &root) {
   };
   const auto before = contents();
   ONBOARD_CHECK(!before.isEmpty());
-  master->setText("never-send-this");
+  ONBOARD_CHECK(fixtureSetMaster(master,"never-send-this"));
   QApplication::setActiveWindow(&w);
   deposit->click();
   ONBOARD_CHECK(wait());
@@ -628,7 +635,7 @@ inline bool linkPolicyWindowTest(const QString &root) {
     window.show();QApplication::setActiveWindow(&window);QCoreApplication::processEvents();
     auto *pw=window.findChild<QLineEdit*>("password");auto *enter=window.findChild<QPushButton*>("enter");
     if (!pw || !enter) return false;
-    pw->setText(QString::fromLatin1(pass));enter->click();
+    if(!fixtureSetMaster(pw,QString::fromLatin1(pass)))return false;enter->click();
     return wait([&]{return window.settled();}) && !pw->isVisible();
   };
   {
@@ -742,7 +749,7 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
   auto *window=shell.fixtureWindow();auto *pass=window->findChild<QLineEdit*>("password");
   auto *confirm=window->findChild<QLineEdit*>("confirmation");auto *enter=window->findChild<QPushButton*>("enter");
   if(!pass||!confirm||!enter||!pass->isVisible()||confirm->isVisible()==verify)return fail("password form mode");
-  pass->setText("synthetic-native-import-password");if(!verify)confirm->setText("synthetic-native-import-password");enter->click();
+  if(!fixtureSetMaster(pass,"synthetic-native-import-password")||(!verify&&!fixtureSetMaster(confirm,"synthetic-native-import-password")))return false;enter->click();
   auto *tree=window->findChild<QTreeWidget*>();
   if(!tree||!wait([&]{return window->settled()&&!pass->isVisible()&&shell.fixtureReady();}))return fail("vault create/unlock/registry receipt");
   if(!verify){
@@ -809,7 +816,7 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
           if(input&&input->echoMode()==QLineEdit::Password&&buttons&&buttons->button(QDialogButtonBox::Ok)){
             prompted=true;
             if(action==RejectProof)dialog->reject();
-            else{input->setText(QString::fromUtf8(proof));buttons->button(QDialogButtonBox::Ok)->click();}
+            else{if(!fixtureSetMaster(input,QString::fromUtf8(proof))){dialog->reject();return;}buttons->button(QDialogButtonBox::Ok)->click();}
             QApplication::setActiveWindow(&shell);
             QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});
             return;
@@ -942,7 +949,7 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
         if(row>=0)list->setCurrentRow(row,QItemSelectionModel::ClearAndSelect);
         if(row<0||!selectedLoginChoice(*list)||selectedLoginChoice(*list)->data(Qt::UserRole).toByteArray()!=importedRef||!edit->isVisible()){dialog->reject();return;}
       }
-      if(edit->isVisible())edit->setText("synthetic-native-import-password");
+      if(edit->isVisible())if(!fixtureSetMaster(edit,"synthetic-native-import-password")){dialog->reject();return;}
       auto ok=buttons->button(QDialogButtonBox::Ok);if(ok&&ok->isEnabled()){++approved;ok->click();QApplication::setActiveWindow(&shell);QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});}
     });
     poll.start(20);QFile ready(runtime+"/portable-fixture-ready");
@@ -972,7 +979,7 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
       key(row==0?Qt::Key_Home:Qt::Key_End);
       if(!selectedLoginChoice(*list))key(Qt::Key_Space);
       if(list->currentRow()!=row||!selectedLoginChoice(*list)||selectedLoginChoice(*list)->data(Qt::UserRole).toByteArray()!=ref||edit->isVisible()!=reprompt||ok->isEnabled()==reprompt){std::fputs("Portable fill fixture selection/reprompt visibility failed\n",stderr);poll.stop();dialog->reject();return;}
-      if(reprompt)edit->setText("synthetic-native-import-password");
+      if(reprompt)if(!fixtureSetMaster(edit,"synthetic-native-import-password")){dialog->reject();return;}
       if(!ok->isEnabled()){std::fputs("Portable fill fixture deliberate choice approval failed\n",stderr);poll.stop();dialog->reject();return;}
       std::fputs("PASS actual unselected Enter denied and deliberate keyboard login selected\n",stderr);poll.stop();ok->click();QApplication::setActiveWindow(&shell);QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});
     });
@@ -996,7 +1003,7 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
       auto dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog||dialog->objectName()!="portablePasskeyChooser")return;
       auto list=dialog->findChild<QListWidget*>();auto edit=dialog->findChild<QLineEdit*>();auto buttons=dialog->findChild<QDialogButtonBox*>();
       if(!list||list->count()!=1||!edit||!buttons){poll.stop();dialog->reject();return;}
-      edit->setText("synthetic-native-import-password");poll.stop();buttons->button(QDialogButtonBox::Ok)->click();QApplication::setActiveWindow(&shell);QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});
+      if(!fixtureSetMaster(edit,"synthetic-native-import-password")){dialog->reject();return;}poll.stop();buttons->button(QDialogButtonBox::Ok)->click();QApplication::setActiveWindow(&shell);QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});
     });
     QApplication::setActiveWindow(&shell);
     if(window->offerPasskey(pk,[&](const QByteArray *bytes,bool unavailable){
@@ -1045,7 +1052,7 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
         shown=true;
         if(cancel)dialog->reject();
         else{
-          edit->setText("synthetic-native-import-password");
+          if(!fixtureSetMaster(edit,"synthetic-native-import-password")){dialog->reject();return;}
           buttons->button(QDialogButtonBox::Ok)->click();
         }
         QApplication::setActiveWindow(&shell);
@@ -1123,7 +1130,7 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
       if(expectedId==id){expectedPublic=firstPublic;expectedHandle=firstHandle;}
       else if(expectedId==secondId){expectedPublic=secondPublic;expectedHandle=secondHandle;}
       else{dialog->reject();return;}
-      edit->setFocus(Qt::OtherFocusReason);edit->setText("synthetic-native-import-password");
+      edit->setFocus(Qt::OtherFocusReason);if(!fixtureSetMaster(edit,"synthetic-native-import-password")){dialog->reject();return;}
       if(ok->isEnabled()||edit->text().isEmpty()||selectedLoginChoice(*list)){dialog->reject();return;}
       list->setFocus(Qt::OtherFocusReason);
       if(list->currentItem()!=target||selectedLoginChoice(*list)){dialog->reject();return;}
@@ -1132,7 +1139,7 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
       // The same current row gained a deliberate selection. A current-row
       // change cannot clear the previously typed proof in this test.
       if(selectedLoginChoice(*list)!=target||!edit->text().isEmpty()||ok->isEnabled()){dialog->reject();return;}
-      edit->setText("synthetic-native-import-password");if(!ok->isEnabled()){dialog->reject();return;}
+      if(!fixtureSetMaster(edit,"synthetic-native-import-password")){dialog->reject();return;}if(!ok->isEnabled()){dialog->reject();return;}
       shown=true;ok->click();QApplication::setActiveWindow(&shell);
       QTimer::singleShot(0,window,[&shell]{QApplication::setActiveWindow(&shell);});
     });
@@ -1192,6 +1199,7 @@ int main(int argc, char **argv) {
   QTemporaryDir temp(QDir::tempPath() + "/mypass-qt-XXXXXX");
   if (!temp.isValid())
     return 2;
+  if (app.arguments().contains("--lost-ack-only")) return mp::secureActorLostAck(temp.path())?0:1;
   if (app.arguments().contains("--last-open-only")) return mp::rememberedOpenTest(temp.path())?0:1;
   if (app.arguments().contains("--locked-inbox")) {
     const bool ok = mp::lockedInboxTest(temp.path());

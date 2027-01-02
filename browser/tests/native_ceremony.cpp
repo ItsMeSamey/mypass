@@ -11,7 +11,7 @@ namespace {
 const QString origin="https://browser-enroll.test";
 const QString rp="browser-enroll.test";
 const QString fixedExtension="oheopgkmpamjmcmembcoineijcmpblhc";
-const QStringList companions{"detector-admission.mjs","feature-controller.mjs","feature-owner.mjs","fill.mjs","generate.mjs","generator-settings.mjs","launch.mjs","login-detector.js","login-fields.js","manifest.json","mypass-128.png","mypass-16.png","mypass-32.png","mypass-48.png","passkey-protocol.mjs","passkeys-isolated.js","passkeys-main.js","popup.css","popup.html","popup.mjs","worker.mjs"};
+const QStringList companions{"detector-admission.mjs","feature-controller.mjs","feature-owner.mjs","fill.mjs","generate.mjs","generator-settings.mjs","launch.mjs","login-detector.js","login-fields.js","manifest.json","mypass-128.png","mypass-16.png","mypass-32.png","mypass-48.png","passkey-protocol.mjs","passkeys-isolated.js","passkeys-main.js","popup.css","popup.html","popup.mjs","vault-list.mjs","worker.mjs"};
 const QByteArray page=R"HTML(<!doctype html><meta charset=utf-8><button id=go>Use synthetic passkey</button><script>
 window.fixtureMode='create';window.fixtureId='';window.fixtureResult=null;
 const bytes=s=>Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0));
@@ -141,12 +141,10 @@ int main(int argc,char**argv){
      if(name=="manifest.json"){
        auto value=QJsonDocument::fromJson(bytes).object();
        require(value.value("version")=="0.1.0"&&value.value("manifest_version").toInt()==3&&
-               value.value("permissions").toArray().contains("nativeMessaging")&&value.value("optional_host_permissions").toArray()==QJsonArray{"https://*/*"},"exact production extension identity/permissions");
-       // Same deliberate private synthetic grant as the historical genuine
-       // native fixture. The real user profile and browser grant are untouched.
-       value["host_permissions"]=QJsonArray{"https://*/*"};
+               value.value("permissions").toArray().contains("nativeMessaging")&&value.value("host_permissions").toArray()==QJsonArray{"https://*/*"}&&!value.contains("optional_host_permissions"),"exact production extension identity/permissions");
+       // Genuine production manifest and dynamic registry, no widened private header.
        require(!value.contains("content_scripts"),"actual production dynamic script owner only");
-       bytes=QJsonDocument(value).toJson(QJsonDocument::Compact);
+       // Keep exact shipped manifest bytes.
      }
      writeFile(extension+"/"+name,bytes);
    }
@@ -176,9 +174,9 @@ int main(int argc,char**argv){
    const auto ps=b.call("Target.attachToTarget",{{"targetId",popupTarget},{"flatten",true}}).value("sessionId").toString();require(!ps.isEmpty(),"exact action popup debug session");
    proveExtensionContext(b,ps,ext+"popup.html",fixedExtension,false);b.call("Page.enable",{},ps);
    b.wait(ps,"document.readyState==='complete'&&chrome.extension.getViews({type:'popup'}).includes(window)","actual browser action popup, not ordinary extension tab");
-   const QString geometryExpression=R"JS((()=>{const rect=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return {x:r.x,y:r.y,w:r.width,h:r.height,offsetW:e.offsetWidth,offsetH:e.offsetHeight,clientW:e.clientWidth,clientH:e.clientHeight,scrollW:e.scrollWidth,scrollH:e.scrollHeight,cssW:s.width,cssH:s.height}};return {innerW:innerWidth,innerH:innerHeight,outerW:outerWidth,outerH:outerHeight,dpr:devicePixelRatio,availW:screen.availWidth,availH:screen.availHeight,ready:document.readyState,sheets:document.styleSheets.length,viewportW:visualViewport?.width??null,viewportH:visualViewport?.height??null,root:rect(document.documentElement),body:rect(document.body),main:rect(document.querySelector('main')),nav:rect(document.querySelector('nav'))}})())JS";
+   const QString geometryExpression=R"JS((()=>{const rect=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return {x:r.x,y:r.y,w:r.width,h:r.height,offsetW:e.offsetWidth,offsetH:e.offsetHeight,clientW:e.clientWidth,clientH:e.clientHeight,scrollW:e.scrollWidth,scrollH:e.scrollHeight,cssW:s.width,cssH:s.height}};return {innerW:innerWidth,innerH:innerHeight,outerW:outerWidth,outerH:outerHeight,dpr:devicePixelRatio,availW:screen.availWidth,availH:screen.availHeight,ready:document.readyState,sheets:document.styleSheets.length,viewportW:visualViewport?.width??null,viewportH:visualViewport?.height??null,root:rect(document.documentElement),body:rect(document.body),main:rect(document.querySelector('main')),header:rect(document.querySelector('header'))}})())JS";
    const auto initialGeometry=b.eval(ps,geometryExpression).toObject();
-   const auto geometryMatches=[](const QJsonObject& g){const auto body=g.value("body").toObject(),root=g.value("root").toObject(),nav=g.value("nav").toObject();const int w=g.value("innerW").toInt(),h=g.value("innerH").toInt();const bool roomy=g.value("availW").toInt()>=1000&&g.value("availH").toInt()>=700;return w>=640&&w<=800&&h>=500&&h<=560&&(!roomy||(w==800&&h==560))&&root.value("offsetW").toInt()==800&&root.value("offsetH").toInt()==560&&root.value("clientW").toInt()==w&&root.value("clientH").toInt()==h&&body.value("offsetW").toInt()==w&&body.value("offsetH").toInt()==h&&body.value("scrollW").toInt()==w&&body.value("scrollH").toInt()==h&&nav.value("y").toInt()+nav.value("h").toInt()==h&&nav.value("w").toInt()==w;};
+   const auto geometryMatches=[](const QJsonObject& g){const auto body=g.value("body").toObject(),root=g.value("root").toObject(),header=g.value("header").toObject();const int w=g.value("innerW").toInt(),h=g.value("innerH").toInt();const bool roomy=g.value("availW").toInt()>=1000&&g.value("availH").toInt()>=700;return w>=320&&w<=460&&h>=480&&h<=560&&(!roomy||(w==460&&h==560))&&root.value("offsetW").toInt()==460&&root.value("offsetH").toInt()==560&&root.value("clientW").toInt()==w&&root.value("clientH").toInt()==h&&body.value("offsetW").toInt()==w&&body.value("offsetH").toInt()==h&&body.value("scrollW").toInt()==w&&body.value("scrollH").toInt()==h&&header.value("y").toInt()==0&&header.value("h").toInt()==48&&header.value("w").toInt()==w;};
    const auto initialBytes=QJsonDocument(initialGeometry).toJson(QJsonDocument::Compact);
    std::fprintf(stderr,"Actual action popup initial geometry: %s\n",initialBytes.constData());
    writeFile(out+"/actual-action-geometry-initial.json",initialBytes);
@@ -191,9 +189,13 @@ int main(int argc,char**argv){
      writeFile(out+"/actual-action-geometry-frames.json",QJsonDocument(samples).toJson(QJsonDocument::Indented));
      try{b.screenshot(ps,"actual-action-geometry-red.png");}catch(const std::exception&){std::fputs("Actual popup diagnostic screenshot unavailable\n",stderr);}
    }
-   require(geometryMatches(initialGeometry),"actual action popup intrinsic preferred 800 by 560 and responsive browser-constrained native viewport");
-   const QString fitShell=R"JS((()=>{const body=document.body,main=document.querySelector("main"),nav=document.querySelector("nav"),root=document.documentElement;const fits=e=>{if(e.getClientRects().length===0)return true;const r=e.getBoundingClientRect(),hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return r.width>0&&r.height>0&&r.left>=0&&r.top>=0&&r.right<=innerWidth&&r.bottom<=innerHeight&&!!hit&&e.contains(hit)};return body.offsetWidth===innerWidth&&body.offsetHeight===innerHeight&&root.clientWidth===innerWidth&&root.clientHeight===innerHeight&&getComputedStyle(root).overflow==="hidden"&&scrollX===0&&scrollY===0&&main.scrollWidth<=main.clientWidth&&nav.getBoundingClientRect().bottom===innerHeight&&[...document.querySelectorAll("header button, nav button,[role=tabpanel]:not([hidden]) button,[role=tabpanel]:not([hidden]) textarea,[role=tabpanel]:not([hidden]) input")].every(fits)})())JS";
+   require(geometryMatches(initialGeometry),"actual action popup intrinsic preferred 460 by 560 and responsive browser-constrained native viewport");
+   const QString fitShell=R"JS((()=>{const body=document.body,main=document.querySelector("main"),header=document.querySelector("header"),root=document.documentElement;const fits=e=>{if(e.getClientRects().length===0)return true;const r=e.getBoundingClientRect(),hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return r.width>0&&r.height>0&&r.left>=0&&r.top>=0&&r.right<=innerWidth&&r.bottom<=innerHeight&&!!hit&&e.contains(hit)};return body.offsetWidth===innerWidth&&body.offsetHeight===innerHeight&&root.clientWidth===innerWidth&&root.clientHeight===innerHeight&&getComputedStyle(root).overflow==="hidden"&&scrollX===0&&scrollY===0&&main.scrollWidth<=main.clientWidth&&header.getBoundingClientRect().top===0&&header.getBoundingClientRect().bottom===48&&[...document.querySelectorAll("header button,[role=tabpanel]:not([hidden]) button,[role=tabpanel]:not([hidden]) textarea,[role=tabpanel]:not([hidden]) input")].every(fits)})())JS";
    b.truth(ps,fitShell,"actual first-open every visible native popup control fits and is hit-testable");
+   b.truth(ws,"(async()=>await chrome.permissions.contains({origins:['https://*/*']}))()","actual existing required HTTPS permission without a prompt");
+   b.truth(ps,"new Promise(resolve=>{const end=performance.now()+6500;const poll=()=>{const list=document.getElementById('vaultRows');if(!list.hidden&&list.children.length>=3)resolve(true);else if(performance.now()>end)resolve(false);else setTimeout(poll,30)};poll()})","actual unlocked synthetic list with no sign-in fields");
+   b.truth(ps,"(()=>{const list=document.getElementById('vaultRows'),t=list.textContent,probe=document.createElement('span');probe.style.color=document.documentElement.style.getPropertyValue('--accent');document.body.append(probe);const expected=getComputedStyle(probe).color;probe.remove();return list.children.length===3&&t.includes('ordinary-user')&&t.includes('imported')&&t.includes('fixture-user')&&!t.includes('ordinary-secret')&&!t.includes('synthetic private note')&&document.getElementById('fill').hidden&&document.getElementById('open').hidden&&document.querySelectorAll('[role=tab]').length===2&&!document.getElementById('settingsTab')&&!!document.documentElement.style.getPropertyValue('--accent')&&getComputedStyle(document.querySelector('.brand-accent')).fill===expected})()","actual metadata-only normal/imported/registered list and native accent");
+
    b.truth(ps,"(()=>{document.getElementById('generatorTab').focus();return document.activeElement.id==='generatorTab'})()","actual generator tab focus");b.enter(ps);
    b.wait(ps,"document.getElementById('password').value.length===48&&document.getElementById('simple').checked","actual desktop to browser settings read");
    b.truth(ps,"(()=>{const p=document.getElementById('password');return !/[01IlO•]/ .test(p.value)&&p.scrollHeight<=p.clientHeight&&p.scrollWidth<=p.clientWidth})()","actual readable complete generated value");
@@ -214,11 +216,11 @@ int main(int argc,char**argv){
    b.eval(ps,"document.getElementById('vaultTab').focus()");b.enter(ps);b.eval(ps,"document.getElementById('generatorTab').focus()");b.enter(ps);
    b.wait(ps,"document.getElementById('password').value.length===32&&document.querySelectorAll('fieldset input')[0].checked&&[...document.querySelectorAll('fieldset input')].slice(1).every(x=>!x.checked)&&document.getElementById('simple').checked&&/^[a-km-z]{32}$/.test(document.getElementById('password').value)","actual desktop to browser every generator field refresh");
    b.screenshot(ps,"actual-action-generator.png");
-   b.eval(ps,"document.getElementById('settingsTab').focus()");b.enter(ps);
-   b.wait(ps,"!document.getElementById('settingsPanel').hidden&&!document.getElementById('detect').disabled","actual settings tab active");
-   b.truth(ps,fitShell,"actual settings visible native controls fit and are hit-testable");
-   b.truth(ps,"document.querySelector('nav').getBoundingClientRect().bottom===innerHeight","actual bottom navigation stays inside native popup across tabs");
-   const auto afterTabs=b.eval(ps,geometryExpression).toObject();require(geometryMatches(afterTabs)&&afterTabs.value("innerW")==initialGeometry.value("innerW")&&afterTabs.value("innerH")==initialGeometry.value("innerH")&&afterTabs.value("body")==initialGeometry.value("body")&&afterTabs.value("nav")==initialGeometry.value("nav"),"actual exact native shell stable after deliberate tab switches");
+   b.eval(ps,"document.getElementById('vaultTab').focus()");b.enter(ps);
+   b.wait(ps,"!document.getElementById('vaultPanel').hidden","actual vault header switch");
+   b.truth(ps,fitShell,"actual visible compact controls fit and are hit-testable");
+   b.truth(ps,"document.getElementById('generatorTab').getBoundingClientRect().right>=innerWidth-20&&!document.getElementById('settingsTab')","generator top-right and no settings");
+   const auto afterTabs=b.eval(ps,geometryExpression).toObject();require(geometryMatches(afterTabs)&&afterTabs.value("innerW")==initialGeometry.value("innerW")&&afterTabs.value("innerH")==initialGeometry.value("innerH")&&afterTabs.value("body")==initialGeometry.value("body")&&afterTabs.value("header")==initialGeometry.value("header"),"actual exact native shell stable after deliberate tab switches");
    require(b.call("Target.closeTarget",{{"targetId",popupTarget}}).value("success").toBool(),"exact private action popup closed");
    require(vaultDigest(data)==before,"generator settings route never mutates synthetic vault");
    std::puts("MYPASS_GENUINE_PRIVATE_BRAVE_ACTION_POPUP_NATIVE_SHARED_GENERATOR_PASS");

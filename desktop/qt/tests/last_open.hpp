@@ -19,8 +19,8 @@ inline bool rememberedOpenChild(bool seed) {
   auto button=[&](const char *id){return w->findChild<QPushButton*>(id);};
   OPEN_CHECK(tree&&password&&button("enter")&&button("lock")&&password->isVisible()&&!tree->isVisible());
   const auto enter=[&](bool fresh=false){
-    QApplication::setActiveWindow(&shell);password->setText("remember-open-synthetic-password");
-    if(fresh){auto *confirm=w->findChild<QLineEdit*>("confirmation");if(!confirm||!confirm->isVisible())return false;confirm->setText(password->text());}
+    QApplication::setActiveWindow(&shell);if(!fixtureSetMaster(password,"remember-open-synthetic-password"))return false;
+    if(fresh){auto *confirm=w->findChild<QLineEdit*>("confirmation");if(!confirm||!confirm->isVisible())return false;if(!fixtureSetMaster(confirm,"remember-open-synthetic-password"))return false;}
     button("enter")->click();return wait([&]{return w->settled()&&button("lock")->isVisible()&&tree->isVisible()&&shell.fixtureReady();});
   };
   const auto locked=[&]{w->deactivate();return wait([&]{return w->canSwitch()&&password->isVisible()&&shell.fixtureReady();});};
@@ -103,12 +103,12 @@ inline bool rememberedOpenChild(bool seed) {
   shell.resize(480,540);QCoreApplication::processEvents();auto *back=w->findChild<QToolButton*>("backToList");OPEN_CHECK(back&&back->isVisible());back->click();
   OPEN_CHECK(stored().isEmpty()&&locked()&&enter()&&w->fixtureSelected().id==Id{});
   // Explicitly leave the old card closed on a delayed unlock callback.
-  password->setText({});OPEN_CHECK(locked());password->setText("remember-open-synthetic-password");button("enter")->click();w->deactivate();
+  fixtureClearMaster(password);OPEN_CHECK(locked());if(!fixtureSetMaster(password,"remember-open-synthetic-password"))return false;button("enter")->click();w->deactivate();
   OPEN_CHECK(wait([&]{return w->canSwitch();})&&stored().isEmpty()&&enter()&&w->fixtureSelected().id==Id{});
   // Actual submitted gate returns pending, then takes the same local
   // deadline-cancel branch. No fake result or automatic retry.
   OPEN_CHECK(locked());w->fixtureExpireNextGateWait();
-  password->setText("remember-open-synthetic-password");button("enter")->click();
+  if(!fixtureSetMaster(password,"remember-open-synthetic-password"))return false;button("enter")->click();
   OPEN_CHECK(wait([&]{return w->canSwitch();})&&w->fixtureGateCanceledAfterAdmission()&&
     stored().isEmpty()&&enter()&&w->fixtureSelected().id==Id{});
   std::fputs("PASS remembered open actual pending gate deadline-cancel and explicit fresh admission\n",stderr);
@@ -129,8 +129,8 @@ inline bool rememberedOpenChild(bool seed) {
   QSettings("ItsMeSamey","MyPass").setValue("open-item/"+otherStay+"/"+QString::fromLatin1(hexId(catalog.vaults.front().origin)),idbytes(originalLogin.id));
   auto openOther=[&](Window *target,bool fresh){
     auto *pw=target->findChild<QLineEdit*>("password");auto *submit=target->findChild<QPushButton*>("enter");
-    if(!pw||!submit)return false;QApplication::setActiveWindow(&shell);pw->setText("remember-open-synthetic-password");
-    if(fresh){auto *confirm=target->findChild<QLineEdit*>("confirmation");if(!confirm)return false;confirm->setText(pw->text());}
+    if(!pw||!submit)return false;QApplication::setActiveWindow(&shell);if(!fixtureSetMaster(pw,"remember-open-synthetic-password"))return false;
+    if(fresh){auto *confirm=target->findChild<QLineEdit*>("confirmation");if(!confirm)return false;if(!fixtureSetMaster(confirm,"remember-open-synthetic-password"))return false;}
     submit->click();return wait([&]{return target->settled()&&target->findChild<QTreeWidget*>()->isVisible()&&shell.fixtureReady();});
   };
   OPEN_CHECK(openOther(other,true)&&other->fixtureSelected().id==Id{}&&stored()==idbytes(originalLogin.id));

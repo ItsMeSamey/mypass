@@ -16,6 +16,12 @@ pub fn now() -> u64 {
 
 pub enum Op {
     #[cfg(target_os="linux")]
+    UnlockBoot(Id,Secret),
+    #[cfg(target_os="linux")]
+    BootMaterial,
+    #[cfg(target_os="linux")]
+    BrowserList(Id,u32),
+    #[cfg(target_os="linux")]
     SshIdentities,
     #[cfg(target_os="linux")]
     SshSign(ItemRef,u32,Secret,Secret),
@@ -45,6 +51,19 @@ pub enum Op {
     DesktopFillDiscover(crate::portable_web_login::Query),
     DesktopFillSelected(crate::portable_web_login::Query,ItemRef,Option<Secret>),
     DesktopPasskeyAssert(crate::portable_ceremony::DesktopRequest,ItemRef,Vec<u8>,Secret),
+}
+impl Op {
+    pub(crate) fn auth_gate(&self)->bool{
+        #[cfg(target_os="linux")]
+        if matches!(self,Self::UnlockBoot(..)){return true;}
+        matches!(self,Self::Unlock(..)|Self::Create(_))
+    }
+    pub(crate) fn boot_disclosure(&self)->bool{
+        #[cfg(target_os="linux")]
+        {matches!(self,Self::UnlockBoot(..)|Self::BootMaterial|Self::BrowserList(..))}
+        #[cfg(not(target_os="linux"))]
+        {false}
+    }
 }
 pub struct Request {
     pub id: Id, pub durable: Id, pub expected: Id, pub deadline: u64, pub op: Op,
@@ -141,6 +160,22 @@ impl Request {
         }
         let p = &b[59..];
         let op = match b[42] {
+            #[cfg(target_os="linux")]
+            54 if matches!(p.len(),64|176) => {
+                if p.len()==176&&!p[64..128].iter().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()){
+                    return Err(Error::Invalid);
+                }
+                Op::UnlockBoot(id(&p[..16])?,Zeroizing::new(p[16..].to_vec()))
+            }
+            #[cfg(target_os="linux")]
+            55 if p.is_empty()=>Op::BootMaterial,
+            #[cfg(target_os="linux")]
+            56 if p.len()==20=>{
+                let owner:Id=p[..16].try_into().map_err(|_|Error::Invalid)?;
+                let offset=u32::from_le_bytes(p[16..].try_into().map_err(|_|Error::Invalid)?);
+                if (owner==[0;16])!=(offset==0)||offset>crate::history::LIMIT as u32{return Err(Error::Invalid);}
+                Op::BrowserList(owner,offset)
+            }
             1 | 2 if (1..=1024).contains(&p.len()) => {
                 let pass = Zeroizing::new(p.to_vec());
                 if b[42] == 1 { Op::Create(pass) } else { Op::Unlock(pass,None) }

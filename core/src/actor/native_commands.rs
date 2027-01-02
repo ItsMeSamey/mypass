@@ -147,6 +147,8 @@ impl Commands {
         }
         let payload = match r.op {
             Op::Create(_) | Op::Unlock(..) => return Err(Error::Invalid),
+            #[cfg(target_os="linux")]
+            Op::UnlockBoot(..)|Op::BootMaterial|Op::BrowserList(..) => return Err(Error::Unavailable),
             #[cfg(all(feature = "centeral", target_os = "linux"))]
             Op::Exchange(_) | Op::ExchangePortable(_) => return Err(Error::Unavailable), // no legacy fallback
             Op::ImportPlan(plan) => {

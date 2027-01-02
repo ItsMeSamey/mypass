@@ -1,14 +1,14 @@
-// Independent feature ownership under a shared optional HTTPS host grant.
+// Automatic feature ownership under the actual browser-granted HTTPS scope.
 // Only the extension worker initializes/writes this one durable setting.
 export const policyKey='mypass.features.v1'
 export const hostAccess=Object.freeze({origins:Object.freeze(['https://*/*'])})
 export const passkeyIds=Object.freeze({ids:Object.freeze(['mypass-passkey-isolated','mypass-passkey-main'])})
 export const detectorIds=Object.freeze({ids:Object.freeze(['mypass-login-detector'])})
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-export function passkeyScripts(){
+export function passkeyScripts(matches=hostAccess.origins){
   return [
-    {id:passkeyIds.ids[0],js:['passkeys-isolated.js'],matches:hostAccess.origins.slice(),runAt:'document_start',allFrames:false,world:'ISOLATED',persistAcrossSessions:true},
-    {id:passkeyIds.ids[1],js:['passkeys-main.js'],matches:hostAccess.origins.slice(),runAt:'document_start',allFrames:false,world:'MAIN',persistAcrossSessions:true}
+    {id:passkeyIds.ids[0],js:['passkeys-isolated.js'],matches:[...matches],runAt:'document_start',allFrames:false,world:'ISOLATED',persistAcrossSessions:true},
+    {id:passkeyIds.ids[1],js:['passkeys-main.js'],matches:[...matches],runAt:'document_start',allFrames:false,world:'MAIN',persistAcrossSessions:true}
   ]
 }
 export function detectorScripts(matches){
@@ -75,12 +75,14 @@ export async function changePolicy(api,before,feature,enabled){
 // No permission request or script mutation is hidden here. The worker must
 // synchronously fence the returned revision against removal events and
 // document retirement immediately before connecting/publishing.
-export async function currentPasskeyOwner(api){
+export async function currentPasskeyOwner(api,origin){
   try{
-    const before=await readPolicy(api)
-    if(!before.passkeys||await api.permissions.contains(hostAccess)!==true)return null
-    if(!exactScripts(await api.scripting.getRegisteredContentScripts(passkeyIds),passkeyScripts()))return null
-    if(await api.permissions.contains(hostAccess)!==true)return null
+    const before=await readPolicy(api),matches=await grantedDetectionMatches(api)
+    if(!before.passkeys||!matches.length||typeof origin!=='string'||!origin.startsWith('https://'))return null
+    const grant={origins:[origin+'/*']}
+    if(await api.permissions.contains(grant)!==true)return null
+    if(!exactScripts(await api.scripting.getRegisteredContentScripts(passkeyIds),passkeyScripts(matches)))return null
+    if(await api.permissions.contains(grant)!==true)return null
     const after=await readPolicy(api)
     if(!after.passkeys||after.passkeyRevision!==before.passkeyRevision)return null
     return before.passkeyRevision
@@ -89,7 +91,18 @@ export async function currentPasskeyOwner(api){
 // These patterns are granted by the actual browser, never a page or a guess.
 // Reuse exact HTTPS patterns without widening them to all sites.
 export async function grantedDetectionMatches(api){
+  const broad=await api.permissions.contains(hostAccess)
+  if(typeof broad!=='boolean')throw Error('Unknown host access')
+  if(broad)return [...hostAccess.origins]
   const grants=await api.permissions.getAll()
   if(!Array.isArray(grants?.origins))throw Error('Unknown host access')
-  return [...new Set(grants.origins.filter(p=>typeof p==='string'&&/^https:\/\/[^\s\/?#]+\/\*$/.test(p)))].sort()
+  const matches=new Set()
+  for(const pattern of grants.origins){
+    if(typeof pattern!=='string')continue
+    const match=pattern.match(/^(?:https|\*):\/\/([^\s\/?#]+)\/\*$/)
+    if(!match||match[1]==='*')continue
+    const projected='https://'+match[1]+'/*'
+    if(await api.permissions.contains({origins:[projected]})===true)matches.add(projected)
+  }
+  return [...matches].sort()
 }

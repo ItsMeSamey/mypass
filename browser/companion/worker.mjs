@@ -1,5 +1,6 @@
 import {fill} from './fill.mjs'
 import {generatorController} from './generator-settings.mjs'
+import {requestList} from './vault-list.mjs'
 const generator=generatorController(chrome)
 
 // Browser popups close when desktop MyPass takes focus. Keep one request in memory.
@@ -69,7 +70,7 @@ async function wakeActive(){
 }
 async function nativeOwner(sender,generation,documentGeneration){
   for(let i=0;i<2;++i){
-    const owner=await features.passkeyOwner()
+    const owner=await features.passkeyOwner(sender.origin)
     if(!owner||!await passkeyDocument(sender,documentGeneration)||generation!==nativeGeneration||
       documentGeneration!==nativeTabGeneration(sender?.tab?.id))return null
     if(owner.epoch===features.epoch())return owner
@@ -77,18 +78,12 @@ async function nativeOwner(sender,generation,documentGeneration){
   return null
 }
 const popupSender=sender=>sender?.id===chrome.runtime.id&&!sender.tab&&sender.url===chrome.runtime.getURL('popup.html')
-const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 chrome.runtime.onMessage.addListener((message,sender,reply)=>{
   const keys=Object.keys(message??{}).sort().join(',')
+  if(popupSender(sender)&&message?.action==='vault-list'){requestList(chrome,message).then(reply,()=>reply(null));return true}
   if(popupSender(sender)&&message?.action==='generator-settings'){generator(message).then(reply,()=>reply(null));return true}
   if(popupSender(sender)&&message?.action==='feature-status'&&keys==='action'){
     features.status().then(value=>{reply(value);void wakeActive()},()=>reply(null));return true
-  }
-  if(popupSender(sender)&&message?.action==='feature-set'&&keys==='action,enabled,feature,revision'&&
-    message.feature==='detect'&&typeof message.enabled==='boolean'&&
-    typeof message.revision==='string'&&uuid.test(message.revision)){
-    features.set(message.feature,message.enabled,message.revision)
-      .then(value=>{reply(value);void wakeActive()},()=>reply(null));return true
   }
   if(!['detector-ready','detector-state'].includes(message?.action))return false
   const id=sender?.tab?.id,generation=tabGeneration(id),epoch=features.epoch()

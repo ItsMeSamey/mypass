@@ -251,7 +251,7 @@ static void exercise(Scenario &f, bool reading) {
               !w.message().contains("NOT FOR DISPLAY"));
     };
     auto auth = [&] {
-      pw->setText("invented-test-only");
+      REQUIRE(fixtureSetMaster(pw,"invented-test-only"));
       button("enter")->click();
       wait();
     };

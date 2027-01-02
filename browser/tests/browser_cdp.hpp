@@ -39,7 +39,7 @@ struct Browser {
           const QString& realExtension={},const QHash<QString,QByteArray>& ceremonyRoutes={}):source(src),out(output),extension(realExtension),nativeRoutes(ceremonyRoutes){
     require(extension.isEmpty()==nativeRoutes.isEmpty(),"matching private extension/route mode");
     require(QDir(profile).exists()&&QDir(profile).entryList(QDir::AllEntries|QDir::NoDotAndDotDot).isEmpty(),"fresh private profile");
-    for(const auto& name:QStringList{"popup.html","popup.css","popup.mjs","fill.mjs","login-fields.js","generate.mjs","generator-settings.mjs","launch.mjs","mypass-32.png"})assets.insert(name,readFile(source+"/"+name));
+    for(const auto& name:QStringList{"popup.html","popup.css","popup.mjs","fill.mjs","login-fields.js","generate.mjs","generator-settings.mjs","vault-list.mjs","launch.mjs","mypass-32.png"})assets.insert(name,readFile(source+"/"+name));
     int a[2],b[2]; require(::pipe2(a,O_CLOEXEC)==0&&::pipe2(b,O_CLOEXEC)==0,"private pipes");
     int childIn=::fcntl(a[0],F_DUPFD_CLOEXEC,10),childOut=::fcntl(b[1],F_DUPFD_CLOEXEC,10);
     require(childIn>=10&&childOut>=10,"private fd duplication");

@@ -1,3 +1,4 @@
+import {nativeError} from './vault-list.mjs'
 export function validSettings(v){
   return !!v&&Object.keys(v).sort().join(',')==='avoid,classes,length'&&
     Number.isInteger(v.length)&&v.length>=12&&v.length<=64&&Number.isInteger(v.classes)&&v.classes>=1&&v.classes<=15&&typeof v.avoid==='boolean'
@@ -18,7 +19,7 @@ export function generatorController(api){
     const request=settingsRequest(message)
     if(!request)return Promise.resolve(null)
     const work=tail.then(async()=>{
-      try{const result=await api.runtime.sendNativeMessage('dev.itsmesamey.mypass',request);return validSettings(result)?result:null}catch{return null}
+      try{const result=await api.runtime.sendNativeMessage('dev.itsmesamey.mypass',request);return validSettings(result)?result:result?.error==='settings-unavailable'?{error:'settings-unavailable'}:{error:'host-denied'}}catch(error){return {error:nativeError(error)}}
     })
     tail=work.catch(()=>{});return work
   }

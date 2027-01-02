@@ -19,17 +19,15 @@ export function createFeatureController(api,{retireNative,invalidateDetectors,ta
   const serial=job=>{const work=tail.then(job);tail=work.catch(()=>{});return work}
   async function reconcile(){
     let state=await initializePolicy(api)
-    const hasBroad=await api.permissions.contains(hostAccess)
-    if(typeof hasBroad!=='boolean')throw Error('Unknown host access')
-    if(hasBroad){
-      if(!exactScripts(await registered(api,passkeyIds),passkeyScripts())){retireNative();await replaceScripts(api,passkeyIds,passkeyScripts())}
-      if(await api.permissions.contains(hostAccess)!==true)throw Error('Passkey host permission changed')
-      if(!state.passkeys)state=await changePolicy(api,state,'passkeys',true)
-    }else if(state.passkeys){retireNative();state=await changePolicy(api,state,'passkeys',false)}
-    // Browser permission events do not prove who initiated a grant.
-    // Disable retires feature scripts and native owners, never site access.
-    if(!hasBroad)await replaceScripts(api,passkeyIds,[])
-    const matches=state.detect?await grantedDetectionMatches(api):[]
+    const matches=await grantedDetectionMatches(api)
+    const expected=matches.length?passkeyScripts(matches):[]
+    if(!exactScripts(await registered(api,passkeyIds),expected)){
+      retireNative();await replaceScripts(api,passkeyIds,expected)
+    }
+    const checked=await grantedDetectionMatches(api)
+    if(checked.length!==matches.length||checked.some((match,i)=>match!==matches[i]))throw Error('Host permission changed')
+    if(state.passkeys!==Boolean(matches.length))state=await changePolicy(api,state,'passkeys',Boolean(matches.length))
+    if(!state.detect){invalidateDetectors();state=await changePolicy(api,state,'detect',true)}
     await replaceScripts(api,detectorIds,detectorScripts(matches))
     return state
   }
@@ -40,29 +38,18 @@ export function createFeatureController(api,{retireNative,invalidateDetectors,ta
       matches:(await grantedDetectionMatches(api)).length}
   }
   function status(){return serial(statusInner)}
-  function set(feature,enabled,revision){
-    // The message listener already authenticated the explicit popup sender.
-    if(feature!=='detect')return Promise.reject(Error('Passkeys follow browser site access'))
-    if(feature==='detect'&&!enabled)invalidateDetectors()
-    return serial(async()=>{
-      let state=await initializePolicy(api)
-      if(state.revision!==revision)throw Error('Feature ownership changed')
-      state=await changePolicy(api,state,feature,enabled)
-      return statusInner()
-    })
-  }
   function permissionsChanged(added,event){
     ++permissionEpoch
-    if(!added&&event?.origins?.includes(broad))retireNative()
+    if(!added&&event?.origins?.some(origin=>origin===broad||origin==='*://*/*'||origin==='<all_urls>'))retireNative()
     invalidateDetectors()
     return serial(reconcile)
   }
-  async function passkeyOwner(){
+  async function passkeyOwner(origin){
     await tail.catch(()=>{})
     // Unrelated permission events may invalidate an in-flight lookup. Retry
     // once against the current owner; never use a stale permission result.
     for(let i=0;i<2;++i){
-      const epoch=permissionEpoch,revision=await currentPasskeyOwner(api)
+      const epoch=permissionEpoch,revision=await currentPasskeyOwner(api,origin)
       if(epoch===permissionEpoch)return revision?{revision,epoch}:null
     }
     return null
@@ -89,5 +76,5 @@ export function createFeatureController(api,{retireNative,invalidateDetectors,ta
       return true
     }catch{return false}
   }
-  return {status,set,permissionsChanged,passkeyOwner,wake,epoch:()=>permissionEpoch,startup:()=>serial(reconcile)}
+  return {status,permissionsChanged,passkeyOwner,wake,epoch:()=>permissionEpoch,startup:()=>serial(reconcile)}
 }

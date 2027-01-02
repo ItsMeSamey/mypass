@@ -8,7 +8,7 @@ const ready={action:'detector-ready',revision},status={action:'detector-state',r
 function fixture(){
  let policy={detect:true,passkeys:false,revision,detectRevision:revision,passkeyRevision:revision},grant=true,resolveRegistry=null
  const tab={id:9,status:'complete',url:sender.url},matches=[origin+'/*'],seen=[]
- const api={runtime:{id:'extension'},storage:{local:{get:async()=>({[policyKey]:{...policy}})}},permissions:{contains:async request=>{seen.push(request);return grant},getAll:async()=>({origins:matches})},scripting:{getRegisteredContentScripts:async()=>resolveRegistry?await resolveRegistry:detectorScripts(matches)},tabs:{get:async id=>{assert.equal(id,9);return tab}}}
+ const api={runtime:{id:'extension'},storage:{local:{get:async()=>({[policyKey]:{...policy}})}},permissions:{contains:async request=>{seen.push(request);return grant&&(request.origins[0]!=='https://*/*'||matches.includes('https://*/*'))},getAll:async()=>({origins:matches})},scripting:{getRegisteredContentScripts:async()=>resolveRegistry?await resolveRegistry:detectorScripts(matches)},tabs:{get:async id=>{assert.equal(id,9);return tab}}}
  return {api,tab,seen,matches,disable:()=>{policy={...policy,detect:false}},revoke:()=>grant=false,delay:value=>resolveRegistry=value}
 }
 test('exact original browser sender and already granted site admit advisory detector only',async()=>{
@@ -16,7 +16,7 @@ test('exact original browser sender and already granted site admit advisory dete
   const f=fixture();f.tab.status=state
   assert.deepEqual(await currentDetectorOwner(f.api,sender,ready),{tabId:9,documentId:'document-a',revision})
   assert.deepEqual(await currentDetectorOwner(f.api,sender,status),{tabId:9,documentId:'document-a',revision})
-  assert.deepEqual(f.seen,Array(4).fill({origins:[origin+'/*']}))
+  assert.deepEqual(f.seen,Array(2).fill([{origins:[origin+'/*']},{origins:['https://*/*']},{origins:[origin+'/*']},{origins:[origin+'/*']}]).flat())
  }
 })
 test('caller fields, foreign frame, stale tab, wrong grant and owner changes deny',async()=>{

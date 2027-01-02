@@ -13,17 +13,17 @@ function fake({grant=true,scripts=passkeyScripts(),state,origins=['https://*/*']
 }
 test('default detection preserves only exact existing passkey consent',async()=>{
   const ready=fake(),p=await initializePolicy(ready.api)
-  assert.equal(p.detect,true);assert.equal(p.passkeys,true);assert.equal(await currentPasskeyOwner(ready.api),p.passkeyRevision)
+  assert.equal(p.detect,true);assert.equal(p.passkeys,true);assert.equal(await currentPasskeyOwner(ready.api,'https://login.example.test'),p.passkeyRevision)
   for(const f of [fake({scripts:[passkeyScripts()[0]]}),fake({grant:false}),fake({scripts:[{...passkeyScripts()[0],allFrames:true},passkeyScripts()[1]]})]){
     const p=await initializePolicy(f.api)
-    assert.equal(p.detect,true);assert.equal(p.passkeys,false);assert.equal(await currentPasskeyOwner(f.api),null)
+    assert.equal(p.detect,true);assert.equal(p.passkeys,false);assert.equal(await currentPasskeyOwner(f.api,'https://login.example.test'),null)
   }
 })
 test('durable passkey retirement cannot regain ownership from stale scripts',async()=>{
   const f=fake(),p=await initializePolicy(f.api),off=await changePolicy(f.api,p,'passkeys',false)
   assert.equal(off.detect,true);assert.notEqual(off.revision,p.revision)
   assert.deepEqual(await initializePolicy(f.api),off)
-  assert.equal(await currentPasskeyOwner(f.api),null)
+  assert.equal(await currentPasskeyOwner(f.api,'https://login.example.test'),null)
   assert.deepEqual(await readPolicy(f.api),off)
   await assert.rejects(changePolicy(f.api,p,'passkeys',true))
 })
@@ -33,7 +33,7 @@ test('owner rechecks durable setting and permission after pending script lookup'
     let enter,release
     const entered=new Promise(r=>enter=r),pending=new Promise(r=>release=r)
     f.api.scripting.getRegisteredContentScripts=async()=>{enter();await pending;return passkeyScripts()}
-    const owner=currentPasskeyOwner(f.api);await entered
+    const owner=currentPasskeyOwner(f.api,'https://login.example.test');await entered
     if(retire==='setting')await changePolicy(f.api,p,'passkeys',false)
     else f.setGrant(false)
     release();assert.equal(await owner,null)
@@ -41,6 +41,7 @@ test('owner rechecks durable setting and permission after pending script lookup'
 })
 test('detector registry uses exact already-granted HTTPS patterns without broadening',async()=>{
   const f=fake({origins:['http://example.test/*','https://login.example.test/*','https://login.example.test/*','https://*.other.test/*','file:///*']})
+  f.api.permissions.contains=async({origins})=>origins[0]!=='https://*/*'
   const matches=await grantedDetectionMatches(f.api)
   assert.deepEqual(matches,['https://*.other.test/*','https://login.example.test/*'])
   const script=detectorScripts(matches)

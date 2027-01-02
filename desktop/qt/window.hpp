@@ -4,8 +4,13 @@
 #include "favicon.hpp"
 #include "browser_request.hpp"
 #include "session_key.hpp"
+#include "locked_password.hpp"
+#include "locked_display.hpp"
 #include "session_policy.hpp"
 #include <QtWidgets>
+#ifdef MYPASS_TEST_BOOT_ORDER
+#include <QSemaphore>
+#endif
 #if defined(MYPASS_MYSYNC_API) && !defined(MYPASS_TEST_HARNESS)
 #include <mysync.h>
 #endif
@@ -634,6 +639,7 @@ class ClipboardLease final : public QObject {
     return true;
   }
 public:
+  void expireForHibernate(){expire();}
   static ClipboardLease &instance() {
     static auto *owner = new ClipboardLease;
     return *owner;
@@ -667,22 +673,32 @@ class Window final : public QWidget {
   const bool createOnly = false;
   Id expectedOrigin{}; // worker only
   bool unsafe = false, recoveryOnly = false, requiresUnlock = false;
-  QTimer idle, codeTimer, syncWake, syncRetry, iconRefresh;
+  QTimer codeTimer, syncWake, syncRetry, iconRefresh;
   SessionKey cache;
-  QAction *resume = nullptr;
-  bool keep = false;
-  static constexpr int hourMs = 60 * 60 * 1000;
-  qint64 lockAt = 0, renewedAt = -60000;
-  void refreshIdle(qint64 now) {
-    if (keep) { idle.stop(); return; }
-    if (now >= 0 && now - renewedAt >= 30000) {
-      renewedAt = now;
-      if (resume && resume->isChecked()) cache.timeout(hourMs / 1000);
-    }
-    lockAt = now + hourMs;
-    idle.start(now < 0 ? 0 : hourMs);
+  bool bootGatePending=false,bootGateInput=false;
+#ifdef MYPASS_TEST_BOOT_ORDER
+  std::function<void(Id)> fixtureBeforeBootAdmission;
+  Id fixtureBootOrigin{};
+  bool fixtureBootGrant=false;
+#endif
+  bool bootResumeEnabled() const {
+#if defined(MYPASS_TEST_BOOT_ORDER)
+    return true; // only dedicated noninstalled mapped-root actual fixture
+#elif defined(MYPASS_TEST_HARNESS)||defined(MYPASS_TEST_ENDPOINT)
+    // Existing isolated UI fixtures deliberately do not talk to the host
+    // root helper. Product and dedicated installed-binary tests always do.
+    return false;
+#else
+    return true;
+#endif
   }
   bool eventFilter(QObject *target, QEvent *event) override {
+    if(bootGatePending&&event->spontaneous()&&target->isWidgetType()&&
+       static_cast<QWidget*>(target)->window()==window()&&
+       (event->type()==QEvent::MouseButtonPress||event->type()==QEvent::TouchBegin||
+        event->type()==QEvent::KeyPress||event->type()==QEvent::Wheel))
+      bootGateInput=true;
+
     if (target==tree.viewport() && event->type()==QEvent::Hide) {
       iconRefresh.stop();mp::pauseFavicons(&tree);
     }
@@ -714,27 +730,6 @@ class Window final : public QWidget {
       // Lock/relock and unrelated shortcuts retire only live presentation,
       // never the last deliberately open record.
       if(navigate)userClosedOpenItem();
-    }
-    if (!idle.isActive()) return false;
-    switch (event->type()) {
-    case QEvent::ApplicationActivate:
-    case QEvent::WindowActivate:
-    case QEvent::KeyPress:
-    case QEvent::MouseButtonPress:
-    case QEvent::TouchBegin:
-    case QEvent::Wheel:
-    case QEvent::Paint: {
-      auto now = bootMs();
-      if (now < 0 || now >= lockAt) {
-        seal();
-        return event->type() != QEvent::Paint;
-      }
-      if (event->type() != QEvent::Paint && (target == qApp ||
-          (target->isWidgetType() && (target == window() || isAncestorOf(static_cast<QWidget*>(target))))))
-        refreshIdle(now);
-      break;
-    }
-    default: break;
     }
     return false;
   }
@@ -796,23 +791,10 @@ class Window final : public QWidget {
       if (!old.isEmpty()) changes.removePaths(old);
     }
   }
-  bool saveResumePolicy(bool resumeOn, bool stayOn) {
-    QSettings preferences("ItsMeSamey","MyPass");
-    preferences.setValue("resume/" + stayKey(),resumeOn);
-    preferences.setValue(stayKey(),stayOn);
-    preferences.sync();
-    return preferences.status()==QSettings::NoError;
-  }
   void setResumeUnavailable(bool retired) {
-    keep=false;
-    resume->setChecked(false);
-    stay->setChecked(false);
-    stay->setEnabled(false);
-    const bool saved=saveResumePolicy(false,false);
-    if (retired) sessionWarning="Local saved session removed. Unlock manually next time.";
-    else if (saved) sessionWarning="Saved session could not be revoked. Automatic resume is disabled.";
-    else sessionWarning="Saved session retirement could not be confirmed. Restart may resume.";
-    if (retired && !saved) sessionWarning += " Settings could not be saved.";
+    sessionWarning=retired
+      ? QStringLiteral("Boot-session save not confirmed.")
+      : QStringLiteral("Boot-session revocation could not be confirmed.");
     status.setStatusMessage(sessionWarning);
   }
   TotpWindow codeWindow;
@@ -1001,7 +983,8 @@ class Window final : public QWidget {
   }
   int visibleItems=0;
   QBoxLayout *passwordSlot{}, *codeSlot{};
-  QLabel loginUser, loginSite, masked{"••••••••"}, loginNotes, linkedCode, codeCaption{"One-time code"};
+  QLabel loginUser, loginSite, masked{"••••••••"}, loginNotes, codeCaption{"One-time code"};
+  LockedDisplay linkedCode;
   smallthingz::IconButton *copyUser=nullptr;
   static int categoryIndex(int kind) {
     if(kind<6)return kind;
@@ -1082,17 +1065,18 @@ class Window final : public QWidget {
   QProgressBar progress, syncProgress;
   smallthingz::PassiveTopEdgeProgress *syncOverlay=nullptr,*gateOverlay=nullptr;
   smallthingz::IconButton *settings = nullptr;
-  QAction *stay = nullptr, *sync = nullptr, *syncNow = nullptr;
+  QAction *sync = nullptr, *syncNow = nullptr;
   QPushButton checkMySync{"Check MySync"};
   QPointer<QProcess> discovery;
   QString stayKey() const { return "stay/" + QString::fromLatin1(QCryptographicHash::hash(path,QCryptographicHash::Sha256).toHex()); }
   QVBoxLayout *gateForm = nullptr;
-  QLabel vaultName, gateTitle, detailTitle, detailInfo, revealed, codeTime;
+  QLabel vaultName, gateTitle, detailTitle, detailInfo, codeTime;
+  LockedDisplay revealed;
   QComboBox kinds;
   QPushButton reveal{"Reveal password"}, copy{"Copy password"};
   QPushButton showCode{"Show one-time code"}, copyCode{"Copy one-time code"}, replaceSeed{"Edit authenticator…"};
   QByteArray revealLease;
-  SecretLineEdit password{QString()}, confirmation{QString()};
+  LockedPasswordEdit password, confirmation;
   QLineEdit search;
   smallthingz::IconButton *findButton=nullptr, *groupButton=nullptr, *newButton=nullptr;
   enum class Group { None, Site, Domain, Username };
@@ -1714,12 +1698,12 @@ class Window final : public QWidget {
   }
   void hideReveal() {
     ++revealEpoch;
-    if(portableValue){auto old=portableValue->text();portableValue->setText("••••••••");portableValue.clear();wipeText(old);}
-    revealed.clear();
+    if(portableValue){clearLocked(portableValue,"••••••••");portableValue.clear();}
+    revealed.clearSecret();
     revealed.hide(); masked.show();
-    for(const auto &entry:supplementalRows) if(entry.value) entry.value->setText("••••••••");
+    for(const auto &entry:supplementalRows) if(entry.value) clearLocked(entry.value,"••••••••");
     revealLease.clear();
-    linkedCode.clear(); linkedCode.hide();
+    linkedCode.clearSecret(); linkedCode.hide();
     codeTimer.stop(); codeWindow={};
     codeTime.clear(); codeTime.hide();
   }
@@ -1889,7 +1873,7 @@ class Window final : public QWidget {
     }
     if(!valid){passkeyDialog.clear();setVaultEditor(nullptr);finishPasskey(nullptr);return;}
     if(choices.count()==1)choices.setCurrentRow(0,QItemSelectionModel::ClearAndSelect);
-    SecretLineEdit verify{QString()};verify.setEchoMode(QLineEdit::Password);
+    LockedPasswordEdit verify;
     verify.setPlaceholderText("MyPass password");verify.setAccessibleName("Verify MyPass password");
     layout.addWidget(&verify);
     QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
@@ -1898,8 +1882,8 @@ class Window final : public QWidget {
     bool browserFallback=false;connect(browser,&QPushButton::clicked,&dialog,[&]{browserFallback=true;dialog.reject();});
     layout.addWidget(&buttons);
     auto enabled=[&]{buttons.button(QDialogButtonBox::Ok)->setEnabled(selectedLoginChoice(choices)&&!verify.text().isEmpty());};
-    connect(&choices,&QListWidget::currentItemChanged,&dialog,[&](QListWidgetItem*,QListWidgetItem*){verify.clear();enabled();});
-    connect(&choices,&QListWidget::itemSelectionChanged,&dialog,[&]{verify.clear();enabled();});
+    connect(&choices,&QListWidget::currentItemChanged,&dialog,[&](QListWidgetItem*,QListWidgetItem*){verify.clearSecret();enabled();});
+    connect(&choices,&QListWidget::itemSelectionChanged,&dialog,[&]{verify.clearSecret();enabled();});
     connect(&verify,&QLineEdit::textChanged,&dialog,[&](const QString&){enabled();});
     connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
     connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
@@ -1908,7 +1892,7 @@ class Window final : public QWidget {
     QTimer::singleShot(55000,&dialog,&QDialog::reject);
     enabled();dialog.resize(380,280);
     const bool accepted=dialog.exec()==QDialog::Accepted;
-    Buffer localPassword;auto text=verify.text();verify.clear();if(accepted)localPassword.bytes=text.toUtf8();wipeText(text);
+    auto localPassword=accepted?verify.takeSecret():std::shared_ptr<LockedSecret>{};verify.clearSecret();
     auto choice=selectedLoginChoice(choices);
     QByteArray ref,credential;
     if(choice){ref=choice->data(Qt::UserRole).toByteArray();credential=choice->data(Qt::UserRole+1).toByteArray();}
@@ -1919,7 +1903,7 @@ class Window final : public QWidget {
     if(browserFallback){finishPasskey(nullptr,true);return;}
     if(!accepted||!choice||!passkeyRequest||!passkeyReply||passkeyRequest->id!=requestId||
        (!create&&(ref.size()!=32||credential.isEmpty()||credential.size()>1023))||
-       localPassword.bytes.isEmpty()||localPassword.bytes.size()>1024||!active||stop){
+       !localPassword||!active||stop){
       finishPasskey(nullptr);return;
     }
     Buffer body;body.bytes.resize(4);qToLittleEndian<quint32>(quint32(requestBytes.size()),body.bytes.data());
@@ -1929,8 +1913,7 @@ class Window final : public QWidget {
       char len[2];qToLittleEndian<quint16>(quint16(credential.size()),len);body.bytes.append(len,2);
       body.bytes.append(credential);
     }else cancelRegistration=false;
-    body.bytes.append(localPassword.bytes);
-    request(create?MYPASS_DESKTOP_PASSKEY_CREATE:MYPASS_DESKTOP_PASSKEY_ASSERT,std::move(body.bytes));
+    if(!requestWithProof(create?MYPASS_DESKTOP_PASSKEY_CREATE:MYPASS_DESKTOP_PASSKEY_ASSERT,body.bytes,localPassword))finishPasskey(nullptr);
   }
   // Match a fresh public key, never a display name. The actor rechecks
   // this exact revision and the vault password before each signature.
@@ -1961,8 +1944,7 @@ class Window final : public QWidget {
     fingerprint->setTextFormat(Qt::PlainText);
     fingerprint->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(fingerprint);
-    auto *proof=new SecretLineEdit(QString{});
-    proof->setEchoMode(QLineEdit::Password);
+    auto *proof=new LockedPasswordEdit;
     proof->setPlaceholderText("MyPass password");
     proof->setAccessibleName(proof->placeholderText());
     proof->setMaxLength(1024);
@@ -1977,25 +1959,22 @@ class Window final : public QWidget {
     connect(buttons,&QDialogButtonBox::rejected,dialog,&QDialog::reject);
     connect(new QShortcut(QKeySequence("Ctrl+L"),dialog),&QShortcut::activated,this,[this]{seal();});
     connect(dialog,&QDialog::finished,this,[this,dialog,proof,ref](int code){
-      auto text=proof->text();
-      proof->clear();
-      Buffer passwordBytes;
-      if (code==QDialog::Accepted) passwordBytes.bytes=text.toUtf8();
-      wipeText(text);
+      auto passwordBytes=code==QDialog::Accepted?proof->takeSecret():std::shared_ptr<LockedSecret>{};
+      proof->clearSecret();
       dialog->deleteLater();
       if (sshPrompt!=dialog) return;
       sshPrompt.clear();
       setVaultEditor(nullptr);
       if (!sshReply || !active || stop || busy || !sshAgent->isChecked() ||
-          passwordBytes.bytes.isEmpty() || passwordBytes.bytes.size()>1024) return finishSsh(nullptr);
+          !passwordBytes) return finishSsh(nullptr);
       Buffer body;
       body.bytes.resize(40);
       memcpy(body.bytes.data(),ref.constData(),32);
       qToLittleEndian<quint32>(sshFlags,body.bytes.data()+32);
       qToLittleEndian<quint32>(quint32(sshData.bytes.size()),body.bytes.data()+36);
-      body.bytes.append(sshData.bytes).append(passwordBytes.bytes);
+      body.bytes.append(sshData.bytes);
       wipe(sshData.bytes);
-      request(MYPASS_SSH_SIGN,std::move(body.bytes));
+      if(!requestWithProof(MYPASS_SSH_SIGN,body.bytes,passwordBytes))finishSsh(nullptr);
     });
     dialog->open();
     QApplication::alert(window());
@@ -2021,38 +2000,38 @@ class Window final : public QWidget {
     }
     if(!valid){nativeFillDialog.clear();setVaultEditor(nullptr);finishNativeFill(nullptr);return;}
     if(choices.count()==1)choices.setCurrentRow(0,QItemSelectionModel::ClearAndSelect);
-    SecretLineEdit verify{QString()};verify.setEchoMode(QLineEdit::Password);verify.setPlaceholderText("MyPass password");layout.addWidget(&verify);
+    LockedPasswordEdit verify;verify.setPlaceholderText("MyPass password");layout.addWidget(&verify);
     QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);buttons.button(QDialogButtonBox::Ok)->setText("Fill");layout.addWidget(&buttons);
     auto reprompt=[&]{auto *choice=selectedLoginChoice(choices);return choice&&choice->data(Qt::UserRole+1).toBool();};
     auto enabled=[&]{verify.setVisible(reprompt());buttons.button(QDialogButtonBox::Ok)->setEnabled(selectedLoginChoice(choices)&&(!reprompt()||!verify.text().isEmpty()));};
-    connect(&choices,&QListWidget::currentItemChanged,&dialog,[&](QListWidgetItem*,QListWidgetItem*){verify.clear();enabled();});
-    connect(&choices,&QListWidget::itemSelectionChanged,&dialog,[&]{verify.clear();enabled();});
+    connect(&choices,&QListWidget::currentItemChanged,&dialog,[&](QListWidgetItem*,QListWidgetItem*){verify.clearSecret();enabled();});
+    connect(&choices,&QListWidget::itemSelectionChanged,&dialog,[&]{verify.clearSecret();enabled();});
     connect(&verify,&QLineEdit::textChanged,&dialog,[&](const QString&){enabled();});
     connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
     connect(qApp,&QGuiApplication::applicationStateChanged,&dialog,[&](Qt::ApplicationState state){if(state!=Qt::ApplicationActive)dialog.reject();});
     QShortcut lockEditor(QKeySequence("Ctrl+L"),&dialog);connect(&lockEditor,&QShortcut::activated,this,[this]{seal();});
     QTimer::singleShot(55000,&dialog,&QDialog::reject);enabled();dialog.resize(380,280);
     const bool accepted=dialog.exec()==QDialog::Accepted;
-    Buffer proof;auto entered=verify.text();verify.clear();if(accepted&&reprompt())proof.bytes=entered.toUtf8();wipeText(entered);
+    auto proof=accepted&&reprompt()?verify.takeSecret():std::shared_ptr<LockedSecret>{};verify.clearSecret();
     const auto choice=selectedLoginChoice(choices);const auto ref=choice?choice->data(Qt::UserRole).toByteArray():QByteArray{};
     const bool need=reprompt();nativeFillDialog.clear();setVaultEditor(nullptr);
 #ifdef MYPASS_TEST_HARNESS
-    std::fprintf(stderr,"Portable native fill selection: accepted=%d ref=%d proof=%d active=%d\n",int(accepted),int(ref.size()==32),int(!proof.bytes.isEmpty()),int(active));
+    std::fprintf(stderr,"Portable native fill selection: accepted=%d ref=%d proof=%d active=%d\n",int(accepted),int(ref.size()==32),int(bool(proof)),int(active));
 #endif
     if(!accepted||!choice||!nativeFillRequest||!nativeFillReply||nativeFillRequest->id!=requestId||ref.size()!=32||
-       (need&&proof.bytes.isEmpty())||proof.bytes.size()>1024||!active||stop){finishNativeFill(nullptr);return;}
+       (need&&!proof)||!active||stop){finishNativeFill(nullptr);return;}
     Buffer body;body.bytes.resize(4);qToLittleEndian<quint32>(quint32(requestBytes.size()),body.bytes.data());
-    body.bytes.append(requestBytes);body.bytes.append(ref);body.bytes.append(proof.bytes);
-    request(MYPASS_DESKTOP_FILL_SELECTED,std::move(body.bytes));
+    body.bytes.append(requestBytes);body.bytes.append(ref);
+    if(!requestWithProof(MYPASS_DESKTOP_FILL_SELECTED,body.bytes,proof))finishNativeFill(nullptr);
   }
-  bool portableReauth(QByteArray &proof) {
+  bool portableReauth(std::shared_ptr<LockedSecret> &proof) {
     QDialog prompt(this);
     setVaultEditor(&prompt);
     QShortcut lockPrompt(QKeySequence("Ctrl+L"),&prompt);
     connect(&lockPrompt,&QShortcut::activated,this,[this]{seal();});
     prompt.setWindowTitle("Verify password");
     QVBoxLayout layout(&prompt);
-    SecretLineEdit input{QString()};input.setEchoMode(QLineEdit::Password);
+    LockedPasswordEdit input;
     input.setPlaceholderText("MyPass password");input.setAccessibleName("MyPass password");
     layout.addWidget(&input);
     QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
@@ -2063,9 +2042,8 @@ class Window final : public QWidget {
     input.setFocus();
     const bool accepted=prompt.exec()==QDialog::Accepted;
     setVaultEditor(draft);
-    auto text=input.text();input.clear();
-    if(accepted&&!text.isEmpty())proof=text.toUtf8();
-    wipeText(text);return accepted&&!proof.isEmpty()&&proof.size()<=1024;
+    proof=accepted?input.takeSecret():std::shared_ptr<LockedSecret>{};input.clearSecret();
+    return bool(proof);
   }
   void closePortableEditor() {
     if(!draft)return;
@@ -2104,12 +2082,12 @@ class Window final : public QWidget {
     if(form->reprompt&&!form->expires.hasExpired()&&!form->grant.bytes.isEmpty()){
       form->pending=std::move(encoded);submitPortable();return;
     }
-    Buffer proof;
-    if(form->reprompt&&!portableReauth(proof.bytes))return;
+    std::shared_ptr<LockedSecret> proof;
+    if(form->reprompt&&!portableReauth(proof))return;
     if(form!=draft||!selectedRef(form->ref))return;
     form->pending=std::move(encoded);
-    auto body=reference(form->ref);body.append(proof.bytes);
-    request(MYPASS_PORTABLE_EDIT_FORM,std::move(body));
+    auto body=reference(form->ref);
+    if(!requestWithProof(MYPASS_PORTABLE_EDIT_FORM,body,proof))portableEditError("Could not start the protected request.");
   }
   void portableEditError(const QString &text) {
 #ifdef MYPASS_TEST_HARNESS
@@ -2302,8 +2280,8 @@ class Window final : public QWidget {
     if (!clipboard && portableValue==label) { hideReveal(); return; }
     hideReveal();
     const auto epoch=generation;
-    Buffer proof;
-    if (reprompt && !portableReauth(proof.bytes)) return;
+    std::shared_ptr<LockedSecret> proof;
+    if (reprompt && !portableReauth(proof)) return;
     if (!label || !label->isVisible() || generation!=epoch || !selectedRef(expected) || QApplication::activeModalWidget() ||
         inlineRef.id!=expected.id || inlineRef.revision!=expected.revision) return;
     portableValue=label;
@@ -2313,8 +2291,7 @@ class Window final : public QWidget {
       body.append(char(kind));
       char indexBytes[2]; qToLittleEndian<quint16>(quint16(pos),indexBytes); body.append(indexBytes,2);
     }
-    body.append(proof.bytes);
-    request(kind==8 ? MYPASS_PORTABLE_TOTP : MYPASS_PORTABLE_FIELD,std::move(body));
+    if(!requestWithProof(kind==8 ? MYPASS_PORTABLE_TOTP : MYPASS_PORTABLE_FIELD,body,proof))hideReveal();
   }
   void showPortableDetails(const QJsonObject &object,Ref expected,const Row *summary=nullptr) {
     auto *layout=static_cast<QVBoxLayout*>(portablePanel->layout());
@@ -2339,7 +2316,7 @@ class Window final : public QWidget {
         row->setContentsMargins(12,10,8,10); row->setSpacing(4);
         auto *pair=new QVBoxLayout; pair->setSpacing(3);
         slot.name=new QLabel;
-        slot.value=new QLabel;
+        slot.value=new LockedDisplay;
         for (auto *label:{slot.name,slot.value}) {
           label->setTextFormat(Qt::PlainText);
           label->setWordWrap(true);
@@ -2366,7 +2343,7 @@ class Window final : public QWidget {
       slot.name->setText(caption);
       value->setAccessibleName(caption);
       if (!summary) value->setObjectName(QString("portableValue_%1_%2").arg(kind).arg(pos));
-      value->setText(maskedField ? QStringLiteral("••••••••") : text);
+      clearLocked(value,maskedField ? QStringLiteral("••••••••") : text);
       if (summary) {
         row->addSpacing(maskedField?68:34);
         stagedCards.insert(kind,slot);
@@ -2454,8 +2431,8 @@ class Window final : public QWidget {
     if (intent==ReadIntent::View) { showPortableDetails(object,expected); return; }
     if (intent!=ReadIntent::Edit || !isActiveWindow()) return;
     const bool reprompt=object.value("reprompt").toBool();
-    Buffer proof;
-    const bool approved=!reprompt||portableReauth(proof.bytes);
+    std::shared_ptr<LockedSecret> proof;
+    const bool approved=!reprompt||portableReauth(proof);
 #ifdef MYPASS_TEST_HARNESS
     std::fprintf(stderr,"Portable inline editor proof: approved=%d selected=%d editor=%d modal=%d\n",
                  int(approved),int(selectedRef(expected)),int(bool(editor)),int(QApplication::activeModalWidget()!=nullptr));
@@ -2464,8 +2441,8 @@ class Window final : public QWidget {
     draft=new PortableEditor(expected,isBarcode(rows.at(index())),object);
     draft->setParent(detailStack);draft->hide();
     setVaultEditor(draft);
-    auto body=reference(expected);body.append(proof.bytes);
-    request(MYPASS_PORTABLE_EDIT_FORM,std::move(body));
+    auto body=reference(expected);
+    if(!requestWithProof(MYPASS_PORTABLE_EDIT_FORM,body,proof))portableEditError("Could not start the protected request.");
   }
 
   void requestSupplemental(quint8 kind,quint8 field,bool clipboard) {
@@ -2844,14 +2821,18 @@ class Window final : public QWidget {
             previewOffset(0));
   }
   void seal() {
-    if (active || recoveryOnly || busy)
-      retire();
+    // Explicit Lock owns root revocation even when an independent
+    // non-revoking actor retirement already holds the local stop gate.
+    if(!cache.forget())setResumeUnavailable(false);else sessionWarning.clear();
+    if(active||recoveryOnly||busy)retire(false,false,false);
   }
   // This path also handles a failed promotion, when active was never true.
-  void retire(bool afterFailure = false, bool missing = false) {
+  void retire(bool afterFailure = false, bool missing = false, bool revokeBoot = false) {
     if (stop.exchange(true))
       return;
     const bool interruptedGateAuthentication=std::exchange(gateAuthenticationInFlight,false);
+    bootGatePending=false;bootGateInput=false;
+    finishList(nullptr);
     finishBrowser(nullptr);
     finishPasskey(nullptr);
     finishNativeFill(nullptr);
@@ -2869,10 +2850,10 @@ class Window final : public QWidget {
     active = false;
     openItemKey.clear();rememberedOpen=initialOpen={};deferredOpen=false;
     recoveryOnly = false;
-    if (!cache.forget()) setResumeUnavailable(false);
-    else sessionWarning.clear();
-    keep = false;
-    idle.stop();
+    if(revokeBoot){
+      if (!cache.forget()) setResumeUnavailable(false);
+      else sessionWarning.clear();
+    }
     syncWake.stop();
     syncRetry.stop();
     pendingSync = false;
@@ -2887,8 +2868,8 @@ class Window final : public QWidget {
     clearRows();
     findButton->setChecked(false);
     search.setText({});
-    password.setText({});
-    confirmation.setText({});
+    password.clearSecret();
+    confirmation.clearSecret();
     status.setStatusMessage({});
     QMetaObject::invokeMethod(
         worker,
@@ -2970,12 +2951,12 @@ class Window final : public QWidget {
     }
     void mask(){
       hideTimer.stop();
-      if(revealed){auto text=revealed->text();revealed->clear();revealed->hide();wipeText(text);}
+      if(revealed){clearLocked(revealed);revealed->hide();}
     }
     // Never expose a password or card secret in a selectable text widget.
     QPushButton *revealButton(QLineEdit *field,const QString &name,const QString &labelName){
       if(!revealed){
-        revealed=new QLabel;revealed->setObjectName(labelName);
+        revealed=new LockedDisplay;revealed->setObjectName(labelName);
         revealed->setTextFormat(Qt::PlainText);revealed->setTextInteractionFlags(Qt::NoTextInteraction);
         revealed->setOpenExternalLinks(false);revealed->setWordWrap(true);
         revealed->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);revealed->hide();
@@ -2985,7 +2966,7 @@ class Window final : public QWidget {
       connect(button,&QPushButton::pressed,this,[this,field]{
         mask();
         if(isActiveWindow()&&isEnabled()&&field->isVisible()&&!field->text().isEmpty()){
-          revealed->setText(field->text());revealed->show();hideTimer.start();
+          if(revealLocked(revealed,field->text())){revealed->show();hideTimer.start();}
         }
       });
       connect(button,&QPushButton::released,this,[this]{mask();});
@@ -3411,7 +3392,7 @@ class Window final : public QWidget {
     static bool pending=QCoreApplication::arguments().mid(1)==QStringList{"clean-duplicates"};
     return std::exchange(pending,false);
   }
-  void receive(int op, Answer &a) {
+  void receive(int op, Answer &a,bool bootResume=false) {
     if (syncOverlay && op==MYPASS_EXCHANGE) syncOverlay->setActive(false);
     // A retry may see a different vault. Consume consent on the first exchange receipt.
     const bool cleanup=op==MYPASS_EXCHANGE && std::exchange(cleanupRequested,false);
@@ -3559,6 +3540,14 @@ class Window final : public QWidget {
        (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_MISSING||a.status==MYPASS_STALE_ITEM||a.status==MYPASS_CANCELED||a.status==MYPASS_TOO_LATE||a.status==MYPASS_INVALID)){
       wipe(a.payload.bytes);busy=false;finishNativeFill(nullptr);controls();return;
     }
+    if(op==MYPASS_BROWSER_LIST){
+      const bool current=a.status==MYPASS_OK&&mypass_local_v2_now_ms()<a.deadline&&active&&!stop;
+      if(current){busy=false;controls();finishList(&a.payload.bytes);wipe(a.payload.bytes);return;}
+      finishList(nullptr);
+      // A failed current-snapshot/actor authority check uses the original
+      // retirement path, never returns stale metadata to the browser.
+      if(a.status==MYPASS_CANCELED||a.status==MYPASS_TOO_LATE){busy=false;controls();wipe(a.payload.bytes);return;}
+    }
     // Never transiently re-enable the previous session on an error.
     if (a.status != MYPASS_OK && a.status != MYPASS_COMMITTED) {
       if (op == MYPASS_CREATE && directory &&
@@ -3569,7 +3558,10 @@ class Window final : public QWidget {
       }
       remember(op, a);
       wipe(a.payload.bytes);
-      retire(true, a.status == MYPASS_MISSING);
+      // A transient actor/cancel/deadline failure retires live authority,
+      // but is not an explicit Lock or evidence that the boot key is wrong.
+      const bool invalid=bootResume&&a.status==MYPASS_AUTHENTICATION;
+      retire(true,a.status==MYPASS_MISSING,invalid);
       return;
     }
     const bool expiringSuccess = op==MYPASS_TOTP_OPTIONS || op==MYPASS_LOGIN_NOTES || op==MYPASS_DUPLICATES || op==MYPASS_ATTACHMENTS || op==MYPASS_READ_ATTACHMENT ||
@@ -3586,7 +3578,7 @@ class Window final : public QWidget {
       wipe(a.payload.bytes);
       if (op == MYPASS_CREATE)
         requiresUnlock = true;
-      retire(true);
+      retire(true,false,false);
       return;
     }
     busy = false;
@@ -3628,7 +3620,6 @@ class Window final : public QWidget {
     case MYPASS_CREATE:
     case MYPASS_UNLOCK:
       requiresUnlock = true;
-      refreshIdle(bootMs());
       {
         QSignalBlocker block(&kinds), sidebar(navigation);
         const auto saved=QSettings("ItsMeSamey","MyPass").value("section/"+stayKey()).toString();
@@ -3790,13 +3781,13 @@ class Window final : public QWidget {
         wipe(a.payload.bytes);
         if(!code.window.remaining())return;
         if(portableCopy)ClipboardLease::instance().publishCode(code.digits,code.window);
-        else{portableValue->setText(code.digits);const auto epoch=revealEpoch;
+        else{if(!revealLocked(portableValue,code.digits)){hideReveal();return;}const auto epoch=revealEpoch;
           QTimer::singleShot(qMin(5000,code.window.remaining()),this,[this,epoch]{if(revealEpoch==epoch)hideReveal();});}
       }else{
         QStringDecoder decoder(QStringDecoder::Utf8);QString value=decoder(b);wipe(a.payload.bytes);
         if(!decoder.hasError()){
           if(portableCopy)ClipboardLease::instance().publish(value);
-          else{portableValue->setText(value);const auto epoch=revealEpoch;
+          else{if(!revealLocked(portableValue,value)){wipeText(value);hideReveal();return;}const auto epoch=revealEpoch;
             QTimer::singleShot(5000,this,[this,epoch]{if(revealEpoch==epoch)hideReveal();});}
         }
         wipeText(value);
@@ -3836,7 +3827,7 @@ class Window final : public QWidget {
       }else if(intent==ReadIntent::View){
         codeWindow=code.window;
         auto &digits=rows.at(index()).kind==1 ? linkedCode : revealed;
-        digits.setText(code.digits);digits.show();updateCodeTime();
+        if(digits.setSecret(code.digits)){digits.show();updateCodeTime();}else hideReveal();
       }
       return;
     }
@@ -3889,7 +3880,7 @@ class Window final : public QWidget {
           if(value.isEmpty())status.setStatusMessage("Not set.");
           else if(intent==ReadIntent::Copy){ClipboardLease::instance().publish(value);copied(*entry.copy);}
           else if(intent==ReadIntent::Reveal){
-            entry.value->setText(value);const auto owner=revealEpoch;
+            if(!revealLocked(entry.value,value)){wipeText(value);hideReveal();return;}const auto owner=revealEpoch;
             QTimer::singleShot(5000,this,[this,owner]{if(revealEpoch==owner)hideReveal();});
           }
           break;
@@ -3940,7 +3931,7 @@ class Window final : public QWidget {
         else if (isLogin && intent == ReadIntent::Reveal && isActiveWindow()) {
           const auto tag = QUuid::createUuid().toRfc4122();
           revealLease = tag;
-          revealed.setText(login.password);revealed.show();masked.hide();
+          if(!revealed.setSecret(login.password)){hideReveal();return;}revealed.show();masked.hide();
           QTimer::singleShot(5000, this, [this, tag] { if (revealLease == tag) hideReveal(); });
         } else if (intent == ReadIntent::View) {
           if (isLogin) detailInfo.setText("Login\n\nUsername: " + login.username + "\nWebsite: " + login.origin + "\nPassword: ••••••••");
@@ -4046,12 +4037,15 @@ class Window final : public QWidget {
 #endif
   }
 
-  bool remoteCheck(const QByteArray &account, const QByteArray &pass) {
+  bool remoteCheck(const QByteArray &account, const LockedSecret &pass) {
     QProcess check;
     check.setStandardErrorFile(QProcess::nullDevice());
+    // Inherit the exact locked anonymous memfd as stdin. QProcess never
+    // buffers/copies the master password in its ordinary write channel.
+    if(pass.fd()<0||pass.bytes().isEmpty())return false;
+    check.setStandardInputFile(QString("/proc/self/fd/%1").arg(pass.fd()));
     check.start(ownCommand(), {"sync","--verify", QString::fromLatin1(account)}, QIODevice::WriteOnly);
-    if (!check.waitForStarted(3000) || stop || check.write(pass) != pass.size()) return false;
-    check.closeWriteChannel();
+    if (!check.waitForStarted(3000) || stop) return false;
     QDeadlineTimer limit(20000);
     while (check.state() != QProcess::NotRunning && !stop && !limit.hasExpired())
       check.waitForFinished(50);
@@ -4061,7 +4055,7 @@ class Window final : public QWidget {
   void discoverVault(bool explicitCheck=false) {
     if (discovery || !incoming.isEmpty() || !directory || !path.endsWith("/personal/vault.mypass") ||
         !isCreating() || busy || failed || stop) return;
-    if (!password.text().isEmpty() || !confirmation.text().isEmpty()) {
+    if (!password.secretEmpty() || !confirmation.secretEmpty()) {
       if (explicitCheck) status.setStatusMessage("Clear both fields before checking MySync.");
       return;
     }
@@ -4077,7 +4071,7 @@ class Window final : public QWidget {
       checkMySync.setText("Check MySync");
       checkMySync.setEnabled(!busy && !failed && !stop);
       if (epoch!=generation || busy || failed || stop || !isCreating() ||
-          !password.text().isEmpty() || !confirmation.text().isEmpty()) return;
+          !password.secretEmpty() || !confirmation.secretEmpty()) return;
       if (!success || account.size()!=64 || QByteArray::fromHex(account).toHex()!=account) {
         if (explicitCheck) status.setStatusMessage("Check MySync on both devices and retry.");
         return;
@@ -4255,7 +4249,7 @@ class Window final : public QWidget {
               controls(); status.setStatusMessage(currentStatus());
               // Linking never turns a previous local actor into a remote
               // one; the existing explicit lock/unlock path re-admits it.
-              if (result==LinkMutation::Applied && observed.state==LinkState::Linked) seal();
+              if (result==LinkMutation::Applied && observed.state==LinkState::Linked) retire(false,false,false);
             });
           });
         });
@@ -4263,7 +4257,27 @@ class Window final : public QWidget {
       });
     });
   }
-  void request(int op, QByteArray data = {}) {
+  void finishBootResumeMiss(quint64 epoch,quint64 selection){
+    if(epoch!=generation)return;
+    const bool refocus=bootGatePending&&!bootGateInput&&selection==selectionEpoch;
+    bootGatePending=false;bootGateInput=false;
+    gateAuthenticationInFlight=false;busy=false;controls();
+    // Disabling the initially focused password during boot R may move Qt
+    // focus elsewhere. Restore only this current untouched locked gate.
+    if(refocus&&!active&&!stop&&!failed&&!unsafe&&!recoveryOnly&&!editor&&!draft&&!native&&
+       isActiveWindow()&&!QApplication::activeModalWidget()&&password.isVisible()&&password.isEnabled())
+      password.setFocus(Qt::OtherFocusReason);
+  }
+  bool requestWithProof(int op,const QByteArray& prefix,const std::shared_ptr<LockedSecret>& proof){
+    if(!proof)return request(op,prefix);
+    if(prefix.size()<0||proof->bytes().isEmpty()||size_t(prefix.size())+size_t(proof->bytes().size())>MYPASS_LOCAL_MAX_REQUEST-59){proof->clear();return false;}
+    auto packet=std::make_shared<LockedSecret>();
+    if(!packet->allocate(size_t(prefix.size()+proof->bytes().size()))){proof->clear();return false;}
+    std::memcpy(packet->writable(),prefix.constData(),size_t(prefix.size()));
+    std::memcpy(packet->writable()+prefix.size(),proof->bytes().constData(),size_t(proof->bytes().size()));
+    proof->clear();return request(op,{},false,packet);
+  }
+  bool request(int op, QByteArray data = {}, bool bootResume=false,std::shared_ptr<LockedSecret> gateSecret={}) {
     const bool permitted =
         recoveryOnly
             ? op == MYPASS_RECONCILE && recovering() && data.size() == 16 &&
@@ -4272,11 +4286,15 @@ class Window final : public QWidget {
                                                        : MYPASS_CREATE)
                   : !recovering() && op != MYPASS_UNLOCK &&
                         op != MYPASS_CREATE && op != MYPASS_RECONCILE;
-    if (!permitted || busy || failed || unsafe || stop) {
+    const bool manualGate=!bootResume&&(op==MYPASS_CREATE||op==MYPASS_UNLOCK);
+    if (!permitted || busy || failed || unsafe || stop ||
+        (manualGate&&(!gateSecret||gateSecret->bytes().isEmpty()||!data.isEmpty()))) {
       wipe(data);
-      return;
+      if(gateSecret)gateSecret->clear();
+      return false;
     }
     busy = true;
+    if(bootResume){bootGatePending=true;bootGateInput=false;}
     gateAuthenticationInFlight=op==MYPASS_UNLOCK||op==MYPASS_CREATE;
     if (syncOverlay) syncOverlay->setActive(active && op==MYPASS_EXCHANGE);
     controls();
@@ -4287,14 +4305,35 @@ class Window final : public QWidget {
     const auto selection=selectionEpoch;
     const PendingWrite prior{uncertainOp, uncertain, target};
     const QByteArray requestedLink=linked, bootstrapAccount=incoming;
-    QMetaObject::invokeMethod(
+    const bool saveBoot=bootResumeEnabled()&&!bootResume&&(op==MYPASS_CREATE||op==MYPASS_UNLOCK);
+    // Creation reserves the exact new durable operation token before the
+    // worker starts. The same token enters the existing native create
+    // transaction; it is not a guess from an uncommitted file or password.
+    const Id bootOrigin=saveBoot?(op==MYPASS_CREATE?token():expectedOrigin):Id{};
+    auto grant=std::make_shared<Buffer>();
+    // Reserve the one-use opaque A before the deliberate UI request is
+    // queued. Explicit Lock on this UI or another owner can invalidate it
+    // after this point; the delayed worker never obtains a newer A.
+    if(bootOrigin!=Id{}){
+#ifdef MYPASS_TEST_BOOT_ORDER
+      fixtureBootOrigin=bootOrigin;
+      if(fixtureBeforeBootAdmission)fixtureBeforeBootAdmission(bootOrigin);
+#endif
+      cache.bind(bootOrigin);cache.begin(grant->bytes);
+#ifdef MYPASS_TEST_BOOT_ORDER
+      fixtureBootGrant=grant->bytes.size()==32;
+#endif
+    }
+    const bool admitted=QMetaObject::invokeMethod(
         worker,
-        [this, input, op, epoch, prior, requestedLink, bootstrapAccount, selection] {
+        [this, input, op, epoch, prior, requestedLink, bootstrapAccount, selection,bootResume,saveBoot,bootOrigin,gateSecret,grant] {
+          const QByteArray& requestData=gateSecret?gateSecret->bytes():input->bytes;
           auto result = std::make_shared<Answer>();
           PendingWrite pending = prior;
           LinkAttempt linkAttempt;
           const bool bootstrap = op == MYPASS_CREATE && !bootstrapAccount.isEmpty();
-          if (bootstrap && !remoteCheck(bootstrapAccount,input->bytes)) {
+          if (bootstrap && (!gateSecret||!remoteCheck(bootstrapAccount,*gateSecret))) {
+            if(gateSecret)gateSecret->clear();
             wipe(input->bytes);
             QMetaObject::invokeMethod(this,[this,epoch]{
               if (epoch!=generation) return;
@@ -4306,7 +4345,11 @@ class Window final : public QWidget {
             });
             return;
           }
-          *result = perform(op,input->bytes,pending,requestedLink,linkAttempt);
+          *result = perform(op,requestData,pending,requestedLink,linkAttempt,bootResume,op==MYPASS_CREATE?bootOrigin:Id{});
+          if(bootResume&&result->status==MYPASS_UNAVAILABLE&&result->definitelyNotCommitted){
+            QMetaObject::invokeMethod(this,[this,epoch,selection]{finishBootResumeMiss(epoch,selection);},Qt::QueuedConnection);
+            return;
+          }
           if (bootstrap && result->status==MYPASS_COMMITTED && !stop) {
             const auto mutation=directory->changeAccount(expectedOrigin,bootstrapAccount,std::nullopt,[this]{return !stop.load();});
             linkAttempt.checked=true;
@@ -4315,12 +4358,20 @@ class Window final : public QWidget {
             if (mutation==LinkMutation::Applied && linkAttempt.observed.state==LinkState::Unavailable &&
                 linkAttempt.observed.account.isEmpty()) linkAttempt.observed.account=bootstrapAccount;
             if (mutation==LinkMutation::Applied && core.lock()==MYPASS_OK)
-              *result=perform(MYPASS_UNLOCK,input->bytes,pending,bootstrapAccount,linkAttempt);
+              *result=perform(MYPASS_UNLOCK,requestData,pending,bootstrapAccount,linkAttempt);
           }
-          if (op != MYPASS_UNLOCK && op != MYPASS_CREATE) wipe(input->bytes);
+          // Derive only inside the authenticated existing actor, after the
+          // original creation/current receipt. No new password copies.
+          if(gateSecret)gateSecret->clear();
+          wipe(input->bytes);
+          bool savedBoot=false;
+          if(saveBoot&&bootOrigin!=Id{}&&result->verifiedOrigin==bootOrigin&&grant->bytes.size()==32&&!stop&&
+             (result->status==MYPASS_OK||result->status==MYPASS_COMMITTED))
+            savedBoot=core.saveBoot(bootOrigin,grant->bytes);
+          wipe(grant->bytes);
           QMetaObject::invokeMethod(
               this,
-              [this, result, op, epoch, pending, input, linkAttempt, selection] {
+              [this, result, op, epoch, pending, input, linkAttempt, selection,savedBoot,saveBoot,bootResume,bootOrigin] {
                 if (generation != epoch) {
                   // Only the single job being retired can contribute a receipt.
                   if (stop && generation == epoch + 1) {
@@ -4335,6 +4386,7 @@ class Window final : public QWidget {
                 // A failed/canceled gate request is not proof that the
                 // native worker has returned terminal. Existing retire()
                 // owns the join before the gate is enabled again.
+                if(bootResume){bootGatePending=false;bootGateInput=false;}
                 if(result->status==MYPASS_OK||result->status==MYPASS_COMMITTED)
                   gateAuthenticationInFlight=false;
                 if (linkAttempt.checked && (op==MYPASS_EXCHANGE || op==MYPASS_EXCHANGE_PORTABLE || result->status==MYPASS_OK || result->status==MYPASS_COMMITTED)) {
@@ -4348,14 +4400,12 @@ class Window final : public QWidget {
                   if (pending.op == MYPASS_CREATE)
                     requiresUnlock = true;
                 }
-                if ((op == MYPASS_UNLOCK || op == MYPASS_CREATE) && result->verifiedOrigin != Id{} &&
-                    (result->status == MYPASS_OK || result->status == MYPASS_COMMITTED) && resume->isChecked()) {
+                if(saveBoot&&result->verifiedOrigin!=Id{}&&mypass_local_v2_now_ms()<result->deadline&&
+                    (result->status==MYPASS_OK||result->status==MYPASS_COMMITTED)){
                   cache.bind(result->verifiedOrigin);
-                  keep = stay->isChecked();
-                  renewedAt = bootMs();
-                  if (!cache.save(input->bytes, keep ? 0 : hourMs / 1000)) {
-                    setResumeUnavailable(cache.forget());
-                  } else sessionWarning.clear();
+                  if(result->verifiedOrigin!=bootOrigin||!savedBoot)
+                    setResumeUnavailable(true);
+                  else sessionWarning.clear();
                 }
                 wipe(input->bytes);
                 if (selection!=selectionEpoch && itemTargetOperation(op) &&
@@ -4364,19 +4414,24 @@ class Window final : public QWidget {
                   if (op==MYPASS_READ_LOCAL && intent==ReadIntent::Browser) finishBrowser(nullptr);
                   if(op==MYPASS_PORTABLE_EDIT_FORM)closePortableEditor();
                   busy=false;controls();
-                } else receive(op, *result);
+                } else receive(op, *result,bootResume);
                 continueActions();
               },
               Qt::QueuedConnection);
         },
         Qt::QueuedConnection);
+    if(!admitted){
+      if(gateSecret)gateSecret->clear();wipe(input->bytes);wipe(grant->bytes);
+      gateAuthenticationInFlight=false;bootGatePending=false;bootGateInput=false;busy=false;controls();
+    }
+    return admitted;
   }
 
   // Worker thread. The creation receipt is the identity anchor for clients
   // opened after process restart or a revoked lock. A path alone proves
   // nothing.
   Answer perform(int op,const QByteArray &data,PendingWrite &pending,
-                 const QByteArray &requestedLink,LinkAttempt &linkAttempt) {
+                 const QByteArray &requestedLink,LinkAttempt &linkAttempt,bool bootResume=false,Id creationOverride={}) {
     Answer fail;
     fail.status = MYPASS_UNAVAILABLE;
     if (stop)
@@ -4392,8 +4447,10 @@ class Window final : public QWidget {
           return fail;
         }
         if (op == MYPASS_UNLOCK) {
-          if (expectedOrigin != Id{} && expectedOrigin != origin)
+          if (expectedOrigin != Id{} && expectedOrigin != origin) {
+            if(bootResume)fail.status=MYPASS_AUTHENTICATION;
             return fail;
+          }
           if (pending.id != Id{} &&
               (pending.op == MYPASS_CREATE
                    ? (pending.id != origin || disk.id != Id{})
@@ -4429,12 +4486,26 @@ class Window final : public QWidget {
       linkAttempt.checked=true;
       linkAttempt.observed=observeAvailableLink(expectedOrigin);
       linkAttempt.effective.clear();
-      if (linkAttempt.observed.state==LinkState::Linked && !stop) {
+      if(bootResume){
+        // Only the authenticated currently registered exact account may
+        // receive its extra derived material. A changed/unavailable link
+        // never prevents a local vault from unlocking.
+        // Only opaque creation/account go over locked IPC. Child obtains
+        // derived material from root, unlocks original actor and validates V
+        // before promotion; no derived key ever enters the GUI.
+        Buffer resume;
+        resume.bytes.append(reinterpret_cast<const char*>(expectedOrigin.data()),16);
+        if(linkAttempt.observed.state==LinkState::Linked)resume.bytes.append(linkAttempt.observed.account);
+        result=core.call(MYPASS_UNLOCK_BOOT,resume.bytes,&stop);
+        if(result.bootLinked&&result.status==MYPASS_OK)linkAttempt.effective=linkAttempt.observed.account;
+      }else if (linkAttempt.observed.state==LinkState::Linked && !stop) {
         const auto account=linkAttempt.observed.account;
-        Buffer input;
-        input.bytes.reserve(80+data.size());
-        input.bytes.append(account).append(reinterpret_cast<const char *>(expectedOrigin.data()),16).append(data);
-        result=core.call(MYPASS_UNLOCK_LINKED,input.bytes,&stop);
+        LockedSecret input;
+        if(!input.allocate(80+size_t(data.size()))){core.beforeWrite={};return fail;}
+        std::memcpy(input.writable(),account.constData(),64);
+        std::memcpy(input.writable()+64,expectedOrigin.data(),16);
+        std::memcpy(input.writable()+80,data.constData(),size_t(data.size()));
+        result=core.call(MYPASS_UNLOCK_LINKED,input.bytes(),&stop);
         if (result.status==MYPASS_OK) linkAttempt.effective=account;
       } else result=core.call(MYPASS_UNLOCK,data,&stop);
     } else if (op==MYPASS_EXCHANGE||op==MYPASS_EXCHANGE_PORTABLE) {
@@ -4466,7 +4537,7 @@ class Window final : public QWidget {
           }
         }
       }
-    } else result = core.call(op,data,&stop,op==MYPASS_DESKTOP_PASSKEY_CREATE?&cancelRegistration:nullptr);
+    } else result = core.call(op,data,&stop,op==MYPASS_DESKTOP_PASSKEY_CREATE?&cancelRegistration:nullptr,creationOverride);
     core.beforeWrite = {};
     if (op == MYPASS_CREATE && result.durable != Id{})
       expectedOrigin = result.durable;
@@ -4546,11 +4617,10 @@ public:
     if (requiresUnlock && !unsafe) configuredLink={LinkState::Unavailable,{}};
     setup();
     QTimer::singleShot(0,this,[this]{
-      if (requiresUnlock && !unsafe && expectedOrigin != Id{} && !busy && !editor && password.text().isEmpty()) {
-        cache.bind(expectedOrigin);
-        Buffer saved;
-        if (resume->isChecked() && cache.restore(saved.bytes)) {
-          request(MYPASS_UNLOCK, std::move(saved.bytes));
+      if (requiresUnlock && !unsafe && expectedOrigin != Id{} && !busy && !editor && password.secretEmpty()) {
+        if(bootResumeEnabled()){
+          cache.bind(expectedOrigin);
+          request(MYPASS_UNLOCK,{},true);
         }
       } else discoverVault();
     });
@@ -4565,9 +4635,23 @@ public:
     initialOpen=rememberedOpen;deferredOpen=false;
     restoreOpenIfReady();
   }
+  std::function<void(const QByteArray*)> listReply;
+  void finishList(const QByteArray *data){
+    auto reply=std::exchange(listReply,{});if(reply)reply(data);
+  }
+  QString metadataState()const{
+    if(unsafe||failed||recoveryOnly||recovering())return "unavailable";
+    if(busy||stop)return "busy";
+    if(!active)return "locked";
+    return canOfferBrowser()?"ready":"busy";
+  }
+  bool offerList(const QByteArray &data,std::function<void(const QByteArray*)> reply){
+    if(!canOfferBrowser()||data.size()!=20||!reply)return false;
+    listReply=std::move(reply);if(!request(MYPASS_BROWSER_LIST,data)){listReply={};return false;}return true;
+  }
   bool canOfferBrowser() const {
     return active && !busy && !stop && !failed && !recovering() && !editor &&
-           !browserReply && !passkeyReply && !nativeFillReply && !sshReply && !QApplication::activeModalWidget();
+           !browserReply && !passkeyReply && !nativeFillReply && !sshReply && !listReply && !QApplication::activeModalWidget();
   }
   std::function<void()> revokeSsh;
   bool canOfferSsh() const { return sshAgent && sshAgent->isChecked() && canOfferBrowser() && !unsafe; }
@@ -4664,10 +4748,22 @@ public:
   bool canSwitch() const {
     return canShowVaultActions() && !busy;
   }
+  bool hibernateRetire(){
+    // Never discard an unsaved edit, ambiguous receipt, or owned external
+    // request to make hibernation appear successful; the root gate blocks.
+    if(busy||stop||failed||recoveryOnly||recovering()||editor||draft||native||
+       browserReply||passkeyReply||nativeFillReply||sshReply||listReply||
+       QApplication::activeModalWidget())return false;
+    password.clearSecret();confirmation.clearSecret();hideReveal();
+    ClipboardLease::instance().expireForHibernate();
+    setEnabled(false);seal();return true;
+  }
   void deactivate() {
-    password.setText({});
-    confirmation.setText({});
-    seal();
+    password.clearSecret();
+    confirmation.clearSecret();
+    // Session-manager exit retires in-process keys, not the authenticated
+    // boot capability. The ordinary destructor also never revokes it.
+    if(active||recoveryOnly||busy)retire(false,false,false);
   }
 
 private:
@@ -4683,10 +4779,7 @@ private:
       scheduleExchange();
     });
     watchProvider();
-    idle.setSingleShot(true);
-    idle.setTimerType(Qt::PreciseTimer);
     qApp->installEventFilter(this);
-    connect(&idle, &QTimer::timeout, this, [this] { seal(); });
     resize(1060, 680);
     worker->moveToThread(&thread);
     connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
@@ -4808,12 +4901,6 @@ private:
     settings = new smallthingz::IconButton("Settings","preferences-system",QStyle::SP_FileDialogDetailedView);
     settings->setObjectName("vaultSettings");
     auto vaultMenu = new QMenu(settings);
-    resume = vaultMenu->addAction("Resume after closing");
-    resume->setCheckable(true);
-    resume->setChecked(QSettings("ItsMeSamey","MyPass").value("resume/" + stayKey(),true).toBool());
-    stay = vaultMenu->addAction("Stay unlocked until I lock");
-    stay->setCheckable(true);
-    stay->setChecked(QSettings("ItsMeSamey","MyPass").value(stayKey(),false).toBool());
     sync = vaultMenu->addAction("Sync with MySync");
     sync->setCheckable(true);
     sync->setObjectName("syncPasswords");
@@ -4907,35 +4994,7 @@ private:
     auto createVault = vaultMenu->addAction("Create another vault");
     createVault->setObjectName("anotherVault");
     connect(createVault,&QAction::triggered,this,[this]{
-      if (active && !busy && anotherVault) { createAfterLock = true; seal(); }
-    });
-    stay->setEnabled(resume->isChecked());
-    connect(resume,&QAction::triggered,this,[this](bool on){
-      // When re-enabling resume, first ensure a previous failed retirement
-      // has not left a reusable reference. A new password unlock will save it.
-      const bool retired=cache.forget();
-      if (!retired || !saveResumePolicy(on,false)) {
-        setResumeUnavailable(retired);
-      } else {
-        stay->setChecked(false);
-        stay->setEnabled(on);
-        keep=false;
-        sessionWarning.clear();
-        status.setStatusMessage(currentStatus());
-      }
-      refreshIdle(bootMs());
-    });
-    connect(stay,&QAction::triggered,this,[this](bool on){
-      const auto result=changeStay(cache,on,hourMs / 1000);
-      if (!result.resume) setResumeUnavailable(result.retired);
-      else if (!saveResumePolicy(true,result.keep)) setResumeUnavailable(cache.forget());
-      else {
-        keep=result.keep;
-        sessionWarning.clear();
-        status.setStatusMessage(currentStatus());
-      }
-      renewedAt=bootMs();
-      refreshIdle(renewedAt);
+      if (active && !busy && anotherVault) { createAfterLock = true; retire(false,false,false); }
     });
     connect(sync,&QAction::triggered,this,[this](bool on){ changeSync(on); });
     smallthingz::compact(*vaultMenu);
@@ -4973,8 +5032,6 @@ private:
     search.setToolTip("Search vault (Ctrl+F)");
     search.setPlaceholderText("Search vault");
     search.setAccessibleName("Search vault");
-    addEye(password);
-    addEye(confirmation);
     password.setEchoMode(QLineEdit::Password);
     password.setPlaceholderText("Master password");
     password.setAccessibleName("Master password");
@@ -5066,7 +5123,7 @@ private:
     depositLogin.setIcon(glyph("list-add"));
     formLayout->addWidget(&depositLogin);
     connect(&depositLogin, &QPushButton::clicked, this, [this] {
-      password.setText({});
+      password.clearSecret();
       LoginData login;
       editLogin(true, login, {}, true);
     });
@@ -5161,7 +5218,7 @@ private:
     head->addWidget(&detailTitle,1);
     head->addWidget(&edit);head->addWidget(&replaceSeed);head->addWidget(&archiveItem);head->addWidget(&move);
     detailLayout->addLayout(head);
-    for (auto *label : {&detailTitle,&detailInfo,&revealed,&codeTime,&loginUser,&loginSite,&linkedCode,&loginNotes}) {
+    for (auto *label : {&detailTitle,&detailInfo,static_cast<QLabel*>(&revealed),&codeTime,&loginUser,&loginSite,static_cast<QLabel*>(&linkedCode),&loginNotes}) {
       label->setTextFormat(Qt::PlainText); label->setWordWrap(true);
       label->setTextInteractionFlags(Qt::NoTextInteraction);
       label->setMinimumWidth(0);
@@ -5235,7 +5292,7 @@ private:
       auto row=panel->box();row->setDirection(QBoxLayout::LeftToRight);row->setContentsMargins(9,8,6,8);
       auto pair=new QVBoxLayout;pair->setSpacing(2);
       auto label=new QLabel(captions.at(id-1));
-      auto value=new QLabel("••••••••");value->setTextFormat(Qt::PlainText);value->setWordWrap(true);
+      auto value=new LockedDisplay("••••••••");value->setTextFormat(Qt::PlainText);value->setWordWrap(true);
       value->setTextInteractionFlags(Qt::NoTextInteraction);value->setAccessibleName(captions.at(id-1));
       value->setObjectName("supplementalValue"+QString::number(id));value->setMinimumWidth(0);
       pair->addWidget(label);pair->addWidget(value);row->addLayout(pair,1);
@@ -5336,21 +5393,15 @@ private:
 
     connect(&enter, &QPushButton::clicked, this, [this] {
       const bool unlock = created || requiresUnlock;
-      const bool match =
-          !incoming.isEmpty() || unlock || !directory || confirmation.text() == password.text();
-      auto b = password.text().toUtf8();
-      password.setText({});
-      confirmation.setText({});
-      if (!match || b.isEmpty() || b.size() > 1024) {
-        wipe(b);
-        status.setStatusMessage(!match ? "Passwords do not match."
-                              : "Enter a password of 1 to 1024 UTF-8 bytes.");
-        return;
-      }
-      request(unlock ? MYPASS_UNLOCK : MYPASS_CREATE, std::move(b));
+      const bool match=!incoming.isEmpty()||unlock||!directory||confirmation.sameSecret(password);
+      if(!match){password.clearSecret();confirmation.clearSecret();status.setStatusMessage("Passwords do not match.");return;}
+      const bool valid=password.secretValid();
+      auto secret=password.takeSecret();confirmation.clearSecret();
+      if(!secret){status.setStatusMessage(valid?"Enter a password of 1 to 1024 UTF-8 bytes, or retry secure input.":"Secure password input rejected. Re-enter the password.");return;}
+      request(unlock?MYPASS_UNLOCK:MYPASS_CREATE,{},false,std::move(secret));
     });
     connect(&password, &QLineEdit::returnPressed, this, [this] {
-      if (confirmation.isVisible() && confirmation.text().isEmpty()) {
+      if (confirmation.isVisible() && confirmation.secretEmpty()) {
         confirmation.setFocus(Qt::OtherFocusReason);
       } else {
         enter.click();
@@ -5509,13 +5560,40 @@ public:
     receive(MYPASS_EXCHANGE,failedSync);
     return !cleanupRequested;
   }
-  bool fixtureIdle() {
-    lockAt = bootMs() + 60000;
+  bool fixtureBootMissFocus(){
+    if(active||busy||failed||unsafe||!requiresUnlock||!password.isVisible()||!password.isEnabled())return false;
+    password.setFocus(Qt::OtherFocusReason);
+    bootGatePending=true;bootGateInput=false;busy=true;gateAuthenticationInFlight=true;controls();
+    if(password.isEnabled())return false;
+    finishBootResumeMiss(generation,selectionEpoch);
+    return password.isVisible()&&password.isEnabled()&&password.hasFocus();
+  }
+  bool fixtureBootUntilExplicitLock() {
     QEvent foreground(QEvent::WindowActivate);
-    eventFilter(window(), &foreground);
-    if (lockAt - bootMs() < hourMs - 1000) return false;
-    lockAt = bootMs();
-    return eventFilter(window(), &foreground) && !active && !idle.isActive();
+    const auto consumed=eventFilter(window(),&foreground);
+    const bool remained=active&&!consumed;
+    seal();
+    return remained&&!active;
+  }
+#ifdef MYPASS_TEST_BOOT_ORDER
+  void fixtureBootObserver(std::function<void(Id)> before){fixtureBeforeBootAdmission=std::move(before);}
+  Id fixtureAdmissionOrigin()const{return fixtureBootOrigin;}
+  bool fixtureAdmissionGrant()const{return fixtureBootGrant;}
+  bool fixtureHoldBootWorker(QSemaphore*entered,QSemaphore*release){
+    return entered&&release&&QMetaObject::invokeMethod(worker,[entered,release]{entered->release();release->acquire();},Qt::QueuedConnection);
+  }
+  bool fixtureDiscoveryIdle()const{return !discovery;}
+#endif
+  bool fixtureBusyProofDenial(){
+    if(!active||busy||stop||failed)return false;
+    busy=true;
+    auto secret=std::make_shared<LockedSecret>();
+    const QByteArray test="synthetic-only";
+    if(!secret->allocate(size_t(test.size()))){busy=false;return false;}
+    memcpy(secret->writable(),test.constData(),size_t(test.size()));
+    const bool denied=!requestWithProof(MYPASS_PORTABLE_FIELD,QByteArray(35,'a'),secret)&&secret->bytes().isEmpty()&&
+      !requestWithProof(MYPASS_PORTABLE_FIELD,QByteArray(35,'a'),{});
+    busy=false;return denied;
   }
   static void fixtureUseInstalledCommand(){fixtureInstalledCommand=true;}
   void fixtureHelperDir(const QString &dir) { helperDir = dir; }

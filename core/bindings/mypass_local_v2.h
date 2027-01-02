@@ -42,7 +42,13 @@ enum mypass_local_op {
        Sign takes raw ref[32], LE32 flags, LE32 length, data, then a fresh
        UTF-8 vault password (1..1024 bytes). Reply is two SSH strings
        (algorithm, signature). Ed25519 flags 0, RSA SHA-2 flags 2 or 4. */
-    MYPASS_SSH_IDENTITIES=52, MYPASS_SSH_SIGN=53
+    MYPASS_SSH_IDENTITIES=52, MYPASS_SSH_SIGN=53,
+    /* Linux desktop-only boot-capability operations: unlock takes exact
+       creation receipt16 + derived material48 (or 160 with bound account).
+       Active export returns only 48/160 derived bytes, never a password. */
+    MYPASS_UNLOCK_BOOT=54, MYPASS_BOOT_MATERIAL=55,
+    /* Popup-only Linux actor metadata: owner token16 + LE32 page offset. */
+    MYPASS_BROWSER_LIST=56
 };
 enum mypass_local_status {
     MYPASS_OK = 0, MYPASS_PENDING = 1, MYPASS_COMMITTED = 2,

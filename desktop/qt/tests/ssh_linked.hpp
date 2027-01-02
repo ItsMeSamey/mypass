@@ -75,7 +75,7 @@ inline bool testSshLinked() {
   auto submit=w.findChild<QPushButton*>("enter");
   auto toggle=w.findChild<QAction*>("sshAgent");
   SSH_CHECK(pw && submit && toggle && !toggle->isChecked());
-  pw->setText("only synthetic");
+  SSH_CHECK(mp::fixtureSetMaster(pw,"only synthetic"));
   submit->click();
   SSH_CHECK(wait([&]{return w.settled() && w.findChild<QToolButton*>("newItem")->isVisible();}));
   SSH_CHECK(client(Blocked));

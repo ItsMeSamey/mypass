@@ -12,6 +12,8 @@
 #include <QScopedValueRollback>
 #include <QLockFile>
 #include <QTimer>
+#include <QSocketNotifier>
+#include "sleep_registration.hpp"
 #if !defined(MYPASS_PEER_APPROVED) && !defined(MYPASS_SYNC_FIXTURE)
 #error "Packaging requires explicit release approval"
 #endif
@@ -80,6 +82,16 @@ extern "C" __attribute__((visibility("default"))) int mypass_ui_entry(int argc,c
     if(shell&&shell->isVisible())return;
     if(constructingShell||browser.pendingRequest()||passkeys.pendingRequest())idle.start(3000);
     else app.quit();
+  });
+  QSocketNotifier hibernateNotice(mp::sleepgate::wakeFd,QSocketNotifier::Read,&app);
+  QObject::connect(&hibernateNotice,&QSocketNotifier::activated,&app,[&]{
+    uint64_t pending=0;if(read(mp::sleepgate::wakeFd,&pending,sizeof(pending))!=sizeof(pending))return;
+    // No compulsory save/kill of pending external actions. Exact process
+    // exit is observed by root; if retirement cannot begin it denies sleep.
+    if(constructingShell||browser.pendingRequest()||passkeys.pendingRequest())return;
+    auto exit=[&]{QMetaObject::invokeMethod(&app,&QCoreApplication::quit,Qt::QueuedConnection);};
+    if(shell){if(shell->hibernateRetire(exit))idle.stop();}
+    else exit();
   });
   auto clear=[&]{if(shell)shell->deactivate();};
 #if QT_CONFIG(sessionmanager)

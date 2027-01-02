@@ -11,6 +11,29 @@ namespace mp {
       return false;                                                            \
     }                                                                          \
   } while (false)
+inline bool secureActorLostAck(const QString&root){
+  const auto data=root+"/lost-ack-data";CHECK(QDir().mkpath(data)&&chmod(QFile::encodeName(data).constData(),0700)==0);
+  CHECK(qputenv("XDG_DATA_HOME",QFile::encodeName(data))&&qputenv("MYPASS_TEST_ACTOR_DROP_SUBMIT","1"));
+  const QByteArray pass="synthetic-lost-ack-only";
+  VaultDir location("personal");Id origin{};PendingWrite disk{};
+  CHECK(location.prepare(true,origin,disk));
+  Session s;CHECK(s.open(location.path())==MYPASS_OK);
+  s.beforeWrite=[&](int op,Id id,Id item){return location.reserve({op,id,item});};
+  auto created=s.call(MYPASS_CREATE,pass);CHECK(created.status==MYPASS_COMMITTED&&location.check(false));
+  PendingWrite reserved{};
+  s.beforeWrite=[&](int op,Id id,Id item){reserved={op,id,item};return location.reserve(reserved);};
+  auto lost=s.call(MYPASS_INSERT,note("Synthetic lost ACK","no user data"));
+  CHECK(lost.status==MYPASS_UNCERTAIN&&!lost.definitelyNotCommitted&&lost.durable!=Id{}&&reserved.id==lost.durable);
+  CHECK(s.call(MYPASS_INSERT,note("Must not admit","synthetic")).status==MYPASS_CLOSED);
+  CHECK(s.close()==MYPASS_OK);qunsetenv("MYPASS_TEST_ACTOR_DROP_SUBMIT");
+  Id reopened{};CHECK(location.prepare(false,reopened,disk)&&reopened==created.durable&&disk.id==reserved.id&&disk.op==MYPASS_INSERT);
+  CHECK(s.open(location.path())==MYPASS_OK&&s.call(MYPASS_UNLOCK,pass).status==MYPASS_OK);
+  const QByteArray receipt(reinterpret_cast<const char*>(disk.id.data()),16);
+  auto proof=s.call(MYPASS_RECONCILE,receipt);auto list=s.call(MYPASS_LIVE);
+  QList<Row> rows;CHECK(list.status==MYPASS_OK&&parseList(list.payload.bytes,false,rows));
+  CHECK((proof.status==MYPASS_OK&&rows.size()==1)||(proof.status==MYPASS_MISSING&&rows.isEmpty()));
+  CHECK(s.close()==MYPASS_OK);std::fputs("PASS real accepted actor lost ACK retained original durable receipt and exact reconciliation\n",stderr);return true;
+}
 inline bool coreTest(QByteArray path) {
   const QByteArray pass = "synthetic-only-mypass-45-example";
   Session s;
@@ -200,11 +223,12 @@ inline bool uiTest(Window &w) {
     return w.settled();
   };
   CHECK(wait() && pw && tree && category && category->findText("Trash")>=0);
-  pw->setText("synthetic-view-only-passphrase");
+  CHECK(fixtureSetMaster(pw,"synthetic-view-only-passphrase"));
   auto confirmation = w.findChild<QLineEdit *>("confirmation");
   CHECK(confirmation && confirmation->isVisible());
-  confirmation->setText("synthetic-view-only-passphrase");
+  CHECK(fixtureSetMaster(confirmation,"synthetic-view-only-passphrase"));
   button("enter")->click();
+  CHECK(wait() && w.fixtureBusyProofDenial());
   CHECK(wait() && button("new")->isEnabled() && pw->text().isEmpty() &&
         confirmation->text().isEmpty());
   auto column=w.findChild<QStackedWidget*>("detailColumn");
@@ -300,7 +324,7 @@ inline bool uiTest(Window &w) {
   button("lock")->click();
   CHECK(tree->topLevelItemCount() == 0 && wait() && pw->isVisible() &&
         button("enter")->isEnabled());
-  pw->setText("synthetic-view-only-passphrase");
+  CHECK(fixtureSetMaster(pw,"synthetic-view-only-passphrase"));
   button("enter")->click();
   CHECK(wait() && tree->topLevelItemCount() == 1 && category->isEnabled());
   CHECK(category->currentText()=="Trash" && nav->currentRow()==category->currentIndex());
@@ -395,22 +419,22 @@ inline bool uiTest(Window &w) {
         key->setText("JBSWY3DPEHPK3PXP");
       }
       const bool masked = pass->echoMode() == QLineEdit::Password &&
-                          !shownText->isVisible() && shownText->text().isEmpty();
+                          !shownText->isVisible() && fixtureDisplay(shownText).isEmpty();
       // Only an active window may reveal a masked draft.
       QApplication::setActiveWindow(nullptr);
       const bool inactive = !dialog->isActiveWindow();
       QMetaObject::invokeMethod(reveal, "pressed");
-      inactiveDenied = inactiveDenied && inactive && !shownText->isVisible() && shownText->text().isEmpty();
+      inactiveDenied = inactiveDenied && inactive && !shownText->isVisible() && fixtureDisplay(shownText).isEmpty();
       QMetaObject::invokeMethod(reveal, "released");
       QApplication::setActiveWindow(&w);
       const bool active = dialog->isActiveWindow();
       QMetaObject::invokeMethod(reveal, "pressed");
-      const bool shown = active && shownText->isVisible() && shownText->text() == secret &&
+      const bool shown = active && shownText->isVisible() && shownText->text().isEmpty() && fixtureDisplay(shownText) == secret &&
                          shownText->textInteractionFlags() == Qt::NoTextInteraction &&
                          pass->echoMode() == QLineEdit::Password;
       QMetaObject::invokeMethod(reveal, "released");
       revealed = revealed && (masked && shown && !shownText->isVisible() &&
-                               shownText->text().isEmpty());
+                               fixtureDisplay(shownText).isEmpty());
       CHECK(masked && pass->echoMode()==QLineEdit::Password);
       if (extras) CHECK(renderForm(w,"login"));
       CHECK(formClick(dialog,QDialogButtonBox::Save));
@@ -533,27 +557,27 @@ inline bool uiTest(Window &w) {
   tree->setCurrentItem(find(first));
   CHECK(detail->text().contains("synthetic-one") &&
         !detail->text().contains("test-only-password-one") &&
-        detailSecret->text().isEmpty());
+        fixtureDisplay(detailSecret).isEmpty());
   CHECK(!button("details"));
   CHECK(wait() && detail->text().contains("https://example.invalid") &&
         !detail->text().contains("test-only-password-one"));
   button("revealPassword")->click();
-  CHECK(wait() && detailSecret->text()=="test-only-password-one" &&
+  CHECK(wait() && detailSecret->text().isEmpty() && fixtureDisplay(detailSecret)=="test-only-password-one" &&
         detailSecret->textInteractionFlags()==Qt::NoTextInteraction &&
         clipboard->text(QClipboard::Clipboard)=="synthetic-before-copy");
   QElapsedTimer revealTime; revealTime.start();
-  while (!detailSecret->text().isEmpty() && revealTime.elapsed()<6500) {
+  while (!fixtureDisplay(detailSecret).isEmpty() && revealTime.elapsed()<6500) {
     QCoreApplication::processEvents(); QThread::msleep(15);
   }
-  CHECK(detailSecret->text().isEmpty());
+  CHECK(fixtureDisplay(detailSecret).isEmpty());
   button("revealPassword")->click();
-  CHECK(wait() && detailSecret->text()=="test-only-password-one");
+  CHECK(wait() && fixtureDisplay(detailSecret)=="test-only-password-one");
   tree->setCurrentItem(find(second));
-  CHECK(detailSecret->text().isEmpty());
+  CHECK(fixtureDisplay(detailSecret).isEmpty());
   tree->setCurrentItem(find(first));
   button("copyPassword")->click();
   CHECK(wait() && clipboard->text(QClipboard::Clipboard)=="test-only-password-one" &&
-        detailSecret->text().isEmpty());
+        fixtureDisplay(detailSecret).isEmpty());
   const auto marker = clipboard->mimeData(QClipboard::Clipboard)->data("application/x-mypass-copy-lease");
   CHECK(marker.size()==16 && ownsCopyLease(true,marker,marker) &&
         !ownsCopyLease(false,marker,marker) && !ownsCopyLease(true,marker,{}) &&
@@ -567,9 +591,9 @@ inline bool uiTest(Window &w) {
   const auto marker2 = clipboard->mimeData(QClipboard::Clipboard)->data("application/x-mypass-copy-lease");
   CHECK(marker2.size()==16 && marker2!=marker && !ownsCopyLease(true,marker,marker2));
   button("revealPassword")->click();
-  CHECK(wait() && detailSecret->text()=="test-only-password-one");
+  CHECK(wait() && fixtureDisplay(detailSecret)=="test-only-password-one");
   button("lock")->click();
-  CHECK(wait() && !detailSecret->isVisible() && detailSecret->text().isEmpty() &&
+  CHECK(wait() && !detailSecret->isVisible() && fixtureDisplay(detailSecret).isEmpty() &&
         clipboard->text(QClipboard::Clipboard)=="test-only-password-one");
   const bool reportsOwnership = clipboard->ownsClipboard();
   ClipboardLease::instance().fixtureExpire();
@@ -580,7 +604,7 @@ inline bool uiTest(Window &w) {
   // of offscreen ownership limitations, never claim native compositor proof.
   clipboard->clear(QClipboard::Clipboard);
   if (primary) clipboard->clear(QClipboard::Selection);
-  pw->setText("synthetic-view-only-passphrase");
+  CHECK(fixtureSetMaster(pw,"synthetic-view-only-passphrase"));
   button("enter")->click();
   CHECK(wait() && ids().contains(first) && ids().contains(second));
   std::fprintf(stderr, "PASS linked details, reveal timeout/selection/lock, copy lease and replacement\n");
@@ -609,10 +633,10 @@ inline bool uiTest(Window &w) {
       if (lockDuringReveal) {
         pass->setText("must-not-commit");
         QMetaObject::invokeMethod(reveal, "pressed");
-        const bool shown = shownText->isVisible() && shownText->text() == "must-not-commit";
+        const bool shown = shownText->isVisible() && fixtureDisplay(shownText) == "must-not-commit";
         button("lock")->click();
         lockRemasked = shown && pass->echoMode() == QLineEdit::Password &&
-                       !shownText->isVisible() && shownText->text().isEmpty();
+                       !shownText->isVisible() && fixtureDisplay(shownText).isEmpty();
       } else {
         pass->setText("test-only-password-updated");
         editedLogin = true;
@@ -626,7 +650,7 @@ inline bool uiTest(Window &w) {
   CHECK(openLogin(second, "synthetic-two", "test-only-password-two", true) &&
         lockRemasked && tree->topLevelItemCount() == 0 && pw->isVisible() &&
         !button("newLogin")->isEnabled());
-  pw->setText("synthetic-view-only-passphrase");
+  CHECK(fixtureSetMaster(pw,"synthetic-view-only-passphrase"));
   button("enter")->click();
   CHECK(wait() && ids().size() == 3 && ids().contains(first) && ids().contains(second));
   QString cardId, identityId;
@@ -664,18 +688,18 @@ inline bool uiTest(Window &w) {
     if (!dialog->isVisible()) return false; // non-ASCII digits rejected
     number->setText("0000000000000000");
     if (number->echoMode() != QLineEdit::Password || cvv->echoMode() != QLineEdit::Password ||
-        shown->isVisible() || !shown->text().isEmpty()) return false;
+        shown->isVisible() || !fixtureDisplay(shown).isEmpty()) return false;
     CHECK(renderForm(w,"card"));
     QMetaObject::invokeMethod(revealNumber, "pressed");
-    const bool pan = shown->isVisible() && shown->text() == number->text() &&
+    const bool pan = shown->isVisible() && fixtureDisplay(shown) == number->text() &&
                      shown->textInteractionFlags() == Qt::NoTextInteraction;
     QMetaObject::invokeMethod(revealCvv, "pressed");
-    const bool code = shown->isVisible() && shown->text() == cvv->text();
+    const bool code = shown->isVisible() && fixtureDisplay(shown) == cvv->text();
     QEvent inactive(QEvent::WindowDeactivate);
     QCoreApplication::sendEvent(dialog, &inactive);
-    const bool remasked = !shown->isVisible() && shown->text().isEmpty();
+    const bool remasked = !shown->isVisible() && fixtureDisplay(shown).isEmpty();
     QMetaObject::invokeMethod(revealCvv, "released");
-    if (!pan || !code || !remasked || shown->isVisible() || !shown->text().isEmpty()) return false;
+    if (!pan || !code || !remasked || shown->isVisible() || !fixtureDisplay(shown).isEmpty()) return false;
     actions->button(QDialogButtonBox::Save)->click();
     return true;
   }, cardId));
@@ -724,19 +748,19 @@ inline bool uiTest(Window &w) {
   tree->setCurrentItem(find(cardId));
   auto panValue=w.findChild<QLabel *>("supplementalValue2"),cvvValue=w.findChild<QLabel *>("supplementalValue4");
   CHECK(panValue&&cvvValue&&panValue->isVisible()&&cvvValue->isVisible()&&
-        panValue->text()=="••••••••"&&cvvValue->text()=="••••••••");
+        fixtureDisplay(panValue)=="••••••••"&&fixtureDisplay(cvvValue)=="••••••••");
   CHECK(button("supplementalReveal2")&&button("supplementalCopy4"));
   button("supplementalReveal2")->click();
-  CHECK(wait()&&panValue->text()=="0000000000000000"&&cvvValue->text()=="••••••••");
+  CHECK(wait()&&fixtureDisplay(panValue)=="0000000000000000"&&fixtureDisplay(cvvValue)=="••••••••");
   button("supplementalCopy4")->click();
-  CHECK(wait()&&clipboard->text()=="000"&&panValue->text()=="••••••••"&&cvvValue->text()=="••••••••");
+  CHECK(wait()&&clipboard->text()=="000"&&fixtureDisplay(panValue)=="••••••••"&&fixtureDisplay(cvvValue)=="••••••••");
   clipboard->setText("owned supplemental sentinel",QClipboard::Clipboard);
   // The real pending native copy may complete, but the original Window
   // focus epoch is retired before its queued UI receipt can disclose.
   button("supplementalCopy2")->click();
   QEvent supplementalInactive(QEvent::WindowDeactivate);
   QCoreApplication::sendEvent(&w,&supplementalInactive);
-  CHECK(wait()&&clipboard->text()=="owned supplemental sentinel"&&panValue->text()=="••••••••");
+  CHECK(wait()&&clipboard->text()=="owned supplemental sentinel"&&fixtureDisplay(panValue)=="••••••••");
   QApplication::setActiveWindow(&w);QCoreApplication::processEvents();CHECK(w.isActiveWindow());
   CHECK(openExtra(cardId,[&](QWidget *dialog){
     auto number=dialog->findChild<QLineEdit *>("cardNumber"),cvv=dialog->findChild<QLineEdit *>("cardCvv");
@@ -747,9 +771,9 @@ inline bool uiTest(Window &w) {
   }));
   QApplication::setActiveWindow(&w);QCoreApplication::processEvents();CHECK(w.isActiveWindow());
   tree->setCurrentItem(find(cardId));button("supplementalReveal2")->click();
-  CHECK(wait()&&panValue->text()=="0000000000000000");
+  CHECK(wait()&&fixtureDisplay(panValue)=="0000000000000000");
   button("supplementalCopy4")->click();
-  CHECK(wait()&&clipboard->text()=="owned supplemental sentinel"&&panValue->text()=="••••••••");
+  CHECK(wait()&&clipboard->text()=="owned supplemental sentinel"&&fixtureDisplay(panValue)=="••••••••");
   // Model a valid imported identity with presentation-normalized fields.
   // This test-only request uses the same production actor/receipt path.
   tree->setCurrentItem(find(identityId));
@@ -799,13 +823,13 @@ inline bool uiTest(Window &w) {
     mode->setCurrentIndex(1);if(!number->isVisible()||!number->text().isEmpty())return false;
     number->setText("1111111111111111");
     QMetaObject::invokeMethod(reveal, "pressed");
-    if (!shown->isVisible() || shown->text() != number->text()) return false;
+    if (!shown->isVisible() || fixtureDisplay(shown) != number->text()) return false;
     button("lock")->click();
-    return number->echoMode() == QLineEdit::Password && !shown->isVisible() && shown->text().isEmpty();
+    return number->echoMode() == QLineEdit::Password && !shown->isVisible() && fixtureDisplay(shown).isEmpty();
   }));
   CHECK(tree->topLevelItemCount() == 0 && pw->isVisible() &&
         !button("newCard")->isEnabled() && !button("newIdentity")->isEnabled());
-  pw->setText("synthetic-view-only-passphrase");
+  CHECK(fixtureSetMaster(pw,"synthetic-view-only-passphrase"));
   button("enter")->click();
   CHECK(wait() && ids().size() == 5 && ids().contains(cardId) && ids().contains(identityId));
   QString other;
@@ -947,16 +971,16 @@ inline bool uiTest(Window &w) {
   CHECK(noteDetail && noteDetail->text()=="Linked fixture notes" && linkedCode &&
         button("edit")->isEnabled() && !button("replaceTotpSeed")->isVisible());
   QApplication::setActiveWindow(&w);
-  for(int retry=0;retry<2 && linkedCode->text().isEmpty();++retry) {
+  for(int retry=0;retry<2 && fixtureDisplay(linkedCode).isEmpty();++retry) {
     button("showTotpCode")->click(); CHECK(wait());
   }
-  CHECK(linkedCode->text().size()==6 && detailSecret->text().isEmpty());
+  CHECK(fixtureDisplay(linkedCode).size()==6 && fixtureDisplay(detailSecret).isEmpty());
   button("copyPassword")->click();
-  CHECK(wait() && clipboard->text()=="test-only-password-two" && linkedCode->text().isEmpty());
+  CHECK(wait() && clipboard->text()=="test-only-password-two" && fixtureDisplay(linkedCode).isEmpty());
   for(int retry=0;retry<2 && clipboard->text().size()!=6;++retry) {
     button("copyTotpCode")->click(); CHECK(wait());
   }
-  CHECK(clipboard->text().size()==6 && detailSecret->text().isEmpty());
+  CHECK(clipboard->text().size()==6 && fixtureDisplay(detailSecret).isEmpty());
   clipboard->clear();
   {
     auto dialog=startForm(w,button("edit"));
@@ -1441,7 +1465,7 @@ inline bool totpProductTest(const QString &root) {
     auto wait=[&]{QElapsedTimer t;t.start();while(!w.settled()&&t.elapsed()<65000){
       QCoreApplication::processEvents();QThread::msleep(2);}QCoreApplication::processEvents();return w.settled();};
     CHECK(wait()&&tree&&pw&&conf&&button("enter"));
-    pw->setText(QString::fromLatin1(pass));conf->setText(QString::fromLatin1(pass));button("enter")->click();
+    if(!fixtureSetMaster(pw,QString::fromLatin1(pass))||!fixtureSetMaster(conf,QString::fromLatin1(pass)))return false;button("enter")->click();
     CHECK(wait()&&button("newAuthenticator")->isEnabled());
     auto fill=[&](bool replacing){
         auto dialog=startForm(w,button(replacing?"replaceTotpSeed":"newAuthenticator"));
@@ -1494,12 +1518,12 @@ inline bool totpProductTest(const QString &root) {
     CHECK(wait());
     // Rollover at disclosure is retriable; the step is 300 s and only
     // this synthetic fixture may be read.
-    if(shown->text().isEmpty()){button("showTotpCode")->click();CHECK(wait());}
-    CHECK(shown->text().size()==6&&expiry->isVisible()&&
+    if(fixtureDisplay(shown).isEmpty()){button("showTotpCode")->click();CHECK(wait());}
+    CHECK(fixtureDisplay(shown).size()==6&&expiry->isVisible()&&
           shown->textInteractionFlags()==Qt::NoTextInteraction);
-    for(QChar c:shown->text())CHECK(c.unicode()>='0'&&c.unicode()<='9');
+    for(QChar c:fixtureDisplay(shown))CHECK(c.unicode()>='0'&&c.unicode()<='9');
     QEvent inactive(QEvent::WindowDeactivate);QApplication::sendEvent(&w,&inactive);
-    CHECK(shown->text().isEmpty()&&expiry->text().isEmpty());
+    CHECK(fixtureDisplay(shown).isEmpty()&&expiry->text().isEmpty());
     QApplication::setActiveWindow(&w);
     ClipboardLease::instance().fixtureUseOffscreenOwnership(true);
     button("copyTotpCode")->click();CHECK(wait());
@@ -1518,23 +1542,23 @@ inline bool totpProductTest(const QString &root) {
     auto stale=literal; stale.bootAtCopy-=life;
     clipboard->setText("external literal sentinel",QClipboard::Clipboard);
     w.fixtureReceiveTotp(false,stale,"112233");
-    CHECK(shown->text().isEmpty()&&expiry->text().isEmpty());
+    CHECK(fixtureDisplay(shown).isEmpty()&&expiry->text().isEmpty());
     w.fixtureReceiveTotp(true,stale,"112233");
     CHECK(clipboard->text(QClipboard::Clipboard)=="external literal sentinel");
     auto rollback=literal; rollback.wallAtCopy=qint64(rollback.end*1000)-1;
     w.fixtureReceiveTotp(false,rollback,"445566");
-    CHECK(shown->text().isEmpty()&&expiry->text().isEmpty());
+    CHECK(fixtureDisplay(shown).isEmpty()&&expiry->text().isEmpty());
     w.fixtureReceiveTotp(true,rollback,"445566");
     CHECK(clipboard->text(QClipboard::Clipboard)=="external literal sentinel");
     // A valid current-window code can nevertheless miss its original
     // admission deadline in the UI queue. Discard it without locking.
     w.fixtureReceiveTotp(false,literal,"991122",true);
-    CHECK(shown->text().isEmpty()&&expiry->text().isEmpty()&&w.fixtureSelected().id==live.id);
+    CHECK(fixtureDisplay(shown).isEmpty()&&expiry->text().isEmpty()&&w.fixtureSelected().id==live.id);
     CHECK(button("showTotpCode")->isEnabled()&&button("copyTotpCode")->isEnabled());
     w.fixtureReceiveTotp(true,literal,"991122",true);
     CHECK(clipboard->text(QClipboard::Clipboard)=="external literal sentinel"&&w.fixtureSelected().id==live.id);
     w.fixtureReceiveTotp(false,literal,"778899");
-    CHECK(shown->text()=="778899"&&expiry->isVisible());
+    CHECK(fixtureDisplay(shown)=="778899"&&expiry->isVisible());
     w.fixtureReceiveTotp(true,literal,"778899");
     CHECK(clipboard->text(QClipboard::Clipboard)=="778899"&&ClipboardLease::instance().fixturePending());
     ClipboardLease::instance().fixtureExpire();
@@ -1585,7 +1609,7 @@ inline bool totpProductTest(const QString &root) {
     CHECK(fill(true));
     tree->setCurrentItem(tree->topLevelItem(0));const auto replacement=w.fixtureSelected();
     CHECK(replacement.id==live.id&&replacement.revision!=live.revision);live=replacement;
-    button("lock")->click();CHECK(wait()&&shown->text().isEmpty()&&!button("newAuthenticator")->isEnabled());
+    button("lock")->click();CHECK(wait()&&fixtureDisplay(shown).isEmpty()&&!button("newAuthenticator")->isEnabled());
   }
   VaultDir reopened("personal");Id origin{};PendingWrite pending{};
   CHECK(reopened.prepare(false,origin,pending)&&origin!=Id{}&&pending.id==Id{});

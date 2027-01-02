@@ -2,6 +2,7 @@ import {launchDesktop} from './launch.mjs'
 import {generate} from './generate.mjs'
 import {validSettings} from './generator-settings.mjs'
 import {site,login} from './fill.mjs'
+import {validTheme,validList,errorText} from './vault-list.mjs'
 
 const el = id => document.getElementById(id)
 const notice = document.querySelector('footer')
@@ -28,7 +29,7 @@ function reveal(on) {
   el('show').ariaLabel = el('show').title = on ? 'Hide password' : 'Show password'
 }
 const feedback = new WeakMap()
-const feedbackLabels = new Map([[el('open'), 'Open vault'], [el('copy'), 'Copy password']])
+const feedbackLabels = new Map([[el('open'), 'Unlock vault'], [el('copy'), 'Copy password']])
 function clearFeedback(button) {
   clearTimeout(feedback.get(button))
   feedback.delete(button)
@@ -58,7 +59,7 @@ async function sharedSettings(change={}){
   try{value=await chrome.runtime.sendMessage({action:"generator-settings",...change})}catch{}
   if(revision!==settingsRevision||activeTab!=="generator")return
   if(validSettings(value))applySettings(value)
-  else beginNotice("Generator settings unavailable.")
+  else beginNotice(value?.error?errorText(value.error):"Generator settings unavailable.")
 }
 size.oninput=()=>{++settingsRevision;reset()}
 size.onchange=()=>sharedSettings({field:'length',value:size.valueAsNumber})
@@ -69,7 +70,7 @@ for(let i=0;i<types.length;++i)types[i].onchange=()=>{
 el('simple').onchange=()=>{reset();void sharedSettings({field:'avoid',value:el('simple').checked})}
 el('show').onclick=()=>{wantsVisible=!shown;reveal(wantsVisible)}
 el('again').onclick=()=>{reset();void sharedSettings()}
-const names=['vault','generator','settings']
+const names=['vault','generator']
 function selectTab(name,focus=false){
   if(!names.includes(name))return
   if(activeTab===name){if(focus)el(name+"Tab").focus();return}
@@ -81,7 +82,7 @@ function selectTab(name,focus=false){
   if(focus)el(name+'Tab').focus()
 }
 for(const name of names){const button=el(name+'Tab');button.onclick=()=>selectTab(name);button.onkeydown=event=>{
-  const i=names.indexOf(name),next=event.key==='ArrowRight'?names[(i+1)%3]:event.key==='ArrowLeft'?names[(i+2)%3]:event.key==='Home'?names[0]:event.key==='End'?names[2]:null
+  const i=names.indexOf(name),next=event.key==='ArrowRight'?names[(i+1)%names.length]:event.key==='ArrowLeft'?names[(i+names.length-1)%names.length]:event.key==='Home'?names[0]:event.key==='End'?names.at(-1):null
   if(next){event.preventDefault();selectTab(next,true)}
 }}
 el('copy').onclick = async event => {
@@ -113,9 +114,9 @@ el('open').onclick = async event => {
   }
 }
 window.addEventListener('blur', () => reveal(false))
-window.addEventListener("focus",()=>{if(activeTab==="generator")reveal(wantsVisible)})
+window.addEventListener("focus",()=>{if(activeTab==="generator")reveal(wantsVisible);if(activeTab==="vault"&&vaultLoaded)void refreshVault()})
 let popupAlive = true
-window.addEventListener('pagehide', () => { popupAlive = false; ++fillRevision; ++copyRevision; ++noticeRevision; generated=password.value=''; ++settingsRevision })
+window.addEventListener('pagehide', () => { popupAlive = false; ++fillRevision; ++copyRevision; ++noticeRevision; generated=password.value=''; ++settingsRevision; ++vaultRevision; vaultItems=[]; el('vaultRows').replaceChildren() })
 
 
 let fillRevision = 0
@@ -240,57 +241,69 @@ chrome.tabs?.onActivated?.addListener(({tabId}) => {
 })
 prepareFill().catch(() => {})
 
-const controls={detect:el('detect')}
-const states={detect:el('detectState')}
-const hostAccess={origins:['https://*/*']}
-const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-let featureState=null
-function pendingFeatures(pending){
-  for(const button of [...Object.values(controls),el('siteAccess')]){button.disabled=pending;button.ariaBusy=String(pending)}
+// Reconcile durable always-on features with the browser's actual current
+// grants. Browser-managed site access remains independent of this popup.
+void chrome.runtime.sendMessage({action:'feature-status'}).catch(()=>{})
+
+// One exact current actor page owner. Never retain metadata across popup
+// lifetime, changed owner, failed/locked reply or stale callback.
+let vaultRevision=0,vaultLoaded=false,vaultItems=[]
+function appearance(theme){
+  if(!validTheme(theme))return
+  for(const name of ['bg','panel','ink','secondary','line','field','accent','on'])
+    document.documentElement.style.setProperty('--'+name,theme[name])
+  document.documentElement.style.colorScheme=theme.dark?'dark':'light'
 }
-function featureStatus(value){
-  if(!value||Object.keys(value).sort().join(',')!=='broad,detect,matches,passkeys,revision'||
-    !['broad','detect','passkeys'].every(key=>typeof value[key]==='boolean')||
-    !Number.isInteger(value.matches)||value.matches<0||typeof value.revision!=='string'||!uuid.test(value.revision))throw Error('Unknown feature ownership')
-  featureState=value
-  el('siteAccess').hidden=value.broad&&value.passkeys
-  el("siteAccess").title="Allow site access"
-  controls.detect.setAttribute('aria-pressed',String(value.detect))
-  states.detect.textContent=''
-  controls.detect.title=value.detect&&value.matches>0?'Automatically detect sign-in fields on granted sites':'Allow automatic detection on sites'
+function renderVault(){
+  const list=el('vaultRows'),filter=el('vaultSearch').value.trim().toLowerCase()
+  const fragment=document.createDocumentFragment()
+  for(const row of vaultItems){
+    if(filter&&![row.domain,row.title,row.username].some(v=>v.toLowerCase().includes(filter)))continue
+    const entry=document.createElement('li'),primary=document.createElement('strong')
+    primary.textContent=row.domain||row.title;entry.append(primary)
+    const detail=[row.domain&&row.title!==row.domain?row.title:'',row.username].filter(Boolean).join(' · ')
+    if(detail){const label=document.createElement('span');label.textContent=detail;entry.append(label)}
+    fragment.append(entry)
+  }
+  list.replaceChildren(fragment)
 }
-async function refreshFeatures(){
-  pendingFeatures(true);featureState=null
-  try{featureStatus(await chrome.runtime.sendMessage({action:'feature-status'}))}
-  catch{
-    el("siteAccess").hidden=false;el("siteAccess").title="Retry site access status"
-    for(const [name,button] of Object.entries(controls)){
-      button.removeAttribute('aria-pressed');button.title='Retry access status';states[name].textContent='Unavailable'
-    }
-  }finally{pendingFeatures(false)}
+function vaultState(status,error){
+  const node=el('vaultState')
+  node.classList.toggle('loading',status==='loading');node.setAttribute('aria-label',status==='loading'?'Loading vault':'')
+  node.textContent=status==='empty'?'No logins':status==='failed'?errorText(error):status==='busy'?'Vault busy. Try again.':''
+  el('open').hidden=status!=='locked';el('retryVault').hidden=status!=='failed'&&status!=='busy'
 }
-for(const [feature,button] of Object.entries(controls))button.onclick=async event=>{
-  if(button.disabled||!event.isTrusted||!navigator.userActivation.isActive)return
-  if(!featureState){await refreshFeatures();return}
-  const previous=featureState,enabled=button.getAttribute('aria-pressed')!=='true'
-  pendingFeatures(true)
-  const report=beginNotice()
+async function refreshVault(){
+  const revision=++vaultRevision;vaultLoaded=false;vaultItems=[]
+  el('vaultRows').replaceChildren();el('vaultRows').hidden=true;el('vaultSearch').hidden=true
+  vaultState('loading')
+  const current=()=>popupAlive&&revision===vaultRevision
+  const seen=new Set();let token='',offset=0
   try{
-    // The actual browser permission prompt is called directly from this
-    // explicit trusted gesture, never from background detection.
-    if(enabled&&previous.matches===0){
-      const granted=await chrome.permissions.request(hostAccess)
-      if(!granted)return
+    // At most the existing native vault bound; each page must progress and
+    // echo the exact opaque current owner. Partial metadata never shown.
+    for(let pages=0;pages<=12288;++pages){
+      const request=crypto.randomUUID(),message={action:'vault-list',request,token,offset}
+      const reply=await chrome.runtime.sendMessage(message)
+      if(!current())return
+      if(reply?.error){vaultItems=[];vaultState('failed',reply.error);return}
+      if(!validList(reply,message)){vaultItems=[];vaultState('failed');return}
+      appearance(reply.theme)
+      if(reply.status!=='ready'){
+        vaultItems=[];vaultState(reply.status==='locked'?'locked':reply.status==='busy'?'busy':'failed')
+        return
+      }
+      for(const row of reply.rows){if(seen.has(row.reference))throw Error();seen.add(row.reference);vaultItems.push(row)}
+      if(vaultItems.length>12288)throw Error()
+      if(reply.next===null){
+        vaultLoaded=true;vaultState(vaultItems.length?'ready':'empty')
+        el('vaultRows').hidden=!vaultItems.length;el('vaultSearch').hidden=!vaultItems.length;renderVault();return
+      }
+      token=reply.token;offset=reply.next
     }
-    featureStatus(await chrome.runtime.sendMessage({action:'feature-set',feature,enabled,
-      revision:previous.revision}))
-  }catch{report('Could not change site access.')}
-  finally{await refreshFeatures()}
+    throw Error()
+  }catch{if(current()){vaultItems=[];vaultState('failed')}}
 }
-el('siteAccess').onclick=async event=>{
-  if(el('siteAccess').disabled||!event.isTrusted||!navigator.userActivation.isActive)return
-  if(!featureState||featureState.broad){await refreshFeatures();return}
-  pendingFeatures(true)
-  try{await chrome.permissions.request(hostAccess)}catch{beginNotice('Could not allow site access.')}finally{await refreshFeatures()}
-}
-void refreshFeatures()
+el('vaultSearch').oninput=renderVault
+el('retryVault').onclick=event=>{if(event.isTrusted)void refreshVault()}
+void refreshVault()

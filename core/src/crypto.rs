@@ -51,6 +51,24 @@ impl Session {
         ml_kem::ml_kem_768::DecapsulationKey::from_seed(*output.as_bytes())
     }
 
+    // Desktop boot-session material only. This is the fixed derived AEAD
+    // key and its salt, never the original authentication password.
+    #[cfg(all(target_os="linux",not(target_os="android")))]
+    pub(crate) fn boot_material(&self) -> Zeroizing<[u8;48]> {
+        let mut material=Zeroizing::new([0;48]);
+        material[..16].copy_from_slice(&self.salt);
+        material[16..].copy_from_slice(&*self.key);
+        material
+    }
+
+    #[cfg(all(target_os="linux",not(target_os="android")))]
+    pub(crate) fn from_boot_material(bytes: &[u8]) -> Result<Self> {
+        if bytes.len()!=48 {return Err(Error::Invalid);}
+        let mut key=Zeroizing::new([0;32]);
+        key.copy_from_slice(&bytes[16..]);
+        Ok(Self{salt:bytes[..16].try_into().map_err(|_| Error::Invalid)?,key})
+    }
+
     pub(crate) fn derive(password: &[u8], salt: [u8; 16]) -> Result<Self> {
         if !(1..=1024).contains(&password.len()) {
             return Err(Error::Invalid);

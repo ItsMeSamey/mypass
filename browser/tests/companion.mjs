@@ -18,7 +18,7 @@ test('generator enforces every selected class and the exact alphabet', () => {
   assert.throws(()=>generate(24,[]),RangeError)
 })
 
-test('one approved origin, no permanent tab access', () => {
+test('one approved extension identity, required HTTPS site scope only', () => {
   const manifest = JSON.parse(readFileSync('companion/manifest.json'))
   const host = JSON.parse(readFileSync('native/dev.itsmesamey.mypass.json'))
   const id = createHash('sha256').update(Buffer.from(manifest.key,'base64')).digest('hex')
@@ -33,8 +33,9 @@ test('one approved origin, no permanent tab access', () => {
     assert.equal(png.readUInt32BE(20),Number(size))
   }
   assert.deepEqual(manifest.permissions,['nativeMessaging','activeTab','scripting','favicon','storage'])
-  for(const prop of ['host_permissions','content_scripts','optional_permissions','externally_connectable'])
+  for(const prop of ['optional_host_permissions','content_scripts','optional_permissions','externally_connectable'])
     assert.equal(manifest[prop],undefined)
+  assert.deepEqual(manifest.host_permissions,['https://*/*'])
   assert.deepEqual(host.allowed_origins,['chrome-extension://'+id+'/'])
   assert.equal(host.path,'/usr/bin/mypass')
 })

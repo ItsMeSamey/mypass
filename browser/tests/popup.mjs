@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 
 const revision="12345678-1234-4abc-8abc-123456789abc"
 const featureStatus=(extra={})=>({revision,broad:false,detect:true,passkeys:false,matches:0,...extra})
+const theme={bg:'#202020',panel:'#272727',ink:'#eeeeee',secondary:'#bbbbbb',line:'#555555',field:'#303030',accent:'#4488aa',on:'#ffffff',dark:true}
+const row={reference:'11'.repeat(32),title:'Example',username:'synthetic-user',domain:'example.test'}
+const page=(m,rows=[row],extra={})=>({v:5,request:m.request,token:'11'.repeat(16),offset:m.offset,next:null,status:'ready',theme,rows,...extra})
 
 function setup() {
   const nodes = new Map()
@@ -10,18 +13,21 @@ function setup() {
     if (!nodes.has(id)) nodes.set(id, {
       setAttribute(key, value) { this[key] = value },
       getAttribute(key) { return this[key] },
-      classList: {add() {}, remove() {}},
+      classList: {add() {}, remove() {},toggle(){}},
+      append(...items){this.children=(this.children??[]).concat(items)},
+      replaceChildren(...items){this.children=items},
       removeAttribute(key) {
         if (key === 'aria-label') this.ariaLabel = null
         else delete this[key]
       },
-      value: "24", get valueAsNumber(){return Number(this.value)}
+      value: id==='vaultSearch'?'':"24", get valueAsNumber(){return Number(this.value)}
     })
     return nodes.get(id)
   }
   globalThis.window = {addEventListener() {}}
   globalThis.document = {
     getElementById:get, querySelector:get, hasFocus:()=>true,
+    documentElement:{style:{setProperty(){}}},createElement:()=>({append(...items){this.children=(this.children??[]).concat(items)}}),createDocumentFragment:()=>({append(...items){this.children=(this.children??[]).concat(items)}}),
     querySelectorAll:()=>Array.from({length:4}, () => ({checked:true}))
   }
   Object.defineProperty(navigator, 'userActivation', {value:{isActive:true}, configurable:true})
@@ -32,9 +38,10 @@ function setup() {
   }
   let fillMessage=async()=>true
   chrome.runtime.featureMessage=async()=>featureStatus()
+  chrome.runtime.listMessage=async m=>page(m)
   chrome.runtime.generatorMessage=async()=>({length:24,classes:15,avoid:false})
   Object.defineProperty(chrome.runtime,'sendMessage',{configurable:true,
-    get(){return message=>message?.action==="generator-settings"?chrome.runtime.generatorMessage(message):typeof message?.action==='string'&&message.action.startsWith('feature-')?
+    get(){return message=>message?.action==='vault-list'?chrome.runtime.listMessage(message):message?.action==="generator-settings"?chrome.runtime.generatorMessage(message):typeof message?.action==='string'&&message.action.startsWith('feature-')?
       chrome.runtime.featureMessage(message):fillMessage(message)},
     set(handler){fillMessage=handler}})
   return get
@@ -49,30 +56,39 @@ test('new launch replaces the previous checkmark and gets its full display time'
   assert.equal(open.ariaLabel, 'Launch requested')
   t.mock.timers.tick(1000)
   const next = open.onclick({isTrusted:true})
-  assert.equal(open.ariaLabel, 'Open vault')
+  assert.equal(open.ariaLabel, 'Unlock vault')
   await next
   t.mock.timers.tick(500)
   assert.equal(open.ariaLabel, 'Launch requested')
   t.mock.timers.tick(1000)
-  assert.equal(open.ariaLabel, 'Open vault')
+  assert.equal(open.ariaLabel, 'Unlock vault')
 })
 
-test('site access has one trusted request, never a passkey off switch',async()=>{
-  const get=setup(),initial=Promise.withResolvers();let requests=0,granted=false,probes=0
-  chrome.permissions={request:async()=>{requests++;granted=true;return true},remove:async()=>assert.fail('must never revoke')}
-  chrome.runtime.featureMessage=async message=>{assert.equal(message.action,'feature-status');if(++probes===1)await initial.promise;return featureStatus(granted?{broad:true,matches:1,passkeys:true}:{})}
-  await import('../companion/popup.mjs?grant');const button=get('siteAccess'),tap=()=>button.onclick({isTrusted:true})
-  await tap();assert.equal(requests,0);initial.resolve();await new Promise(setImmediate)
-  await Promise.all([tap(),tap()]);assert.equal(requests,1);assert.equal(button.hidden,true);assert.equal(get('detect').getAttribute('aria-pressed'),'true')
+test('always-on features reconcile without a permission prompt or settings controls',async()=>{
+  const get=setup();let calls=[]
+  chrome.permissions={request:async()=>assert.fail('background must never prompt'),remove:async()=>assert.fail('must never revoke')}
+  chrome.runtime.featureMessage=async m=>{calls.push(m);return featureStatus({broad:true,passkeys:true,matches:1})}
+  await import('../companion/popup.mjs?always');await new Promise(setImmediate)
+  assert.deepEqual(calls,[{action:'feature-status'}]);assert.equal(get('vaultRows').hidden,false)
 })
-test('unknown or incomplete site status retries without a new permission prompt',async()=>{
-  const get=setup();let probes=0
-  chrome.permissions={request:async()=>assert.fail('status retry is not consent'),remove:async()=>assert.fail('must never revoke')}
-  chrome.runtime.featureMessage=async()=>{if(++probes===1)throw Error('private');return featureStatus({broad:true,matches:1,passkeys:probes>2})}
-  await import('../companion/popup.mjs?retry');await new Promise(setImmediate)
-  const button=get('siteAccess');assert.equal(button.hidden,false);await button.onclick({isTrusted:false});assert.equal(probes,1)
-  await button.onclick({isTrusted:true});assert.equal(probes,2);assert.equal(button.hidden,false)
-  await button.onclick({isTrusted:true});assert.equal(probes,3);assert.equal(button.hidden,true)
+test('locked, actual empty, unavailable and paged list have separate UI states',async()=>{
+  const get=setup();let state='locked',pending=0
+  chrome.runtime.listMessage=async m=>{
+    if(state==='locked')return page(m,[],{status:'locked',token:'',offset:0})
+    if(state==='failed')return {error:'host-missing'}
+    if(state==='empty')return page(m,[])
+    if(++pending===1)return page(m,[row],{next:1})
+    assert.equal(m.token,'11'.repeat(16));assert.equal(m.offset,1)
+    return page(m,[{...row,reference:'22'.repeat(32),domain:'second.test'}])
+  }
+  await import('../companion/popup.mjs?list');await new Promise(setImmediate)
+  assert.equal(get('open').hidden,false);assert.equal(get('vaultRows').hidden,true)
+  state='failed';get('retryVault').onclick({isTrusted:true});await new Promise(setImmediate)
+  assert.equal(get('open').hidden,true);assert.match(get('vaultState').textContent,/missing/);assert.equal(get('retryVault').hidden,false)
+  state='empty';get('retryVault').onclick({isTrusted:true});await new Promise(setImmediate)
+  assert.equal(get('vaultState').textContent,'No logins');assert.equal(get('open').hidden,true)
+  state='ready';get('retryVault').onclick({isTrusted:true});await new Promise(setImmediate)
+  assert.equal(get('vaultRows').hidden,false);assert.equal(get('vaultState').textContent,'');assert.equal(pending,2)
 })
 test('late launch and copy errors cannot overwrite a newer fill prompt', async () => {
   const get = setup()
@@ -283,13 +299,6 @@ test('automatic popup detection follows real document eligibility and invalidate
   assert.equal(get('fill').hidden,true);assert.equal(sent.length,1)
 })
 
-test('detection can be disabled independently of always-on browser-granted passkeys',async()=>{
-  const get=setup();let detect=true
-  chrome.permissions={request:async()=>assert.fail('existing managed grant')}
-  chrome.runtime.featureMessage=async m=>{if(m.action==='feature-set'){assert.equal(m.feature,'detect');detect=m.enabled}return featureStatus({broad:true,matches:1,passkeys:true,detect})}
-  await import('../companion/popup.mjs?detection');await new Promise(setImmediate);assert.equal(get('siteAccess').hidden,true)
-  await get('detect').onclick({isTrusted:true});assert.equal(get('detect').getAttribute('aria-pressed'),'false');assert.equal(get('siteAccess').hidden,true)
-})
 test('delayed old popup settings read cannot overwrite later acknowledged durable change',async()=>{
   const get=setup(),stale=Promise.withResolvers();let durable={length:24,classes:15,avoid:false},calls=[]
   chrome.runtime.generatorMessage=async message=>{

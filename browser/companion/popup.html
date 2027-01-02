@@ -7,16 +7,19 @@
 <script type="module" src="popup.mjs"></script>
 </head>
 <body>
-<header>
-  <img class="brand" src="mypass-32.png" alt=""><span>MyPass</span>
-  <button id="open" class="icon" title="Open desktop MyPass" aria-label="Open vault">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 4h7v7M20 4 10 14M9 5H4v15h15v-5"/></svg>
-  </button>
+<header role="tablist" aria-label="MyPass">
+  <button id="vaultTab" role="tab" aria-controls="vaultPanel" aria-selected="true" title="Vault"><svg class="brand" viewBox="20 20 68 68" aria-hidden="true"><rect x="20" y="20" width="68" height="68" rx="12" fill="#252525"/><path class="brand-accent" d="M33 24H39V84H33Q24 84 24 75V33Q24 24 33 24Z"/><path fill="#fff" fill-rule="evenodd" d="M44 24H75Q84 24 84 33V75Q84 84 75 84H44Z M78 38H84V44H78A3 3 0 0 1 78 38Z M78 64H84V70H78A3 3 0 0 1 78 64Z M64 42A9 9 0 0 0 60 59V69Q64 73 68 69V59A9 9 0 0 0 64 42Z"/></svg><span>MyPass</span></button>
+  <button id="generatorTab" role="tab" aria-controls="generatorPanel" aria-selected="false" tabindex="-1" title="Password generator"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0 0 5M15 10h5V5"/></svg><span>Generator</span></button>
 </header>
 <main>
   <section id="vaultPanel" role="tabpanel" aria-labelledby="vaultTab">
     <button id="fill" hidden><span id="siteIcon" aria-hidden="true"></span><span id="site"></span><strong>Fill login</strong></button>
     <p id="siteStatus" role="status" aria-live="polite" hidden></p>
+    <input id="vaultSearch" type="search" placeholder="Search" aria-label="Search vault" autocomplete="off" hidden>
+    <ul id="vaultRows" aria-label="Logins" hidden></ul>
+    <div id="vaultState" aria-live="polite" role="status"></div>
+    <button id="retryVault" class="icon" title="Retry vault" aria-label="Retry vault" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0 0 5M15 10h5V5"/></svg></button>
+    <button id="open" aria-label="Unlock vault" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg><span>Unlock vault</span></button>
   </section>
   <section id="generatorPanel" role="tabpanel" aria-labelledby="generatorTab" hidden inert>
     <textarea id="password" dir="ltr" aria-label="Generated password" readonly autocomplete="off" spellcheck="false" rows="3"></textarea>
@@ -35,16 +38,7 @@
       <label class="avoid" title="Exclude 0, O, 1, I and l"><input type="checkbox" id="simple">Avoid similar characters</label>
     </div>
   </section>
-  <section id="settingsPanel" role="tabpanel" aria-labelledby="settingsTab" hidden inert>
-    <button id="siteAccess" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 7v6c0 4 4 7 8 9 4-2 8-5 8-9V7Z"/><path d="m8 12 3 3 5-6"/></svg><span>Allow site access</span></button>
-    <button id="detect" disabled aria-busy="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 12h10m-7-3v6"/></svg><span>Detect sign-in fields</span><span id="detectState"></span></button>
-  </section>
 </main>
 <footer role="status" aria-live="polite"></footer>
-<nav role="tablist" aria-label="MyPass">
-  <button id="vaultTab" role="tab" aria-controls="vaultPanel" aria-selected="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><circle cx="12" cy="12" r="4"/><path d="M12 8v4l3 2"/></svg><span>Vault</span></button>
-  <button id="generatorTab" role="tab" aria-controls="generatorPanel" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0 0 5M15 10h5V5"/></svg><span>Generator</span></button>
-  <button id="settingsTab" role="tab" aria-controls="settingsPanel" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h16M4 19h16"/><circle cx="8" cy="5" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="19" r="2"/></svg><span>Settings</span></button>
-</nav>
 </body>
 </html>
