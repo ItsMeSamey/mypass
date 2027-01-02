@@ -8,6 +8,22 @@
 #include <unistd.h>
 
 namespace mp::native_endpoint {
+inline QByteArray runtimeDirectory() {
+  auto directory=qgetenv("XDG_RUNTIME_DIR");
+  if(!qEnvironmentVariableIsSet("XDG_RUNTIME_DIR"))directory="/run/user/"+QByteArray::number(geteuid());
+  struct stat d{};
+  if(!directory.startsWith('/')||::lstat(directory.constData(),&d)||!S_ISDIR(d.st_mode)||
+     d.st_uid!=geteuid()||(d.st_mode&0077))return {};
+  return directory;
+}
+inline bool prepareListener(const QByteArray &directory,const QByteArray &path) {
+  struct stat d{},s{};
+  if(!directory.startsWith('/')||::lstat(directory.constData(),&d)||!S_ISDIR(d.st_mode)||
+     d.st_uid!=geteuid()||(d.st_mode&0077))return false;
+  if(::lstat(path.constData(),&s))return errno==ENOENT;
+  if(!S_ISSOCK(s.st_mode)||s.st_uid!=geteuid())return false;
+  return ::unlink(path.constData())==0;
+}
 inline bool privateSocket(const QByteArray &directory,const QByteArray &path,bool &absent){
   struct stat d{},s{};absent=false;
   if(!directory.startsWith('/')||::lstat(directory.constData(),&d)||!S_ISDIR(d.st_mode)||

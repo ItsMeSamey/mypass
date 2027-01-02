@@ -7,12 +7,18 @@
 #include "ssh_server.hpp"
 #include "bitwarden_import.hpp"
 #include "native_host.hpp"
+#include "native_endpoint.hpp"
+#include <QProcess>
+#include <QScopedValueRollback>
+#include <QLockFile>
+#include <QTimer>
 #if !defined(MYPASS_PEER_APPROVED) && !defined(MYPASS_SYNC_FIXTURE)
 #error "Packaging requires explicit release approval"
 #endif
 extern "C" __attribute__((visibility("default"))) int mypass_ui_entry(int argc,char **argv,int mode){
-  const bool browserHost=mode==1,import=mode==2;
-  if(mode<0||mode>2)return 2;
+  const bool browserHost=mode==1,import=mode==2,connector=mode==3,activate=mode==4;
+  if(mode<0||mode>4)return 2;
+  if(activate){QCoreApplication app(argc,argv);return mp::desktopActivationMain();}
   if(browserHost){
     // Native host remains inspectable only through its initial READY frame;
     // it disables dumpability before the credential-bearing reply.
@@ -32,31 +38,60 @@ extern "C" __attribute__((visibility("default"))) int mypass_ui_entry(int argc,c
   const auto home = QDir::homePath() + "/.local/share/mypass-sync-test";
   if (!QDir().mkpath(home) || !qputenv("XDG_DATA_HOME", home.toUtf8())) return 2;
 #endif
+  const auto runtime=mp::native_endpoint::runtimeDirectory();
+  if(runtime.isEmpty())return 2;
+  if(!qEnvironmentVariableIsSet("XDG_RUNTIME_DIR"))qputenv("XDG_RUNTIME_DIR",runtime);
   QApplication app(argc, argv);
   app.setApplicationName("MyPass");
   app.setDesktopFileName("org.smallthingz.MyPass");
   app.setWindowIcon(QIcon::fromTheme("org.smallthingz.MyPass"));
 
   smallthingz::DesktopUi ui(app, mp::desktopThemeOptions());
-  mp::VaultShell shell;
-  mp::BrowserServer browser(shell);
-  mp::PasskeyServer passkeys(shell);
-  mp::SshServer ssh(shell);
-  shell.revokeSsh = [&ssh] { ssh.revokeConnections(); };
-  auto clear = [&] { shell.deactivate(); };
-#if QT_CONFIG(sessionmanager)
-  QObject::connect(
-      &app, &QGuiApplication::commitDataRequest, &shell,
-      [&](QSessionManager &) { clear(); }, Qt::DirectConnection);
-#endif
-  shell.resize(900, 520);
+  QLockFile shellOwner(QFile::decodeName(runtime)+"/mypass-ui.lock");
+  if(!shellOwner.tryLock(0)){
+    if(connector)return 0; // the existing backend owns the cold-start race
+    QProcess activation;
+    activation.setProgram("/usr/bin/mypass");activation.setArguments({"--activate"});
+    activation.setStandardInputFile(QProcess::nullDevice());activation.setStandardOutputFile(QProcess::nullDevice());
+    activation.setStandardErrorFile(QProcess::nullDevice());
+    activation.start();if(!activation.waitForStarted(1000))return 1;
+    if(!activation.waitForFinished(15000)){activation.kill();activation.waitForFinished(500);return 1;}
+    return activation.exitStatus()==QProcess::NormalExit&&activation.exitCode()==0?0:1;
+  }
+  QTimer idle;idle.setSingleShot(true);
+  std::unique_ptr<mp::VaultShell> shell;std::unique_ptr<mp::SshServer> ssh;
+  bool constructingShell=false;
+  auto ensureShell=[&]() -> mp::VaultShell* {
+    if(constructingShell)return nullptr;
+    if(!shell){
+      QScopedValueRollback<bool> construction(constructingShell,true);
+      shell=std::make_unique<mp::VaultShell>();
+      ssh=std::make_unique<mp::SshServer>(*shell);
+      shell->revokeSsh=[&]{if(ssh)ssh->revokeConnections();};shell->resize(900,520);
 #ifdef MYPASS_SYNC_FIXTURE
-  shell.setWindowTitle("MyPass | MySync test | Synthetic logins only");
+      shell->setWindowTitle("MyPass | MySync test | Synthetic logins only");
 #endif
-  shell.show();
-  int status = app.exec();
-  shell.revokeSsh = {};
-  ssh.shutdown();
-  QObject::disconnect(&app, nullptr, &shell, nullptr);
+    }
+    return shell.get();
+  };
+  mp::BrowserServer browser(ensureShell);mp::PasskeyServer passkeys(ensureShell);
+  if(connector&&(!browser.listening()||!passkeys.listening()))return 1;
+  QObject::connect(&idle,&QTimer::timeout,&app,[&]{
+    if(shell&&shell->isVisible())return;
+    if(constructingShell||browser.pendingRequest()||passkeys.pendingRequest())idle.start(3000);
+    else app.quit();
+  });
+  auto clear=[&]{if(shell)shell->deactivate();};
+#if QT_CONFIG(sessionmanager)
+  const auto sessionConnection=QObject::connect(&app,&QGuiApplication::commitDataRequest,&app,
+      [&](QSessionManager &){clear();},Qt::DirectConnection);
+#endif
+  if(connector)idle.start(10000);
+  else if(auto *window=ensureShell())window->show();else return 1;
+  int status=app.exec();
+  if(shell){shell->revokeSsh={};if(ssh)ssh->shutdown();}
+#if QT_CONFIG(sessionmanager)
+  QObject::disconnect(sessionConnection);
+#endif
   return status;
 }

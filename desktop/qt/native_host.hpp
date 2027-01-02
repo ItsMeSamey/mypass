@@ -4,4 +4,5 @@
 namespace mp {
 inline constexpr char BrowserExtensionOrigin[]="chrome-extension://oheopgkmpamjmcmembcoineijcmpblhc/";
 int nativeHostMain();
+int desktopActivationMain();
 }

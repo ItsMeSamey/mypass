@@ -26,6 +26,8 @@
 #endif
 #include "desktop_style.hpp"
 #include <smallthingz/widgets.hpp>
+#include <smallthingz/passive_top_edge_progress.hpp>
+#include <smallthingz/stable_status_label.hpp>
 #include <QRandomGenerator>
 #include <QClipboard>
 #include <QMimeData>
@@ -768,7 +770,7 @@ class Window final : public QWidget {
     else if (saved) sessionWarning="Saved session could not be revoked. Automatic resume is disabled.";
     else sessionWarning="Saved session retirement could not be confirmed. Restart may resume.";
     if (retired && !saved) sessionWarning += " Settings could not be saved.";
-    status.setText(sessionWarning);
+    status.setStatusMessage(sessionWarning);
   }
   TotpWindow codeWindow;
   quint64 revealEpoch=0, codeIntentEpoch=0;
@@ -958,6 +960,7 @@ class Window final : public QWidget {
   void resizeEvent(QResizeEvent *e) override { QWidget::resizeEvent(e); adapt(); }
   QSplitter *entries=nullptr;
   QProgressBar progress, syncProgress;
+  smallthingz::PassiveTopEdgeProgress *syncOverlay=nullptr,*gateOverlay=nullptr;
   smallthingz::IconButton *settings = nullptr;
   QAction *stay = nullptr, *sync = nullptr, *syncNow = nullptr;
   QPushButton checkMySync{"Check MySync"};
@@ -992,14 +995,7 @@ class Window final : public QWidget {
     const char *name=psl && domain ? domain(psl,encoded.constData()) : nullptr;
     return name ? QString::fromLatin1(name) : host;
   }
-  struct Notice : QLabel {
-    Notice() { hide(); }
-    void setText(const QString &message) {
-      QLabel::setText(message);
-      setVisible(!message.isEmpty());
-    }
-    void clear() { setText({}); }
-  } status;
+  smallthingz::StableStatusLabel status;
 
   QPushButton depositLogin{"Add login while locked…"};
   QPushButton enter{"&Create vault"}, lock{"&Lock"}, add{"&New note…"},
@@ -1327,7 +1323,7 @@ class Window final : public QWidget {
   }
   void reviewDuplicates(const QByteArray &bytes) {
     const auto doc=QJsonDocument::fromJson(bytes);
-    const auto invalid=[this]{status.setText("Could not verify duplicate groups. Try again.");};
+    const auto invalid=[this]{status.setStatusMessage("Could not verify duplicate groups. Try again.");};
     if (!doc.isArray()) return invalid();
     QHash<QByteArray,int> matches;
     int number=0;
@@ -1344,7 +1340,7 @@ class Window final : public QWidget {
     }
     duplicateGroups.swap(matches);
     if (!pruneDuplicates()) {
-      status.setText("No duplicate logins found.");
+      status.setStatusMessage("No duplicate logins found.");
       return;
     }
     {
@@ -1456,7 +1452,7 @@ class Window final : public QWidget {
     auto selected=selectedEntries();
     if (selected.isEmpty()) return;
     if (!inTrash && selected.size()+moves.size()>4096) {
-      status.setText("Select up to 4096 items to move to Trash at once.");return;
+      status.setStatusMessage("Select up to 4096 items to move to Trash at once.");return;
     }
     if (!inTrash && (selected.size()>1 || reviewing())) {
       const auto owner=generation, epoch=selectionEpoch;
@@ -1610,7 +1606,7 @@ class Window final : public QWidget {
   void updateCodeTime() {
     if (!codeWindow.end || !isActiveWindow() || !active || busy || stop) { hideReveal(); return; }
     const int left=codeWindow.remaining();
-    if (left<=0) { hideReveal(); status.setText("Code expired. Show a new code."); return; }
+    if (left<=0) { hideReveal(); status.setStatusMessage("Code expired. Show a new code."); return; }
     codeTime.setText(QString("%1 s").arg((left+999)/1000));
     codeTime.show();
     codeTimer.start(qMin(250,left));
@@ -2002,7 +1998,7 @@ class Window final : public QWidget {
     if(draft){
       wipe(draft->grant.bytes);wipe(draft->pending.bytes);
       draft->warn(text);
-    }else status.setText(text);
+    }else status.setStatusMessage(text);
     controls();
   }
   void receivePortableForm(const QByteArray &bytes,Ref expected) {
@@ -2072,13 +2068,13 @@ class Window final : public QWidget {
     const auto file=picker.selectedFiles().first();
     const QFileInfo info(file);
     if (!info.isAbsolute() || info.isSymLink() || !attachmentName(info.fileName())) {
-      status.setText("Choose a local file with a valid name.");return;
+      status.setStatusMessage("Choose a local file with a valid name.");return;
     }
     if (save) {
       const auto dest=info.dir().canonicalPath();
       const auto vault=QFileInfo(QFile::decodeName(path)).dir().canonicalPath();
       if (dest.isEmpty() || (!vault.isEmpty() && (dest==vault || dest.startsWith(vault+"/")))) {
-        status.setText("Choose a folder outside the vault.");return;
+        status.setStatusMessage("Choose a folder outside the vault.");return;
       }
       savePath=file;saveSize=size;
       request(MYPASS_READ_ATTACHMENT,reference(expected)+id);
@@ -2089,13 +2085,13 @@ class Window final : public QWidget {
     QFile input;
     if (fd.get()<0 || fstat(fd.get(),&st) || !S_ISREG(st.st_mode) ||
         !input.open(fd.get(),QIODevice::ReadOnly,QFileDevice::DontCloseHandle)) {
-      status.setText("Could not open that file.");return;
+      status.setStatusMessage("Could not open that file.");return;
     }
-    if (st.st_size>maxAttachment) {status.setText("Choose a file no larger than 1 MiB.");return;}
+    if (st.st_size>maxAttachment) {status.setStatusMessage("Choose a file no larger than 1 MiB.");return;}
     Buffer raw,encoded,payload;
     raw.bytes=input.read(maxAttachment+1);
     if (input.error()!=QFileDevice::NoError || raw.bytes.size()!=st.st_size) {
-      status.setText("Could not read the complete file. Try again.");return;
+      status.setStatusMessage("Could not read the complete file. Try again.");return;
     }
     encoded.bytes=raw.bytes.toBase64();
     payload.bytes=reference(expected);
@@ -2108,7 +2104,7 @@ class Window final : public QWidget {
   void showAttachments(const QByteArray &bytes,Ref expected) {
     clearAttachments();
     const auto doc=QJsonDocument::fromJson(bytes);
-    if (!doc.isArray()) {status.setText("Could not list attachments.");return;}
+    if (!doc.isArray()) {status.setStatusMessage("Could not list attachments.");return;}
     for (const auto &entry:doc.array()) {
       const auto obj=entry.toObject();
       const auto name=obj.value("name").toString();
@@ -2117,7 +2113,7 @@ class Window final : public QWidget {
       const auto id=QByteArray::fromHex(text);
       if (obj.size()!=3 || !attachmentName(name) || size<0 || size>maxAttachment ||
           id.size()!=32 || id.toHex()!=text) {
-        clearAttachments(); status.setText("Invalid attachment list.");return;
+        clearAttachments(); status.setStatusMessage("Invalid attachment list.");return;
       }
       auto *panel=new smallthingz::Panel(smallthingz::Surface::Content);
       auto *row=panel->box();row->setDirection(QBoxLayout::LeftToRight);
@@ -2138,15 +2134,15 @@ class Window final : public QWidget {
     const auto size=std::exchange(saveSize,qint64(-1));
     if (!selectedRef({a.readItem,a.readRevision}) || destination.isEmpty() || !isVisible() ||
         size!=a.payload.bytes.size() || size>maxAttachment || QFileInfo(destination).isSymLink()) {
-      status.setText("Attachment was not saved.");return;
+      status.setStatusMessage("Attachment was not saved.");return;
     }
     QSaveFile file(destination);
     if (!file.open(QIODevice::WriteOnly) ||
         !file.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner) ||
         file.write(a.payload.bytes)!=size || stop || mypass_local_v2_now_ms()>=a.deadline || !file.commit()) {
-      status.setText("Could not save the attachment.");return;
+      status.setStatusMessage("Could not save the attachment.");return;
     }
-    status.setText("Attachment saved.");
+    status.setStatusMessage("Attachment saved.");
   }
   // A summary has at most one card per kind. These pointers refer only to
   // inert cards owned by portablePanel, never to fields from an earlier view.
@@ -2424,8 +2420,8 @@ class Window final : public QWidget {
     newButton->setEnabled(ready && !trash);
     const bool unlock = created || requiresUnlock;
     gateTitle.setText(!unlock && !incoming.isEmpty() ? tr("Unlock from MySync") : vaultName.text());
-    progress.setVisible(gate && busy);
-    if (!active || !busy || stop) syncProgress.hide();
+    if (gateOverlay) gateOverlay->setActive(gate && busy);
+    if (syncOverlay && (!active || !busy || stop)) syncOverlay->setActive(false);
     adapt();
     status.setAlignment(active ? Qt::AlignLeft : Qt::AlignCenter);
     password.setVisible(gate);
@@ -2556,7 +2552,7 @@ class Window final : public QWidget {
       if (tree.currentItem()!=restoreItem) tree.setCurrentItem(restoreItem);
     }
     if (active && !busy && !recovering()) {
-      status.setText(currentStatus());
+      status.setStatusMessage(currentStatus());
     }
     showDetail();
     controls();
@@ -2767,7 +2763,7 @@ class Window final : public QWidget {
     search.setText({});
     password.setText({});
     confirmation.setText({});
-    status.clear();
+    status.setStatusMessage({});
     QMetaObject::invokeMethod(
         worker,
         [this, afterFailure, missing] {
@@ -2785,19 +2781,19 @@ class Window final : public QWidget {
                 failed = closed != MYPASS_OK;
                 stop = false;
                 if (failed)
-                  status.setText("Shutdown unconfirmed. Quit MyPass.");
+                  status.setStatusMessage("Shutdown unconfirmed. Quit MyPass.");
                 else if (missing)
-                  status.setText("Receipt or vault missing. Writes remain "
+                  status.setStatusMessage("Receipt or vault missing. Writes remain "
                                  "blocked. Restore the original vault before "
                                  "retrying verification.");
                 else if (recovering())
-                  status.setText("Locked. Unlock this vault to check the "
+                  status.setStatusMessage("Locked. Unlock this vault to check the "
                                  "pending receipt.");
                 else if (afterFailure)
-                  status.setText("Request failed. Vault locked.");
+                  status.setStatusMessage("Request failed. Vault locked.");
                 else
-                  status.setText(sessionWarning);
-                status.setText(withRetirementWarning(status.text(),sessionWarning));
+                  status.setStatusMessage(sessionWarning);
+                status.setStatusMessage(withRetirementWarning(status.statusMessage(),sessionWarning));
                 controls();
                 if (!failed && !unsafe) password.setFocus();
               },
@@ -2986,7 +2982,7 @@ class Window final : public QWidget {
     }).toJson(QJsonDocument::Compact);
     input->bytes.append('\n');
     busy = true;
-    status.clear();
+    status.setStatusMessage({});
     progress.setAccessibleName("Saving login");
     controls();
     QMetaObject::invokeMethod(worker, [this, input, epoch = generation] {
@@ -2997,7 +2993,7 @@ class Window final : public QWidget {
         busy = false;
         progress.setAccessibleName("Opening vault");
         controls();
-        status.setText(saved ? "Login saved. Unlock to add it to the vault."
+        status.setStatusMessage(saved ? "Login saved. Unlock to add it to the vault."
                              : "Could not confirm the save. Unlock and check before retrying.");
         password.setFocus();
       }, Qt::QueuedConnection);
@@ -3276,7 +3272,7 @@ class Window final : public QWidget {
     return std::exchange(pending,false);
   }
   void receive(int op, Answer &a) {
-    if (op==MYPASS_EXCHANGE) syncProgress.hide();
+    if (syncOverlay && op==MYPASS_EXCHANGE) syncOverlay->setActive(false);
     // A retry may see a different vault. Consume consent on the first exchange receipt.
     const bool cleanup=op==MYPASS_EXCHANGE && std::exchange(cleanupRequested,false);
     if (cleanup && (a.status<0 || linked.isEmpty())) {
@@ -3313,7 +3309,7 @@ class Window final : public QWidget {
     // lease does not revoke the authenticated actor. Request a fresh code.
     if (op==MYPASS_TOTP_CODE && a.status==MYPASS_TOO_LATE) {
       wipe(a.payload.bytes);busy=false;hideReveal();controls();
-      status.setText("Code expired. Show or copy a new code.");return;
+      status.setStatusMessage("Code expired. Show or copy a new code.");return;
     }
     if (movingOp==op && dispatchedMoves && a.status<0) {
       dispatchedMoves=0;
@@ -3378,14 +3374,14 @@ class Window final : public QWidget {
     if (op==MYPASS_DUPLICATES && (a.status==MYPASS_UNAVAILABLE || a.status==MYPASS_TOO_LARGE ||
         a.status==MYPASS_CANCELED || a.status==MYPASS_TOO_LATE)) {
       wipe(a.payload.bytes);busy=false;controls();
-      status.setText("Could not check for duplicates. Try again.");return;
+      status.setStatusMessage("Could not check for duplicates. Try again.");return;
     }
     if ((op==MYPASS_ATTACHMENTS || op==MYPASS_READ_ATTACHMENT || op==MYPASS_ATTACH || op==MYPASS_ARCHIVE) &&
         (a.status==MYPASS_UNAVAILABLE || a.status==MYPASS_MISSING || a.status==MYPASS_INVALID ||
          a.status==MYPASS_TOO_LARGE || a.status==MYPASS_AUTHENTICATION || a.status==MYPASS_CLOCK ||
          a.status==MYPASS_CANCELED)) {
       wipe(a.payload.bytes);wipeText(savePath);saveSize=-1;busy=false;controls();
-      status.setText(op==MYPASS_ARCHIVE ? "Could not change the archive status." :
+      status.setStatusMessage(op==MYPASS_ARCHIVE ? "Could not change the archive status." :
                      a.status==MYPASS_TOO_LARGE ? "The attachment exceeds the file or vault size limit." :
                      "The attachment is unavailable. No files were changed.");
       return;
@@ -3394,7 +3390,7 @@ class Window final : public QWidget {
        (a.status==MYPASS_AUTHENTICATION||a.status==MYPASS_UNAVAILABLE||a.status==MYPASS_TOO_LATE||
         a.status==MYPASS_TOO_LARGE||a.status==MYPASS_MISSING)){
       wipe(a.payload.bytes);busy=false;controls();hideReveal();
-      status.setText(a.status==MYPASS_AUTHENTICATION?"Verification failed":"Field unavailable");
+      status.setStatusMessage(a.status==MYPASS_AUTHENTICATION?"Verification failed":"Field unavailable");
       return;
     }
     if((op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_PASSKEY_CREATE)&&
@@ -3409,7 +3405,7 @@ class Window final : public QWidget {
          a.status==MYPASS_INVALID || a.status==MYPASS_TOO_LARGE || a.status==MYPASS_BUSY)) {
       wipe(a.payload.bytes);
       busy=false;
-      if (sshReply && op==MYPASS_SSH_SIGN) status.setText(a.status==MYPASS_AUTHENTICATION ?
+      if (sshReply && op==MYPASS_SSH_SIGN) status.setStatusMessage(a.status==MYPASS_AUTHENTICATION ?
           "SSH verification failed." : "SSH signing failed.");
       finishSsh(nullptr);
       controls();
@@ -3479,7 +3475,7 @@ class Window final : public QWidget {
       }
       if (a.sameSnapshot) {
         controls();
-        status.setText(currentStatus());
+        status.setStatusMessage(currentStatus());
         return;
       }
       break;
@@ -3499,7 +3495,7 @@ class Window final : public QWidget {
       }
       if (recovering()) {
         recoveryOnly = true;
-        status.setText("Check the pending receipt before accessing entries.");
+        status.setStatusMessage("Check the pending receipt before accessing entries.");
         controls();
         return;
       }
@@ -3556,7 +3552,7 @@ class Window final : public QWidget {
         restoreSelection=previous;
         const bool finished=reviewing() && !pruneDuplicates();
         showRows();
-        if (finished) status.setText("No more matches in this review.");
+        if (finished) status.setStatusMessage("No more matches in this review.");
         else restorePosition(saved);
       }
       if (qEnvironmentVariableIntValue("MYPASS_OFFER_RETRY")==1 && hasBitwardenCopy()) {
@@ -3564,8 +3560,8 @@ class Window final : public QWidget {
         QTimer::singleShot(0,this,[this]{retryBitwarden();});
       }
       if (std::exchange(staleItemRefresh,false))
-        status.setText(withRetirementWarning("Entry changed. Open it again.",sessionWarning));
-      if (!moveWarning.isEmpty()) status.setText(withRetirementWarning(std::exchange(moveWarning,QString{}),sessionWarning));
+        status.setStatusMessage(withRetirementWarning("Entry changed. Open it again.",sessionWarning));
+      if (!moveWarning.isEmpty()) status.setStatusMessage(withRetirementWarning(std::exchange(moveWarning,QString{}),sessionWarning));
       return;
     case MYPASS_SSH_IDENTITIES:
       controls();approveSsh(b);wipe(a.payload.bytes);return;
@@ -3683,11 +3679,11 @@ class Window final : public QWidget {
       // A successful authenticated, selected code can become stale in the
       // UI queue. Do not lock a healthy vault just to discard this code.
       if(mypass_local_v2_now_ms()>=a.deadline || !code.window.remaining()){
-        status.setText("Code expired. Show or copy a new code.");return;
+        status.setStatusMessage("Code expired. Show or copy a new code.");return;
       }
       if(intent==ReadIntent::Copy){
         if(ClipboardLease::instance().publishCode(code.digits,code.window)) copied(copyCode);
-        else status.setText("Code expired. Show or copy a new code.");
+        else status.setStatusMessage("Code expired. Show or copy a new code.");
       }else if(intent==ReadIntent::View){
         codeWindow=code.window;
         auto &digits=rows.at(index()).kind==1 ? linkedCode : revealed;
@@ -3717,7 +3713,7 @@ class Window final : public QWidget {
         wipe(a.payload.bytes);
         if(!selectedRef(expected)||!isActiveWindow()||supplementalIntentEpoch!=revealEpoch) return;
         if(valid&&rows.at(index()).kind==a.supplementalKind) editSupplemental(false,value,expected);
-        else status.setText("Entry unavailable.");
+        else status.setStatusMessage("Entry unavailable.");
         return;
       }
       QString value;bool valid=false;
@@ -3741,7 +3737,7 @@ class Window final : public QWidget {
           value.left(2).toInt()>=1&&value.left(2).toInt()<=12&&value.right(4).toInt()>=1000;
       if(valid&&selectedRef(expected)&&isActiveWindow()&&supplementalIntentEpoch==revealEpoch) {
         for(const auto &entry:supplementalRows) if(entry.kind==a.supplementalKind&&entry.field==field) {
-          if(value.isEmpty())status.setText("Not set.");
+          if(value.isEmpty())status.setStatusMessage("Not set.");
           else if(intent==ReadIntent::Copy){ClipboardLease::instance().publish(value);copied(*entry.copy);}
           else if(intent==ReadIntent::Reveal){
             entry.value->setText(value);const auto owner=revealEpoch;
@@ -3758,7 +3754,7 @@ class Window final : public QWidget {
         if (intent==ReadIntent::Browser) finishBrowser(nullptr);
         wipe(a.payload.bytes);
         controls();
-        status.setText("Entry changed. Open it again.");
+        status.setStatusMessage("Entry changed. Open it again.");
         return;
       }
       controls();
@@ -3812,7 +3808,7 @@ class Window final : public QWidget {
       else if (isNote)
         editNote(false, title, body, expected);
       else
-        status.setText("This entry type is not editable here.");
+        status.setStatusMessage("This entry type is not editable here.");
       wipeText(title);
       wipeText(body);
       return;
@@ -3821,7 +3817,7 @@ class Window final : public QWidget {
       if (!recoveryOnly ||
           !receiptMatches({uncertainOp, uncertain, target}, a)) {
         controls();
-        status.setText("No confirmed receipt. Do not retry automatically.");
+        status.setStatusMessage("No confirmed receipt. Do not retry automatically.");
         return;
       }
       recoveryOnly = false;
@@ -3915,7 +3911,7 @@ class Window final : public QWidget {
     if (discovery || !incoming.isEmpty() || !directory || !path.endsWith("/personal/vault.mypass") ||
         !isCreating() || busy || failed || stop) return;
     if (!password.text().isEmpty() || !confirmation.text().isEmpty()) {
-      if (explicitCheck) status.setText("Clear both fields before checking MySync.");
+      if (explicitCheck) status.setStatusMessage("Clear both fields before checking MySync.");
       return;
     }
     auto probe = new QProcess(this);
@@ -3932,11 +3928,11 @@ class Window final : public QWidget {
       if (epoch!=generation || busy || failed || stop || !isCreating() ||
           !password.text().isEmpty() || !confirmation.text().isEmpty()) return;
       if (!success || account.size()!=64 || QByteArray::fromHex(account).toHex()!=account) {
-        if (explicitCheck) status.setText("Check MySync on both devices and retry.");
+        if (explicitCheck) status.setStatusMessage("Check MySync on both devices and retry.");
         return;
       }
       incoming=account;
-      if (explicitCheck) status.clear();
+      if (explicitCheck) status.setStatusMessage({});
       controls();
       password.setFocus();
     };
@@ -3997,7 +3993,7 @@ class Window final : public QWidget {
     if (!active || busy || editor || failed || recovering() || stop || !hasBitwardenCopy()) return;
     if (configuredLink.state!=LinkState::Unlinked &&
         (configuredLink.state!=LinkState::Linked || linked.isEmpty() || linked!=configuredLink.account)) {
-      status.setText("Unlock again to verify the sync link before importing.");
+      status.setStatusMessage("Unlock again to verify the sync link before importing.");
       return;
     }
     hideReveal();
@@ -4014,7 +4010,7 @@ class Window final : public QWidget {
           failed || recovering() || !hasBitwardenCopy()) return;
       busy=true;
       controls();
-      status.setText("Checking the encrypted Bitwarden copy…");
+      status.setStatusMessage("Checking the encrypted Bitwarden copy…");
       QMetaObject::invokeMethod(worker,[this,epoch,account=linked,link=configuredLink] {
         if (stop) return;
         const auto now=directory->observeLink(expectedOrigin);
@@ -4031,9 +4027,9 @@ class Window final : public QWidget {
           scheduleExchange();
           QTimer::singleShot(15000,this,[this,epoch,result] {
             if (epoch!=generation || importNotice!=result) return;
-            const bool visible=status.text()==currentStatus();
+            const bool visible=status.statusMessage()==currentStatus();
             importNotice.clear();
-            if (visible) status.setText(currentStatus());
+            if (visible) status.setStatusMessage(currentStatus());
           });
         },Qt::QueuedConnection);
       },Qt::QueuedConnection);
@@ -4067,7 +4063,7 @@ class Window final : public QWidget {
           applyLink(observed,result==LinkMutation::Applied ? QByteArray{} : prior);
           if (result==LinkMutation::Applied) syncWarning.clear();
           linkWarning=linkMutationWarning(result);
-          controls(); status.setText(currentStatus());
+          controls(); status.setStatusMessage(currentStatus());
         });
       });
       return;
@@ -4084,7 +4080,7 @@ class Window final : public QWidget {
         busy=false;
         applyLink(observed,{}); controls();
         if (!ok) {
-          status.setText(linkWarning.isEmpty()?QStringLiteral("MySync is unavailable. Try again."):currentStatus());
+          status.setStatusMessage(linkWarning.isEmpty()?QStringLiteral("MySync is unavailable. Try again."):currentStatus());
           return;
         }
         auto box=new QMessageBox(QMessageBox::Question,"Sync with MySync",
@@ -4105,7 +4101,7 @@ class Window final : public QWidget {
               if (ownerEpoch!=generation) return;
               busy=false; applyLink(observed,{});
               linkWarning=linkMutationWarning(result);
-              controls(); status.setText(currentStatus());
+              controls(); status.setStatusMessage(currentStatus());
               // Linking never turns a previous local actor into a remote
               // one; the existing explicit lock/unlock path re-admits it.
               if (result==LinkMutation::Applied && observed.state==LinkState::Linked) seal();
@@ -4130,9 +4126,9 @@ class Window final : public QWidget {
       return;
     }
     busy = true;
-    syncProgress.setVisible(active && op==MYPASS_EXCHANGE);
+    if (syncOverlay) syncOverlay->setActive(active && op==MYPASS_EXCHANGE);
     controls();
-    status.clear();
+    status.setStatusMessage({});
     auto input = std::make_shared<Buffer>();
     input->bytes = std::move(data);
     auto epoch = generation;
@@ -4152,7 +4148,7 @@ class Window final : public QWidget {
               if (epoch!=generation) return;
               busy=false;
               controls();
-              status.setText("Check the master password and MySync connection.");
+              status.setStatusMessage("Check the master password and MySync connection.");
               password.setFocus();
             });
             return;
@@ -4494,8 +4490,11 @@ public:
   void addVaultActions(QWidget *actions) { gateForm->addWidget(actions); }
   void setVaultName(const QString &name) { vaultName.setText(name); controls(); }
   bool isCreating() const { return !requiresUnlock && !created && !unsafe && !recovering(); }
+  bool canShowVaultActions() const {
+    return !active && !editor && !failed && !recoveryOnly;
+  }
   bool canSwitch() const {
-    return !active && !busy && !editor && !failed && !recoveryOnly;
+    return canShowVaultActions() && !busy;
   }
   void deactivate() {
     password.setText({});
@@ -4726,7 +4725,7 @@ private:
       if (answer!=QMessageBox::Yes || owner!=generation || busy || stop || !active) return;
       if (!linked.isEmpty()) {cleanupRequested=true;exchange();}
       else if (configuredLink.state==LinkState::Unlinked) request(MYPASS_CLEAN_DUPLICATES);
-      else status.setText("Check the sync link before cleanup.");
+      else status.setStatusMessage("Check the sync link before cleanup.");
     });
     auto retry=vaultMenu->addAction("Retry Bitwarden import");
     retry->setObjectName("retryBitwardenImport");
@@ -4751,7 +4750,7 @@ private:
         stay->setEnabled(on);
         keep=false;
         sessionWarning.clear();
-        status.setText(currentStatus());
+        status.setStatusMessage(currentStatus());
       }
       refreshIdle(bootMs());
     });
@@ -4762,7 +4761,7 @@ private:
       else {
         keep=result.keep;
         sessionWarning.clear();
-        status.setText(currentStatus());
+        status.setStatusMessage(currentStatus());
       }
       renewedAt=bootMs();
       refreshIdle(renewedAt);
@@ -4780,8 +4779,8 @@ private:
     syncProgress.setRange(0,0);
     syncProgress.setTextVisible(false);
     syncProgress.setFixedHeight(3);
-    syncProgress.hide();
-    root->addWidget(&syncProgress);
+    syncOverlay=smallthingz::PassiveTopEdgeProgress::attach(syncProgress,*this,heading,3);
+    Q_ASSERT(syncOverlay);
     kinds.addItems({"All types", "Logins", "Secure notes", "Cards", "Identities", "Authenticator", "Files", "Barcodes", "Archive", "Trash"});
     kinds.setObjectName("types");
     tree.setHeaderLabels({"Item", "Type", "Username"});
@@ -4880,7 +4879,9 @@ private:
     progress.setFixedHeight(3);
     progress.setTextVisible(false);
     progress.setAccessibleName("Opening vault");
-    formLayout->addWidget(&progress);
+    progress.setObjectName("gateProgress");
+    gateOverlay=smallthingz::PassiveTopEdgeProgress::attach(progress,*form,&gateTitle,3);
+    Q_ASSERT(gateOverlay);
     formLayout->addWidget(&password);
     formLayout->addWidget(&confirmation);
     formLayout->addWidget(&enter);
@@ -5155,12 +5156,10 @@ private:
     vaultPanel.setObjectName("vaultBody");
     root->addWidget(&vaultPanel,1);
     root->addWidget(&resolve);
-    status.setText(
+    status.setStatusMessage(
         unsafe ? "Unsafe or incomplete vault storage. Access disabled."
         : requiresUnlock ? ""
                          : "");
-    status.setWordWrap(true);
-    status.setTextFormat(Qt::PlainText);
     root->addWidget(&status);
 
     connect(&enter, &QPushButton::clicked, this, [this] {
@@ -5172,7 +5171,7 @@ private:
       confirmation.setText({});
       if (!match || b.isEmpty() || b.size() > 1024) {
         wipe(b);
-        status.setText(!match ? "Passwords do not match."
+        status.setStatusMessage(!match ? "Passwords do not match."
                               : "Enter a password of 1 to 1024 UTF-8 bytes.");
         return;
       }
@@ -5372,7 +5371,7 @@ public:
   }
 #endif
   bool settled() const { return !busy; }
-  QString message() const { return status.text(); }
+  QString message() const { return status.statusMessage(); }
   ~Window() override {
     if (discovery) {
       // A child process can finish while QObject is destroying the remaining children.

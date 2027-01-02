@@ -8,6 +8,8 @@
 #include <QLocalSocket>
 #include <QDeadlineTimer>
 #include <QProcess>
+#include <QProcessEnvironment>
+#include <QUrl>
 #include <QtEndian>
 #include <cstdio>
 #include <cerrno>
@@ -32,12 +34,26 @@ bool browserParent(){
   for(auto path:paths){struct stat known{};if(!::lstat(path,&known)&&sameFile(known,exe))return getppid()==pid;}
   return false;
 }
-bool launchVault(){
+bool launchVault(const QByteArray &directory){
+  const auto bus=directory+"/bus";
+  struct stat st{},executable{};
+  if(::lstat("/usr/bin/systemctl",&executable)||!S_ISREG(executable.st_mode)||
+     executable.st_uid!=0||(executable.st_mode&0022)||
+     ::lstat(bus.constData(),&st)||!S_ISSOCK(st.st_mode)||st.st_uid!=geteuid())return false;
+  QProcessEnvironment env;
+  env.insert("XDG_RUNTIME_DIR",QFile::decodeName(directory));
+  env.insert("DBUS_SESSION_BUS_ADDRESS","unix:path="+QString::fromLatin1(QUrl::toPercentEncoding(QFile::decodeName(bus),"/")));
+  env.insert("PATH","/usr/bin");
   QProcess process;
-  process.setProgram("/usr/bin/mypass");process.setWorkingDirectory("/");
+  process.setProcessEnvironment(env);process.setProgram("/usr/bin/systemctl");
+  process.setArguments({"--user","start","--no-block","mypass-ui.service"});
+  process.setWorkingDirectory("/");
   process.setStandardInputFile(QProcess::nullDevice());process.setStandardOutputFile(QProcess::nullDevice());
   process.setStandardErrorFile(QProcess::nullDevice());
-  return process.startDetached();
+  process.start();
+  if(!process.waitForStarted(1000))return false;
+  if(!process.waitForFinished(1500)){process.kill();process.waitForFinished(300);return false;}
+  return process.exitStatus()==QProcess::NormalExit&&process.exitCode()==0;
 }
 bool writeLine(QLocalSocket &socket,const QByteArray &message,QDeadlineTimer deadline){
   if(socket.write(message)!=message.size())return false;
@@ -88,19 +104,23 @@ QJsonObject accepted(const QJsonObject &request,const QByteArray &line){
   }
   return reply;
 }
-QByteArray route(const QByteArray &frame){
-  if(frame=="\"open-desktop\"")return launchVault()?QByteArray("true"):QByteArray("false");
-  if(!browserParent())return "false";
-  QJsonParseError err;const auto request=QJsonDocument::fromJson(frame,&err).object();
-  if(err.error!=QJsonParseError::NoError)return "false";
-  const bool passkey=request["v"].toInt()==2;
-  if(passkey){if(!BrowserPasskeyRequest::parse(frame))return "false";}
-  else if(request["v"].toInt()==3){if(!BrowserFillRequest::parse(frame))return "false";}
-  else if(frame.size()>512||frame.count(',')!=2||!BrowserRequest::parse(frame))return "false";
-  const auto directory=qgetenv("XDG_RUNTIME_DIR");
+QByteArray route(const QByteArray &frame,bool desktopActivation=false){
+  const bool activation=frame=="\"open-desktop\"";
+  if(desktopActivation?!activation:!browserParent())return "false";
+  QJsonObject request;
+  bool passkey=false;
+  if(!activation){
+    QJsonParseError err;request=QJsonDocument::fromJson(frame,&err).object();
+    if(err.error!=QJsonParseError::NoError)return "false";
+    passkey=request["v"].toInt()==2;
+    if(passkey){if(!BrowserPasskeyRequest::parse(frame))return "false";}
+    else if(request["v"].toInt()==3){if(!BrowserFillRequest::parse(frame))return "false";}
+    else if(frame.size()>512||frame.count(',')!=2||!BrowserRequest::parse(frame))return "false";
+  }
+  const auto directory=native_endpoint::runtimeDirectory();if(directory.isEmpty())return "false";
   const auto path=directory+(passkey?"/mypass-passkey-v2.socket":"/mypass-fill-v1.socket");
   QLocalSocket socket;
-  if(!native_endpoint::connectDesktop(socket,directory,path,QDeadlineTimer(5000),launchVault))return "false";
+  if(!native_endpoint::connectDesktop(socket,directory,path,QDeadlineTimer(5000),[&]{return launchVault(directory);}))return "false";
   ucred peer{};socklen_t n=sizeof(peer);
   if(getsockopt(socket.socketDescriptor(),SOL_SOCKET,SO_PEERCRED,&peer,&n)||n!=sizeof(peer)||peer.uid!=geteuid())return "false";
   socket.setReadBufferSize(ReplyMax+1);
@@ -108,6 +128,10 @@ QByteArray route(const QByteArray &frame){
   // Server authenticates the exact installed host inode before this drops
   // dumpability; any credential response is received only afterwards.
   if(prctl(PR_SET_DUMPABLE,0L)||!writeLine(socket,"OK\n",QDeadlineTimer(3000)))return "false";
+  if(activation){
+    const auto result=readLine(socket,QDeadlineTimer(3000));
+    return result=="true\n"&&(desktopActivation||browserParent())?QByteArray("true"):QByteArray("false");
+  }
   auto line=readLine(socket,QDeadlineTimer(75000),passkey);
   const bool valid=!accepted(request,line).isEmpty()&&browserParent();
   if(valid){line.chop(1);return line;}
@@ -115,6 +139,7 @@ QByteArray route(const QByteArray &frame){
   return "false";
 }
 } // namespace
+int desktopActivationMain(){return route("\"open-desktop\"",true)=="true"?0:1;}
 int nativeHostMain(){
   unsigned char header[4]{};
   if(std::fread(header,1,4,stdin)!=4)return 1;

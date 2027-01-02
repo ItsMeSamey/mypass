@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "../native_endpoint.hpp"
+#include "../native_host.hpp"
+#include <QtEndian>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QLocalServer>
 #include <QTemporaryDir>
 #include <QProcess>
 #include <QDir>
+#include <QScopeGuard>
 #include <sys/wait.h>
 
 #define CHECK(expr) do { if (!(expr)) { qCritical() << "Failed at" << __LINE__ << #expr; return 1; } } while (false)
@@ -15,6 +18,20 @@ int main(int argc,char **argv) {
   QTemporaryDir runtime(QDir::tempPath()+"/ep-XXXXXX");
   CHECK(runtime.isValid());
   const auto directory=QFile::encodeName(runtime.path());
+  {
+    const bool had=qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");const auto original=qgetenv("XDG_RUNTIME_DIR");
+    auto restore=qScopeGuard([&]{if(had)qputenv("XDG_RUNTIME_DIR",original);else qunsetenv("XDG_RUNTIME_DIR");});
+    qputenv("XDG_RUNTIME_DIR",directory);CHECK(mp::native_endpoint::runtimeDirectory()==directory);
+    qputenv("XDG_RUNTIME_DIR",directory+"/missing");CHECK(mp::native_endpoint::runtimeDirectory().isEmpty());
+    qputenv("XDG_RUNTIME_DIR","");CHECK(mp::native_endpoint::runtimeDirectory().isEmpty());
+    const auto alias=directory+"/directory-alias";CHECK(::symlink(directory.constData(),alias.constData())==0);
+    qputenv("XDG_RUNTIME_DIR",alias);CHECK(mp::native_endpoint::runtimeDirectory().isEmpty());
+    CHECK(::unlink(alias.constData())==0);
+    const auto unrelated=directory+"/ordinary-file";
+    QFile f(QFile::decodeName(unrelated));CHECK(f.open(QIODevice::NewOnly|QIODevice::WriteOnly));f.close();
+    CHECK(!mp::native_endpoint::prepareListener(directory,unrelated)&&f.exists());CHECK(f.remove());
+  }
+
   for (const auto *leaf:{"/mypass-passkey-v2.socket","/mypass-fill-v1.socket"}) {
     const auto path=directory+leaf;
     const auto name=QFile::decodeName(path);
@@ -69,6 +86,48 @@ int main(int argc,char **argv) {
     env.insert("DBUS_SESSION_BUS_ADDRESS","unix:path="+runtime.path()+"/no-bus");
     env.insert("DBUS_SYSTEM_BUS_ADDRESS","unix:path="+runtime.path()+"/no-bus");
     env.insert("QT_QPA_PLATFORM","offscreen");
+    {
+      // The installed host now requires an authentic browser even for
+      // activation. A real non-browser parent must not start any connector.
+      QTemporaryDir denied(QDir::tempPath()+"/ep-denied-XXXXXX");CHECK(denied.isValid());
+      auto isolated=env;
+      for(auto key:{"HOME","TMPDIR","XDG_RUNTIME_DIR","XDG_DATA_HOME","XDG_CONFIG_HOME","XDG_CACHE_HOME","XDG_STATE_HOME"})
+        isolated.insert(key,denied.path());
+      isolated.insert("DBUS_SESSION_BUS_ADDRESS","unix:path="+denied.path()+"/no-bus");
+      isolated.insert("DBUS_SYSTEM_BUS_ADDRESS","unix:path="+denied.path()+"/no-bus");
+      auto frame=[](const QByteArray &body){
+        QByteArray result(4,Qt::Uninitialized);
+        qToLittleEndian<quint32>(quint32(body.size()),result.data());result.append(body);return result;
+      };
+      QProcess host;host.setProcessEnvironment(isolated);host.setWorkingDirectory(denied.path());
+      host.start(QString::fromLocal8Bit(argv[1]),{QString::fromLatin1(mp::BrowserExtensionOrigin)});
+      CHECK(host.waitForStarted(2000));
+      const auto request=frame("\"open-desktop\"");
+      CHECK(host.write(request)==request.size());host.closeWriteChannel();
+      CHECK(host.waitForFinished(4000)&&host.exitStatus()==QProcess::NormalExit&&host.exitCode()==0);
+      CHECK(host.readAllStandardOutput()==frame("false")&&host.readAllStandardError().isEmpty());
+      for(auto leaf:{"/mypass-ui.lock","/mypass-fill-v1.socket","/mypass-passkey-v2.socket","/mypass/registry.sock"})
+        CHECK(!QFile::exists(denied.path()+leaf));
+      qInfo()<<"Non-browser native activation denied before connector launch";
+    }
+    {
+      QTemporaryDir hidden(QDir::tempPath()+"/ep-hidden-XXXXXX");CHECK(hidden.isValid());
+      auto isolated=env;
+      for(auto key:{"HOME","TMPDIR","XDG_RUNTIME_DIR","XDG_DATA_HOME","XDG_CONFIG_HOME","XDG_CACHE_HOME","XDG_STATE_HOME"})
+        isolated.insert(key,hidden.path());
+      isolated.insert("DBUS_SESSION_BUS_ADDRESS","unix:path="+hidden.path()+"/no-bus");
+      isolated.insert("DBUS_SYSTEM_BUS_ADDRESS","unix:path="+hidden.path()+"/no-bus");
+      QProcess connector;connector.setProcessEnvironment(isolated);connector.setWorkingDirectory(hidden.path());
+      connector.start(QString::fromLocal8Bit(argv[1]),{"--connector"});CHECK(connector.waitForStarted(2000));
+      const auto hiddenDirectory=QFile::encodeName(hidden.path());
+      for(auto leaf:{"/mypass-fill-v1.socket","/mypass-passkey-v2.socket"}){
+        QLocalSocket client;CHECK(mp::native_endpoint::connectDesktop(client,hiddenDirectory,hiddenDirectory+leaf,
+          QDeadlineTimer(2500),[]{return true;}));client.disconnectFromServer();
+      }
+      CHECK(!QFile::exists(hidden.path()+"/mypass/registry.sock"));
+      CHECK(connector.waitForFinished(15000)&&connector.exitStatus()==QProcess::NormalExit&&connector.exitCode()==0);
+      CHECK(!QFile::exists(hidden.path()+"/mypass-fill-v1.socket")&&!QFile::exists(hidden.path()+"/mypass-passkey-v2.socket"));
+    }
     QProcess desktop;
     desktop.setProcessEnvironment(env);
     desktop.setWorkingDirectory(runtime.path());

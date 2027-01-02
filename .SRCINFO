@@ -5,7 +5,6 @@ pkgbase = itsmesamey.mypass
 	url = https://github.com/ItsMeSamey/mypass
 	arch = x86_64
 	license = MIT
-	checkdepends = systemd
 	checkdepends = openssh
 	makedepends = rust
 	makedepends = gcc
@@ -23,12 +22,13 @@ pkgbase = itsmesamey.mypass
 	depends = hicolor-icon-theme
 	depends = zint
 	depends = libpsl
+	depends = systemd
 	depends = libmysync
 	depends = mysync-client-vault=1
 	options = !debug
 	options = !lto
 	options = strip
-	source = smallthingz-ui-b70dfc474b8cca1abb09a919369a6d102a83270f.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/b70dfc474b8cca1abb09a919369a6d102a83270f
-	sha256sums = d3e30ddb7a6908bcc8decad7c46cba2e650e5f780e5965b64dcdbd28be0ae720
+	source = smallthingz-ui-5d9b8af6405a592a9c62171fe0d4de390cd4a2a3.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/5d9b8af6405a592a9c62171fe0d4de390cd4a2a3
+	sha256sums = 542de0bcdc7b09ff351cbd3e822cdf5f6417fbd50d09057f01aff3f43efa0eda
 
 pkgname = itsmesamey.mypass

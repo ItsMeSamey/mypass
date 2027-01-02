@@ -1,4 +1,6 @@
 #include <ctime>
+#include <tuple>
+#include <type_traits>
 #include "linked.hpp"
 #include "../vault_shell.hpp"
 #include "../browser_server.hpp"
@@ -43,9 +45,16 @@ inline bool onboardingTest(const QString &root) {
     auto submit = w->findChild<QPushButton *>("enter");
     auto add = w->findChild<QToolButton *>("newItem");
     auto settings = w->findChild<QToolButton *>("vaultSettings");
-    if (!settings || settings->isVisible() || !settings->menu()) return false;
+    auto failed=[&](const char *stage){
+      std::fprintf(stderr,"Gate enter failure stage=%s create=%d settled=%d pw=%d confirm=%d submit=%d add=%d settings=%d passwordVisible=%d confirmVisible=%d addVisible=%d addEnabled=%d settingsVisible=%d settingsEnabled=%d messageLength=%lld\n",
+        stage,int(create),int(w->settled()),int(bool(pw)),int(bool(confirm)),int(bool(submit)),int(bool(add)),int(bool(settings)),
+        int(pw&&pw->isVisible()),int(confirm&&confirm->isVisible()),int(add&&add->isVisible()),int(add&&add->isEnabled()),
+        int(settings&&settings->isVisible()),int(settings&&settings->isEnabled()),static_cast<long long>(w->message().size()));
+      std::fflush(stderr);return false;
+    };
+    if (!settings || settings->isVisible() || !settings->menu()) return failed("settings-gate");
     if (!pw || !confirm || !submit || !add || !pw->isVisible() || add->isVisible() ||
-        confirm->isVisible()!=create) return false;
+        confirm->isVisible()!=create) return failed("initial-controls");
     auto pressEnter = [](QLineEdit *field) {
       QKeyEvent press(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
       QKeyEvent release(QEvent::KeyRelease, Qt::Key_Return, Qt::NoModifier);
@@ -54,17 +63,73 @@ inline bool onboardingTest(const QString &root) {
     };
     QApplication::setActiveWindow(w->window());
     pw->setFocus(Qt::OtherFocusReason);
-    if (!wait([&] { return pw->hasFocus(); })) return false;
+    if (!wait([&] { return pw->hasFocus(); })) return failed("password-focus");
     pw->setText("synthetic-onboarding-password");
+    QLineEdit *submitField=pw;
     if (create) {
       pressEnter(pw);
-      if (!wait([&] { return confirm->hasFocus(); }) || !w->settled()) return false;
+      if (!wait([&] { return confirm->hasFocus(); }) || !w->settled()) return failed("confirmation-focus");
       confirm->setText("synthetic-onboarding-password");
-      pressEnter(confirm);
-    } else {
-      pressEnter(pw);
+      submitField=confirm;
     }
-    return wait([&] { return w->settled() && add->isEnabled() && add->isVisible() && settings->isVisible() && settings->isEnabled(); });
+    auto *gateBar=w->findChild<QProgressBar*>("gateProgress");
+    auto *gateScroll=w->findChild<QScrollArea*>("vaultGateScroll");
+    auto *form=gateBar?gateBar->parentWidget():nullptr;
+    if(!gateBar||!gateScroll||!form||!form->layout()||!gateScroll->isVisible()||
+       gateBar->isVisible()||form->layout()->indexOf(gateBar)!=-1)return failed("gate-overlay-admission");
+    auto gateGeometry=[&]{
+      w->layout()->activate();form->layout()->activate();
+      auto *scroll=gateScroll->verticalScrollBar();
+      return std::tuple(w->window()->geometry(),w->geometry(),w->sizeHint(),w->minimumSizeHint(),
+                        gateScroll->geometry(),gateScroll->viewport()->geometry(),form->geometry(),
+                        form->sizeHint(),form->minimumSizeHint(),pw->geometry(),confirm->geometry(),
+                        submit->geometry(),scroll->value(),scroll->minimum(),scroll->maximum());
+    };
+    const auto gateIdle=gateGeometry();
+    QList<QPair<QWidget *,QRect>> gateActions;
+    QWidget *actionsParent=nullptr;
+    for(const char *name:{"vaultSelector","createVault","openExistingVault","switchVault"}){
+      auto *action=w->window()->findChild<QWidget *>(QString::fromLatin1(name));
+      if(action&&action->isVisible()&&form->isAncestorOf(action)){
+        if(actionsParent&&actionsParent!=action->parentWidget())return failed("gate-actions-parent");
+        actionsParent=action->parentWidget();
+        gateActions.append({action,action->geometry()});
+      }
+    }
+    const QRect actionsIdle=actionsParent?actionsParent->geometry():QRect{};
+    const auto outer=w->window()->geometry();
+    pressEnter(submitField);
+    if(!gateBar->isVisible()||gateBar->height()!=3)return failed("gate-overlay-visibility");
+    const auto gateActive=gateGeometry();
+    if(actionsParent&&(!actionsParent->isVisible()||actionsParent->geometry()!=actionsIdle))return failed("gate-actions-row");
+    for(const auto &entry:gateActions)
+      if(!entry.first->isVisible()||entry.first->isEnabled()||entry.first->geometry()!=entry.second)return failed("gate-actions-state");
+    if(gateActive!=gateIdle||gateBar->focusPolicy()!=Qt::NoFocus||!gateBar->testAttribute(Qt::WA_TransparentForMouseEvents)||
+       gateBar->accessibleName()!=QStringLiteral("Opening vault")){
+      auto report=[&](const char *phase,const auto &geometry){
+        static constexpr const char *names[]={"outer","window","windowHint","windowMinHint","scroll","viewport","form","formHint","formMinHint","password","confirmation","submit","scrollValue","scrollMin","scrollMax"};
+        std::size_t n=0;
+        auto one=[&](const auto &value){
+          using Value=std::decay_t<decltype(value)>;std::fprintf(stderr,"Gate geometry %s %s ",phase,names[n++]);
+          if constexpr(std::is_same_v<Value,QRect>)std::fprintf(stderr,"%d,%d,%d,%d\n",value.x(),value.y(),value.width(),value.height());
+          else if constexpr(std::is_same_v<Value,QSize>)std::fprintf(stderr,"%d,%d\n",value.width(),value.height());
+          else std::fprintf(stderr,"%d\n",int(value));
+        };
+        std::apply([&](const auto &...value){(one(value),...);},geometry);
+      };
+      report("idle",gateIdle);report("active",gateActive);
+      const auto bar=gateBar->geometry();
+      std::fprintf(stderr,"Gate overlay active rect=%d,%d,%d,%d noFocus=%d transparent=%d openingName=%d\n",bar.x(),bar.y(),bar.width(),bar.height(),int(gateBar->focusPolicy()==Qt::NoFocus),int(gateBar->testAttribute(Qt::WA_TransparentForMouseEvents)),int(gateBar->accessibleName()==QStringLiteral("Opening vault")));
+      return failed("gate-overlay-geometry");
+    }
+    const bool entered=wait([&] { return w->settled() && add->isEnabled() && add->isVisible() && settings->isVisible() && settings->isEnabled(); });
+    if(!entered)return failed("enter-settled");
+    if(gateBar->isVisible()||w->window()->geometry()!=outer){
+      const auto next=w->window()->geometry();
+      std::fprintf(stderr,"Gate completion geometry before=%d,%d,%d,%d after=%d,%d,%d,%d barVisible=%d\n",outer.x(),outer.y(),outer.width(),outer.height(),next.x(),next.y(),next.width(),next.height(),int(gateBar->isVisible()));
+      return failed("gate-completion-geometry");
+    }
+    return true;
   };
   // A late provider must be discoverable without restarting or creating a local vault.
   {
@@ -264,11 +329,75 @@ inline bool onboardingTest(const QString &root) {
       ONBOARD_CHECK(wait([&]{return w->settled() && checked.size() == 6;}));
       auto *syncProgress=w->findChild<QProgressBar*>("syncProgress");
       ONBOARD_CHECK(syncProgress && !syncProgress->isVisible());
+      auto *syncTree=w->findChild<QTreeWidget*>();
+      auto *syncBody=w->findChild<QWidget*>("vaultBody");
+      auto *syncHeading=w->findChild<QWidget*>("vaultHeader");
+      ONBOARD_CHECK(syncTree && syncBody && syncHeading && syncTree->isVisible() &&
+                    syncTree->isEnabled() && syncTree->viewport()->isVisible());
+      QApplication::setActiveWindow(&shell);
+      syncTree->setFocus(Qt::OtherFocusReason);
+      ONBOARD_CHECK(wait([&]{return QApplication::focusWidget()==syncTree;}));
+      auto syncGeometry=[&]{
+        static_cast<QWidget&>(shell).layout()->activate();w->layout()->activate();
+        return std::tuple(shell.geometry(),shell.sizeHint(),shell.minimumSizeHint(),
+                          shell.minimumSize(),w->geometry(),w->sizeHint(),w->minimumSizeHint(),
+                          w->layout()->sizeHint(),w->layout()->minimumSize(),
+                          syncHeading->geometry(),syncBody->geometry(),syncTree->geometry(),
+                          syncTree->viewport()->geometry(),syncTree->verticalScrollBar()->value(),
+                          syncTree->verticalScrollBar()->maximum(),QApplication::focusWidget());
+      };
+      auto reportSyncGeometry=[&](const char *phase,const auto &geometry){
+        static constexpr const char *names[]={"shell","shellHint","shellMinHint","shellMin",
+          "window","windowHint","windowMinHint","layoutHint","layoutMin","heading","body",
+          "tree","viewport","scrollValue","scrollMax","focus"};
+        std::size_t index=0;
+        auto report=[&](const auto &value){
+          using Value=std::decay_t<decltype(value)>;
+          std::fprintf(stderr,"Sync geometry %s %s ",phase,names[index++]);
+          if constexpr(std::is_same_v<Value,QRect>)
+            std::fprintf(stderr,"%d,%d,%d,%d\n",value.x(),value.y(),value.width(),value.height());
+          else if constexpr(std::is_same_v<Value,QSize>)
+            std::fprintf(stderr,"%d,%d\n",value.width(),value.height());
+          else if constexpr(std::is_same_v<Value,QWidget*>)
+            std::fprintf(stderr,"none=%d tree=%d\n",int(value==nullptr),int(value==syncTree));
+          else std::fprintf(stderr,"%d\n",int(value));
+        };
+        std::apply([&](const auto &...value){(report(value),...);},geometry);
+        auto *last=w->layout()->itemAt(w->layout()->count()-1);
+        auto *label=last?qobject_cast<QLabel*>(last->widget()):nullptr;
+        const auto bar=syncProgress->geometry(),anchor=syncHeading->geometry();
+        std::fprintf(stderr,"Sync overlay %s bar=%d,%d,%d,%d heading=%d,%d,%d,%d parent=%d visible=%d noFocus=%d transparent=%d focusTree=%d\n",
+          phase,bar.x(),bar.y(),bar.width(),bar.height(),anchor.x(),anchor.y(),anchor.width(),anchor.height(),
+          int(syncProgress->parentWidget()==w),int(syncProgress->isVisible()),int(syncProgress->focusPolicy()==Qt::NoFocus),
+          int(syncProgress->testAttribute(Qt::WA_TransparentForMouseEvents)),int(QApplication::focusWidget()==syncTree));
+        std::fprintf(stderr,"Sync status %s label=%d messageLength=%lld\n",phase,int(bool(label)),static_cast<long long>(w->message().size()));
+        if(label){
+          const auto rect=label->geometry();const auto hint=label->sizeHint(),min=label->minimumSizeHint();
+          std::fprintf(stderr,"Sync status geometry %s rect=%d,%d,%d,%d hint=%d,%d min=%d,%d visible=%d wrap=%d\n",
+            phase,rect.x(),rect.y(),rect.width(),rect.height(),hint.width(),hint.height(),min.width(),min.height(),
+            int(label->isVisible()),int(label->wordWrap()));
+        }
+        std::fflush(stderr);
+      };
+      const auto idleGeometry=syncGeometry();
+      reportSyncGeometry("idle",idleGeometry);
+      ONBOARD_CHECK(w->layout()->indexOf(syncProgress)==-1);
       QElapsedTimer feedback;feedback.start();
       syncNow->trigger();
       ONBOARD_CHECK(syncProgress->isVisible() && !syncNow->isEnabled());
+      const auto activeGeometry=syncGeometry();
+      reportSyncGeometry("active",activeGeometry);
+      ONBOARD_CHECK(activeGeometry==idleGeometry &&
+                    syncProgress->height()==3 &&
+                    syncProgress->geometry().top()==syncHeading->geometry().bottom()+1 &&
+                    syncProgress->geometry().width()==syncHeading->width() &&
+                    syncProgress->focusPolicy()==Qt::NoFocus &&
+                    syncProgress->testAttribute(Qt::WA_TransparentForMouseEvents));
       std::fprintf(stderr,"Manual sync feedback visible in %lld us\n",static_cast<long long>(feedback.nsecsElapsed()/1000));
       ONBOARD_CHECK(wait([&]{return w->settled() && checked.size()==8;}) && !syncProgress->isVisible());
+      const auto settledGeometry=syncGeometry();
+      reportSyncGeometry("settled",settledGeometry);
+      ONBOARD_CHECK(settledGeometry==idleGeometry);
       sync->trigger();
       ONBOARD_CHECK(wait([&]{return w->settled();}));
       if (sync->isChecked() || !w->message().isEmpty())
@@ -299,6 +428,8 @@ inline bool onboardingTest(const QString &root) {
     ONBOARD_CHECK(wait([&]{return shell.fixtureWindow() && shell.fixtureSlot().startsWith("vault-");}));
     second = shell.fixtureSlot();
     ONBOARD_CHECK(second.startsWith("vault-") && VaultDir(second).inspect()==Presence::Absent);
+    auto *cancelCreate=shell.findChild<QPushButton *>("openExistingVault");
+    ONBOARD_CHECK(cancelCreate&&cancelCreate->isVisible()&&cancelCreate->isEnabled());
     ONBOARD_CHECK(enter(shell.fixtureWindow(),true));
     ONBOARD_CHECK(wait([&]{return shell.fixtureReady() && shell.fixtureCatalogState().selected==second;}));
   }
@@ -779,7 +910,8 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
     return true;
   }
   if(serve){
-    BrowserServer browser(shell);PasskeyServer passkeys(shell);
+    auto connectorShell=[&]() -> VaultShell* {return &shell;};
+    BrowserServer browser(connectorShell);PasskeyServer passkeys(connectorShell);
     QTimer poll;int approved=0;QObject::connect(&poll,&QTimer::timeout,window,[&]{
       auto dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
       if(dialog->objectName()!="portablePasskeyChooser"&&dialog->objectName()!="portablePasskeyCreate"&&dialog->objectName()!="portableFillChooser")return;

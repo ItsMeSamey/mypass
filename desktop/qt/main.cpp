@@ -20,16 +20,18 @@ int main(int argc,char **argv){
   const bool browserHost=argc==2&&std::strcmp(argv[1],mp::BrowserExtensionOrigin)==0;
   const bool command=argc>=2&&(std::strcmp(argv[1],"sync")==0||std::strcmp(argv[1],"registry")==0);
   const bool resume=argc==2&&std::strcmp(argv[1],"resume")==0;
+  const bool connector=argc==2&&std::strcmp(argv[1],"--connector")==0;
+  const bool activate=argc==2&&std::strcmp(argv[1],"--activate")==0;
   if(getuid()!=geteuid()||getgid()!=getegid()||(resume?geteuid()!=0:geteuid()==0)||
-     (argc!=1&&!import&&!browserHost&&!command&&!resume))return 2;
+     (argc!=1&&!import&&!browserHost&&!command&&!resume&&!connector&&!activate))return 2;
   umask(0077);const rlimit limit{0,0};if(setrlimit(RLIMIT_CORE,&limit))return 2;
   if(resume)return mp::resumeMain();
   // Browser host stays inspectable for the installed-inode READY handshake;
   // the actual native host retires dumpability before any credential reply.
-  if(!browserHost&&prctl(PR_SET_DUMPABLE,0))return 2;
+  if(!browserHost&&!activate&&prctl(PR_SET_DUMPABLE,0))return 2;
   // Rust is loaded as a library, so its normal SIGPIPE setup never runs.
   // A disconnected sync pipe must return EPIPE to the actor.
   if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) return 2;
   if(command)return mypass_desktop_command(argc,argv);
-  return mypass_ui_entry(argc,argv,browserHost?1:import?2:0);
+  return mypass_ui_entry(argc,argv,browserHost?1:import?2:connector?3:activate?4:0);
 }

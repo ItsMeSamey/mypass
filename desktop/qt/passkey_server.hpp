@@ -5,7 +5,7 @@ namespace mp {
 // One exact user-approved passkey request. Only the installed native
 // browser host may connect; descriptors never leave the native Window.
 class PasskeyServer final:public QObject {
-  VaultShell &shell;
+  ConnectorShell shell;
   QLocalServer server;
   QLockFile owner;
   QPointer<QLocalSocket> peer;
@@ -41,13 +41,18 @@ class PasskeyServer final:public QObject {
     }
     if(line!="OK\n")return closeRequest();
     confirmed=true;deadline=QDeadlineTimer(65000);limit.start(65000);
-    if(shell.isMinimized())shell.showNormal();shell.raise();shell.activateWindow();poll.start(150);
+    const auto original=peer;auto *window=shell();
+    if(!original||peer!=original)return;
+    if(deadline.hasExpired())return closeRequest();
+    if(!window||!presentConnectorShell(*window)){if(peer==original)closeRequest();return;}
+    if(!original||peer!=original)return;
+    poll.start(150);
   }
   void accept(){
     while(server.hasPendingConnections()){
       auto socket=server.nextPendingConnection();
       connect(socket,&QLocalSocket::disconnected,socket,&QObject::deleteLater);
-      if(peer||!installedNativeBrowserHost(*socket)){socket->abort();socket->deleteLater();continue;}
+      if(peer||installedConnectorHost(*socket)!=ConnectorHost::Browser){socket->abort();socket->deleteLater();continue;}
       peer=socket;socket->setReadBufferSize(65537);
       connect(socket,&QLocalSocket::disconnected,this,[this,socket]{if(peer==socket)closeRequest();});
       connect(socket,&QLocalSocket::readyRead,this,[this,socket]{if(peer==socket)readLine();});
@@ -55,23 +60,28 @@ class PasskeyServer final:public QObject {
     }
   }
 public:
-  explicit PasskeyServer(VaultShell &window):shell(window),owner(qEnvironmentVariable("XDG_RUNTIME_DIR")+"/mypass-passkey-v2.lock"){
+  explicit PasskeyServer(ConnectorShell window):shell(std::move(window)),owner(qEnvironmentVariable("XDG_RUNTIME_DIR")+"/mypass-passkey-v2.lock"){
     auto path=qgetenv("XDG_RUNTIME_DIR");struct stat st{};
     if(!path.startsWith('/')||lstat(path.constData(),&st)||!S_ISDIR(st.st_mode)||
        st.st_uid!=getuid()||(st.st_mode&077)||!owner.tryLock(0))return;
-    auto name=QFile::decodeName(path)+"/mypass-passkey-v2.socket";
-    QLocalServer::removeServer(name);server.setSocketOptions(QLocalServer::UserAccessOption);
+    const auto socketPath=path+"/mypass-passkey-v2.socket";
+    if(!native_endpoint::prepareListener(path,socketPath))return;
+    auto name=QFile::decodeName(socketPath);server.setSocketOptions(QLocalServer::UserAccessOption);
     limit.setSingleShot(true);
     connect(&limit,&QTimer::timeout,this,[this]{closeRequest();});
     connect(&poll,&QTimer::timeout,this,[this]{
       if(deadline.hasExpired()||!request)return closeRequest();
-      if(auto w=shell.passkeyWindow()){
+      const auto original=peer;auto *window=shell();
+      if(!original||peer!=original)return;
+      if(auto w=window?window->passkeyWindow():nullptr){
         poll.stop();offered=w;
         if(!w->offerPasskey(*request,[this](const QByteArray *result,bool unavailable){closeRequest(result,unavailable);}))closeRequest(nullptr,true);
       }
     });
     connect(&server,&QLocalServer::newConnection,this,[this]{accept();});server.listen(name);
   }
+  bool listening()const{return server.isListening();}
+  bool pendingRequest()const{return peer||server.hasPendingConnections();}
   ~PasskeyServer()override{closeRequest();server.close();}
 };
 } // namespace mp

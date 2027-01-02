@@ -6,13 +6,13 @@ pkgdesc='Local personal password manager with encrypted Rust vault and Qt deskto
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mypass'
 license=('MIT')
-depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'hicolor-icon-theme' 'zint' 'libpsl' 'libmysync' 'mysync-client-vault=1')
+depends=('qt6-base' 'qt6-svg' 'glibc' 'libgcc' 'libstdc++' 'hicolor-icon-theme' 'zint' 'libpsl' 'systemd' 'libmysync' 'mysync-client-vault=1')
 makedepends=('rust' 'gcc' 'cmake' 'make' 'binutils' 'python' 'pkgconf' 'openssl')
-checkdepends=('systemd' 'openssh')
-_ui_pin=b70dfc474b8cca1abb09a919369a6d102a83270f
+checkdepends=('openssh')
+_ui_pin=5d9b8af6405a592a9c62171fe0d4de390cd4a2a3
 # Immutable public UI source; verify the official archive before building.
 source=("smallthingz-ui-${_ui_pin}.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/${_ui_pin}")
-sha256sums=('d3e30ddb7a6908bcc8decad7c46cba2e650e5f780e5965b64dcdbd28be0ae720')
+sha256sums=('542de0bcdc7b09ff351cbd3e822cdf5f6417fbd50d09057f01aff3f43efa0eda')
 # Strip non-runtime symbols while preserving dynamic ABI and unwind metadata.
 options=('!debug' '!lto' 'strip')
 
@@ -91,6 +91,7 @@ package(){
     install -Dm644 "$startdir/desktop/qt/org.smallthingz.MyPass.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.smallthingz.MyPass.svg" || return 1
     install -Dm644 "$startdir/desktop/service/mypass.socket" "$pkgdir/usr/lib/systemd/user/mypass.socket" || return 1
     install -Dm644 "$startdir/desktop/service/mypass.service" "$pkgdir/usr/lib/systemd/user/mypass.service" || return 1
+    install -Dm644 "$startdir/desktop/service/mypass-ui.service" "$pkgdir/usr/lib/systemd/user/mypass-ui.service" || return 1
     # Only private self-use may omit our own MIT texts; shared and dependency notices stay.
     if [[ ${MY_LOCAL_PACKAGE:-0} != 1 ]]; then
         install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE" || return 1

@@ -1,0 +1,11 @@
+[Unit]
+Description=MyPass on-demand local connector and approval window
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/mypass --connector
+UMask=0077
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+TimeoutStopSec=3s

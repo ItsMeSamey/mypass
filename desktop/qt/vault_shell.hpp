@@ -84,7 +84,7 @@ class VaultShell final : public QWidget {
     banner.setVisible(!banner.text().isEmpty());
     selector.setVisible(!catalog.vaults.isEmpty() && (!current || choosing));
     selector.setEnabled(change);
-    switchVault.setVisible(current && current->canSwitch() && catalog.vaults.size() > 1 && !choosing);
+    switchVault.setVisible(current && current->canShowVaultActions() && catalog.vaults.size() > 1 && !choosing);
     switchVault.setEnabled(change);
     create.setText(catalog.vaults.isEmpty() && !catalog.unavailable && !personalUnavailable
                        ? "Create a vault" : "Create another vault");
@@ -95,9 +95,9 @@ class VaultShell final : public QWidget {
     refresh.setToolTip(choosing ? "Keep the current vault" : creating ? "Cancel vault creation" : "Search again for local MyPass vaults");
     create.setEnabled(change);
     refresh.setEnabled(service.state() == QProcess::NotRunning && (!current || current->canSwitch()));
-    refresh.setVisible((!current && !loading) || choosing || (creating && current->canSwitch() &&
+    refresh.setVisible((!current && !loading) || choosing || (creating && current->canShowVaultActions() &&
                         (!catalog.vaults.isEmpty() || catalog.unavailable)));
-    options.setVisible(!current || (current->canSwitch() &&
+    options.setVisible(!current || (current->canShowVaultActions() &&
                        (choosing || catalog.vaults.size()>1 || (creating && !catalog.vaults.isEmpty()) || catalog.unavailable)));
   }
   void discard() {
