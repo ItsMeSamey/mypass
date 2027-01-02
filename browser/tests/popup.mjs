@@ -290,3 +290,21 @@ test('detection can be disabled independently of always-on browser-granted passk
   await import('../companion/popup.mjs?detection');await new Promise(setImmediate);assert.equal(get('siteAccess').hidden,true)
   await get('detect').onclick({isTrusted:true});assert.equal(get('detect').getAttribute('aria-pressed'),'false');assert.equal(get('siteAccess').hidden,true)
 })
+test('delayed old popup settings read cannot overwrite later acknowledged durable change',async()=>{
+  const get=setup(),stale=Promise.withResolvers();let durable={length:24,classes:15,avoid:false},calls=[]
+  chrome.runtime.generatorMessage=async message=>{
+    calls.push(message)
+    if(calls.length===1)return stale.promise
+    if(message.field==='length')durable={...durable,length:message.value}
+    return {...durable}
+  }
+  await import('../companion/popup.mjs?stale-settings')
+  get('generatorTab').onclick();assert.equal(calls.length,1);assert.equal(get('password').value.length,24)
+  get('size').value='37';get('size').oninput();await get('size').onchange()
+  assert.deepEqual(calls[1],{action:'generator-settings',field:'length',value:37})
+  assert.equal(durable.length,37);const acknowledged=get('password').value;assert.equal(acknowledged.length,37)
+  stale.resolve({length:64,classes:8,avoid:true});await new Promise(setImmediate)
+  assert.equal(get('size').valueAsNumber,37);assert.equal(get('password').value,acknowledged)
+  get('vaultTab').onclick();get('generatorTab').onclick();await new Promise(setImmediate)
+  assert.equal(get('size').valueAsNumber,37);assert.equal(get('password').value,acknowledged);assert.deepEqual(durable,{length:37,classes:15,avoid:false})
+})
