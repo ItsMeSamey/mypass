@@ -161,6 +161,12 @@ pub(crate) struct AppendIndex {
     durable: Prefix,
     checkpoint: Option<CheckpointMember>,
     usable: bool,
+    // Only locally verified/persisted prefixes of this retained exact
+    // append handle. Two witnesses cover a prior/pending publication.
+    // Never durable authority, never survive resume/rebuild.
+    witnesses: std::cell::Cell<[Option<Prefix>; 2]>,
+    #[cfg(test)]
+    ancestor_scans: std::cell::Cell<usize>,
     #[cfg(test)]
     sync_count: usize,
 }
@@ -220,6 +226,9 @@ impl AppendIndex {
             durable: prefix,
             checkpoint,
             usable: true,
+            witnesses: std::cell::Cell::new([Some(prefix), None]),
+            #[cfg(test)]
+            ancestor_scans: std::cell::Cell::new(0),
             #[cfg(test)]
             sync_count: 0,
         })
@@ -292,6 +301,9 @@ impl AppendIndex {
             durable: prefix,
             checkpoint,
             usable: true,
+            witnesses: std::cell::Cell::new([Some(prefix), None]),
+            #[cfg(test)]
+            ancestor_scans: std::cell::Cell::new(0),
             #[cfg(test)]
             sync_count: 0,
         })
@@ -336,6 +348,9 @@ impl AppendIndex {
             durable: prefix,
             checkpoint,
             usable: true,
+            witnesses: std::cell::Cell::new([Some(prefix), None]),
+            #[cfg(test)]
+            ancestor_scans: std::cell::Cell::new(0),
             #[cfg(test)]
             sync_count: 1,
         })
@@ -360,6 +375,57 @@ impl AppendIndex {
             return Err(Error::Uncertain);
         }
         Ok(())
+    }
+    fn remember_prefix(&self, prefix: Prefix) {
+        let [latest, _] = self.witnesses.get();
+        if latest != Some(prefix) {
+            self.witnesses.set([Some(prefix), latest]);
+        }
+    }
+    // Called only after the exact current catalog and index have durably
+    // persisted under the same app directory lock.
+    pub(super) fn remember_published(&self, prefix: Prefix) -> Result<()> {
+        if !self.usable || self.durable != prefix || self.prefix != prefix {
+            return Err(Error::Uncertain);
+        }
+        self.remember_prefix(prefix);
+        Ok(())
+    }
+    // An authenticated old catalog must commit an exact prefix of this
+    // SAME retained index inode. On a cache miss (e.g. process restart)
+    // verify the full old prefix once. Each later append revalidates the
+    // actual file stamp and cannot invalidate previously verified rows.
+    pub(super) fn confirm_prior_locked(
+        &self,
+        expected: Prefix,
+        directory: &File,
+    ) -> Result<()> {
+        self.confirm_locked(&self.path, self.scope, self.durable, directory)?;
+        if expected.generation != self.durable.generation || expected.base != self.durable.base
+            || expected.count > self.durable.count {
+            return Err(Error::Conflict);
+        }
+        if !self.witnesses.get().contains(&Some(expected)) {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(&self.path).map_err(|_| Error::Missing)?;
+            if Stamp::pair(&self.path, &file)? != self.stamp {
+                return Err(Error::Conflict);
+            }
+            let (checkpoint, _) = read_prefix(&self.path, &mut file, self.stamp, self.scope, expected)?;
+            if checkpoint != self.checkpoint || Stamp::pair(&self.path, &self.file)? != self.stamp {
+                return Err(Error::Conflict);
+            }
+            #[cfg(test)]
+            self.ancestor_scans.set(self.ancestor_scans.get() + 1);
+        }
+        self.remember_prefix(expected);
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn ancestor_scans(&self) -> usize {
+        self.ancestor_scans.get()
     }
     pub(crate) fn scope(&self) -> Scope {
         self.scope

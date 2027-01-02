@@ -260,6 +260,7 @@ pub(crate) fn unlock_bound<G>(
 pub(crate) struct VerifiedFeed {
     head: BodyHead,
     feed: OperationFeed,
+    prefix: crate::storage::journal::prefix_index::Prefix,
 }
 impl VerifiedFeed {
     pub(crate) fn open(
@@ -305,13 +306,16 @@ impl VerifiedFeed {
         {
             return Err(Error::Authentication);
         }
-        Ok(Self { head, feed })
+        Ok(Self { head, feed, prefix })
     }
     pub(crate) fn value(&self) -> OperationFeed {
         self.feed
     }
     pub(crate) fn head(&self) -> BodyHead {
         self.head
+    }
+    pub(crate) fn prefix(&self) -> crate::storage::journal::prefix_index::Prefix {
+        self.prefix
     }
     /// Actual resolved immutable checkpoint object must match the exact
     /// authenticated app-only catalog checkpoint descriptor; no guessed

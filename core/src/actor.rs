@@ -8,6 +8,8 @@ use crate::portable_import::Plan;
 mod native_commands;
 #[cfg(feature = "centeral")]
 mod native_account;
+#[cfg(feature = "centeral")]
+pub(crate) mod owned_delivery;
 
 struct ImportJob {
     id:Id, session:Id, generation:u64,

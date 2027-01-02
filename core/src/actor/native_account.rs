@@ -57,6 +57,25 @@ impl<'a> LocalAccount<'a> {
     pub(crate) fn needs_rebuild(&self) -> bool {
         self.rebuild.get()
     }
+    /// Borrow the exact already-flushed source index; publication never
+    /// reconstructs a new index or copies a whole vault on each edit.
+    pub(super) fn with_durable_index<T>(
+        &self,
+        engine: &NativeVault,
+        f: impl FnOnce(&AppendIndex) -> Result<T>,
+    ) -> Result<T> {
+        let writer = self.writer()?;
+        if self.rebuild.get() || engine.binding() != Some(writer) {
+            return Err(Error::Unavailable);
+        }
+        let current = self.index.try_borrow().map_err(|_| Error::Busy)?;
+        let index = current.as_ref().ok_or(Error::Unavailable)?;
+        if !Self::covers(engine, writer, index) || index.prefix()? != index.durable_prefix()? {
+            return Err(Error::Conflict);
+        }
+        f(index)
+    }
+
     /// Caller may offer a new catalog only after exact native current
     /// proof and one coalesced derived index sync. A dirty/missing index
     /// is rebuilt from the authenticated app-owned journal/checkpoint

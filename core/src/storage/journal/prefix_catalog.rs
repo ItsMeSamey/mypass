@@ -216,6 +216,33 @@ pub(crate) fn persist_with_checkpoint_current<G>(
     Stamp::pair(&path, &f)?;
     index.confirm_locked(&index_path, staged.head.scope, staged.prefix, &directory)?;
     confirm_checkpoint()?;
+    index.remember_published(staged.prefix)?;
+    Ok(())
+}
+/// Verify an authenticated prior catalog against the same exact retained
+/// append index. The ordinary publication path need not rebuild the
+/// historic membership map on every edit.
+pub(crate) fn confirm_prior_current<G>(
+    base: &Path,
+    head: Head,
+    expected: Prefix,
+    index: &AppendIndex,
+    owner: impl FnOnce(&File) -> Result<G>,
+) -> Result<()> {
+    if index.scope() != head.scope {
+        return Err(Error::Authentication);
+    }
+    let directory = lock_directory(parent_dir(base))?;
+    let _owner = owner(&directory)?;
+    let path = catalog_path(base, head)?;
+    let (file, stamp, bytes) = read_private(&path, MAX_BODY + OUTER + 64)?;
+    if check(head, &bytes)? != expected {
+        return Err(Error::Authentication);
+    }
+    index.confirm_prior_locked(expected, &directory)?;
+    if Stamp::pair(&path, &file)? != stamp {
+        return Err(Error::Conflict);
+    }
     Ok(())
 }
 pub(crate) struct LockedPrefixCatalog {
@@ -364,6 +391,66 @@ mod tests {
     use super::super::owned_record::Record;
     use super::super::prefix_index::{child_key, ROW};
     use super::*;
+    #[test]
+    fn retained_prior_witness_restart_and_exact_inode_stamps() {
+        use std::os::unix::fs::FileExt;
+        for damage in ["append", "corrupt", "truncate", "replace"] {
+            let dir=tempfile::tempdir().unwrap();
+            let base=dir.path().join("vault");
+            let scope=Scope{account:[31;32],incarnation:[32;32],writer:[33;32]};
+            let session=Session::derive(b"synthetic prior witness",[34;16]).unwrap();
+            let generation=[35;32];
+            let path=index_path(&base,generation).unwrap();
+            let entry=|sequence:u64|Entry{
+                child_key:child_key(scope,sequence),
+                digest:Sha256::digest(sequence.to_be_bytes()).into(),
+                len:100,epoch:[36;32],
+                prior:Tail{next:sequence,chain:[37;32],offset:sequence*100},
+            };
+            let mut index=AppendIndex::create(&path,scope,generation,1,||Ok(())).unwrap();
+            let prior=index.append(entry(1),||Ok(())).unwrap();
+            let old=stage(&session,scope,1,prior,b"old synthetic prefix").unwrap();
+            persist(&base,&old,&index,||Ok(())).unwrap();
+            let current=index.append(entry(2),||Ok(())).unwrap();
+            let next=stage(&session,scope,2,current,b"new synthetic prefix").unwrap();
+            persist(&base,&next,&index,||Ok(())).unwrap();
+            confirm_prior_current(&base,old.head,prior,&index,|_|Ok(())).unwrap();
+            assert_eq!(index.ancestor_scans(),0);
+            let wrong=Prefix{chain:[88;32],..prior};
+            assert!(confirm_prior_current(&base,old.head,wrong,&index,|_|Ok(())).is_err());
+            drop(index);
+            // One genuine old-prefix validation after resume, not one per
+            // subsequent publication on the same exact append handle.
+            let index=AppendIndex::resume(&path,scope,current,||Ok(())).unwrap();
+            confirm_prior_current(&base,old.head,prior,&index,|_|Ok(())).unwrap();
+            assert_eq!(index.ancestor_scans(),1);
+            confirm_prior_current(&base,old.head,prior,&index,|_|Ok(())).unwrap();
+            assert_eq!(index.ancestor_scans(),1);
+            match damage {
+                "append"=>{
+                    let mut other=AppendIndex::resume(&path,scope,current,||Ok(())).unwrap();
+                    other.append(entry(3),||Ok(())).unwrap();
+                },
+                "corrupt"=>{
+                    let file=OpenOptions::new().write(true).open(&path).unwrap();
+                    let length=file.metadata().unwrap().len();
+                    file.write_all_at(&[0xff],length-1).unwrap();file.sync_all().unwrap();
+                },
+                "truncate"=>{
+                    let file=OpenOptions::new().write(true).open(&path).unwrap();
+                    file.set_len(file.metadata().unwrap().len()-1).unwrap();file.sync_all().unwrap();
+                },
+                "replace"=>{
+                    let other=dir.path().join("replacement");
+                    std::fs::copy(&path,&other).unwrap();
+                    std::fs::rename(other,&path).unwrap();
+                },
+                _=>unreachable!(),
+            }
+            assert!(confirm_prior_current(&base,old.head,prior,&index,|_|Ok(())).is_err(),"{damage}");
+            assert_eq!(index.ancestor_scans(),1);
+        }
+    }
     #[test]
     fn pending_derived_rows_not_publishable_until_single_exact_flush() {
         let dir = tempfile::tempdir().unwrap();
