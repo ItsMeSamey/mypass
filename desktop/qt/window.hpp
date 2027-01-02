@@ -694,6 +694,26 @@ class Window final : public QWidget {
       detailHeader->columnWidth=event->type()==QEvent::Hide || !threeColumns() ? 0 : detailStack->width()+16;
       detailHeader->updateGeometry();
     }
+    if(active&&initialOpen!=Id{}&&!connectorNavigation&&(event->type()==QEvent::WindowActivate||event->type()==QEvent::ApplicationActivate))
+      QTimer::singleShot(0,this,[this]{restoreOpenIfReady();});
+    if((initialOpen!=Id{}||deferredOpen)&&rememberingAllowed()&&(target==&tree||target==tree.viewport())){
+      bool navigate=event->type()==QEvent::MouseButtonPress||event->type()==QEvent::TouchBegin;
+      if(event->type()==QEvent::KeyPress){
+        const auto *key=static_cast<const QKeyEvent*>(event);
+        if(!(key->modifiers()&(Qt::ControlModifier|Qt::AltModifier|Qt::MetaModifier))){
+          switch(key->key()){
+          case Qt::Key_Up:case Qt::Key_Down:case Qt::Key_Left:case Qt::Key_Right:
+          case Qt::Key_Home:case Qt::Key_End:case Qt::Key_PageUp:case Qt::Key_PageDown:
+          case Qt::Key_Space:case Qt::Key_Return:case Qt::Key_Enter:case Qt::Key_Escape:
+            navigate=true;break;
+          default:navigate=!key->text().isEmpty();break;
+          }
+        }
+      }
+      // Lock/relock and unrelated shortcuts retire only live presentation,
+      // never the last deliberately open record.
+      if(navigate)userClosedOpenItem();
+    }
     if (!idle.isActive()) return false;
     switch (event->type()) {
     case QEvent::ApplicationActivate:
@@ -798,6 +818,11 @@ class Window final : public QWidget {
   quint64 revealEpoch=0, codeIntentEpoch=0;
   std::atomic_bool stop{false};
   quint64 generation = 0;
+  bool gateAuthenticationInFlight=false;  // GUI-owned original accepted unlock/create.
+#ifdef MYPASS_TEST_HARNESS
+  int fixtureLastGateStatus=MYPASS_PENDING;
+  bool fixtureLastGateSubmitRejected=false;
+#endif
   bool active = false, busy = false, created = false, opened = false,
        failed = false;
   // The immutable path and the original operation ID identify the recovery
@@ -819,6 +844,78 @@ class Window final : public QWidget {
   }
   QList<Row> rows, loadingRows;
   Id restoreSelection{};
+  // Last-open is device-local metadata, not a stored revision or secret.
+  // Only a successfully authenticated creation identity admits this key.
+  QString openItemKey;
+  Id rememberedOpen{},initialOpen{};
+  bool connectorNavigation=false,deferredOpen=false;
+  void rememberOpen(Id item) {
+    if(openItemKey.isEmpty()||item==rememberedOpen)return;
+    QSettings prefs("ItsMeSamey","MyPass");
+    if(item==Id{})prefs.remove(openItemKey);
+    else prefs.setValue(openItemKey,QByteArray(reinterpret_cast<const char*>(item.data()),16));
+    prefs.sync();if(prefs.status()==QSettings::NoError)rememberedOpen=item;
+  }
+  void beginOpenMemory(Id creation) {
+    openItemKey.clear();rememberedOpen=initialOpen={};deferredOpen=false;
+    if(creation==Id{})return;
+    openItemKey="open-item/"+stayKey()+"/"+QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(creation.data()),16).toHex());
+    const auto raw=QSettings("ItsMeSamey","MyPass").value(openItemKey);
+    if(raw.typeId()!=QMetaType::QByteArray)return;
+    const auto bytes=raw.toByteArray();if(bytes.size()!=16)return;
+    memcpy(rememberedOpen.data(),bytes.constData(),16);
+    if(connectorNavigation)deferredOpen=rememberedOpen!=Id{};
+    else initialOpen=rememberedOpen;
+  }
+  bool rememberingAllowed() const {
+    return active&&!stop&&!failed&&!recovering()&&!connectorNavigation&&!browserReply&&!nativeFillReply&&!passkeyReply&&!sshReply&&!reviewing();
+  }
+  void userClosedOpenItem() {
+    if(!rememberingAllowed())return;
+    initialOpen={};deferredOpen=false;rememberOpen({});
+  }
+  void rememberCurrentOpen() {
+    if(!rememberingAllowed()||editor||deferredOpen)return;
+    if(!threeColumns()&&!compactDetail)return;
+    const int i=index();auto *selected=tree.currentItem();
+    if(initialOpen!=Id{}&&(!selected||!selected->isSelected()))return;
+    initialOpen={};deferredOpen=false;
+    if(!selected||inTrash||i<0||i>=rows.size()||rows.at(i).trashed||rows.at(i).conflict||tree.selectedItems().size()>1){rememberOpen({});return;}
+    // Qt can announce a current-row change before selection settles.
+    // Never write a transient empty pointer during a normal row click.
+    if(selected->isSelected())rememberOpen(rows.at(i).ref.id);
+  }
+  bool categoryContains(const Row &r,int category,quint64 cutoff) const {
+    return category==trashType ? (r.trashed && (r.conflict || r.deleted>=cutoff)) : !r.trashed && (category==archiveType ? r.archived :
+      !r.archived && (category==0 || (category==5 && r.hasTotp) || (category==filesType ? r.hasFiles :
+      category==barcodeType ? isBarcode(r) : categoryIndex(r.kind)==category)));
+  }
+  void selectOpenCategory(int category) {
+    QSignalBlocker categorySignal(&kinds),sidebar(navigation);
+    kinds.setCurrentIndex(category);navigation->setCurrentRow(category);inTrash=category==trashType;
+    QSettings("ItsMeSamey","MyPass").setValue("section/"+stayKey(),kinds.itemText(category));
+  }
+  Id takeInitialOpen() {
+    if(!rememberingAllowed()||inTrash||initialOpen==Id{}||!isVisible()||!isActiveWindow())return {};
+    if(editor){initialOpen={};deferredOpen=false;return {};}
+    const auto item=std::exchange(initialOpen,Id{});
+    auto found=std::find_if(rows.cbegin(),rows.cend(),[&](const Row &r){return r.ref.id==item&&!r.trashed&&!r.conflict;});
+    if(found==rows.cend()){rememberOpen({});return {};}
+    if(!categoryContains(*found,kinds.currentIndex(),0))selectOpenCategory(found->archived?archiveType:0);
+    compactDetail=true;return item;
+  }
+  void restoreOpenIfReady() {
+    if(!rememberingAllowed()||busy||refreshingList||editor||inTrash||initialOpen==Id{}||!isVisible()||!isActiveWindow())return;
+    const auto item=takeInitialOpen();if(item==Id{})return;
+    filter(item,true);if(tree.currentItem())tree.scrollToItem(tree.currentItem(),QAbstractItemView::PositionAtCenter);
+  }
+  void verifyRememberedLive() {
+    // A partial/in-flight preview is never evidence that an item vanished.
+    if(!active||inTrash||refreshingList||recovering()||rememberedOpen==Id{})return;
+    if(std::none_of(rows.cbegin(),rows.cend(),[this](const Row &r){return r.ref.id==rememberedOpen&&!r.trashed&&!r.conflict;})){
+      initialOpen={};deferredOpen=false;rememberOpen({});
+    }
+  }
   quint32 previewTotal = 0;
   enum class ReadIntent { Edit, View, Reveal, Copy, Browser };
   QWidget vaultPanel;
@@ -2512,7 +2609,7 @@ class Window final : public QWidget {
       QTimer::singleShot(0,this,[this]{if (anotherVault) anotherVault();});
     }
   }
-  void filter(Id restore = {}) {
+  void filter(Id restore = {},bool openRestored=false) {
     visibleItems=0;
     QTreeWidgetItem *restoreItem = nullptr;
 
@@ -2527,9 +2624,7 @@ class Window final : public QWidget {
       auto *it=*iter;
       const auto index=it->data(0,Qt::UserRole).toInt();
       const auto &r = rows.at(index);
-      const bool included=category==trashType ? (r.trashed && (r.conflict || r.deleted>=cutoff)) : !r.trashed && (category==archiveType ? r.archived :
-          !r.archived && (category==0 || (category==5 && r.hasTotp) || (category==filesType ? r.hasFiles :
-          category==barcodeType ? isBarcode(r) : categoryIndex(r.kind)==category)));
+      const bool included=categoryContains(r,category,cutoff);
       // Rank only visible candidates. Category changes run this filter again.
       if (!included || (!hiddenMoves.isEmpty() && hiddenMoves.contains(reference(r.ref)))) {
         it->setHidden(true);
@@ -2573,7 +2668,10 @@ class Window final : public QWidget {
     if (restore != Id{}) {
       // No stale revision, reveal or read intent is carried into new rows.
       QSignalBlocker block(&tree);
-      if (tree.currentItem()!=restoreItem) tree.setCurrentItem(restoreItem);
+      if(openRestored&&restoreItem){
+        if(restoreItem->parent())restoreItem->parent()->setExpanded(true);
+        tree.setCurrentItem(restoreItem,0,QItemSelectionModel::ClearAndSelect);
+      }else if (tree.currentItem()!=restoreItem) tree.setCurrentItem(restoreItem);
     }
     if (active && !busy && !recovering()) {
       status.setStatusMessage(currentStatus());
@@ -2609,7 +2707,7 @@ class Window final : public QWidget {
     currentIconViewport(false); // Cancel stale work even during endless scrolling.
     iconRefresh.start();      // Debounce only admission, not cancellation.
   }
-  void showRows() {
+  void showRows(bool openRestored=false) {
     // Reuse unchanged revisions, including their cached icons and selection.
     QSignalBlocker silent(&tree);
     if (restoreSelection==Id{}) { tree.clearSelection(); tree.setCurrentItem(nullptr); }
@@ -2727,7 +2825,8 @@ class Window final : public QWidget {
     tree.setColumnHidden(1,true);
     tree.setColumnHidden(2,true);
     tree.header()->setStretchLastSection(false);
-    filter(std::exchange(restoreSelection, Id{}));
+    filter(std::exchange(restoreSelection, Id{}),openRestored);
+    verifyRememberedLive();
   }
   void reload(bool preserveSelection = true) {
     refreshAfterMove=false;
@@ -2751,6 +2850,7 @@ class Window final : public QWidget {
   void retire(bool afterFailure = false, bool missing = false) {
     if (stop.exchange(true))
       return;
+    const bool interruptedGateAuthentication=std::exchange(gateAuthenticationInFlight,false);
     finishBrowser(nullptr);
     finishPasskey(nullptr);
     finishNativeFill(nullptr);
@@ -2766,6 +2866,7 @@ class Window final : public QWidget {
     for (auto &r:loadingRows) for(auto *v:{&r.title,&r.username,&r.origin}) wipeText(*v);
     loadingRows.clear();
     active = false;
+    openItemKey.clear();rememberedOpen=initialOpen={};deferredOpen=false;
     recoveryOnly = false;
     if (!cache.forget()) setResumeUnavailable(false);
     else sessionWarning.clear();
@@ -2790,11 +2891,13 @@ class Window final : public QWidget {
     status.setStatusMessage({});
     QMetaObject::invokeMethod(
         worker,
-        [this, afterFailure, missing] {
-          // A successful lock preserves Worker.bound. Never shed it merely
-          // because the UI was locked. Only a failed barrier retires a client.
+        [this, afterFailure, missing, interruptedGateAuthentication] {
+          // An interrupted unlock/create may have returned canceled while
+          // its original Rust worker is still Working. Join that one actor
+          // before the gate can accept a new password. An ordinary lock
+          // keeps the existing bound worker and its secure generation.
           int closed = MYPASS_OK;
-          if (opened && core.lock() != MYPASS_OK) {
+          if (opened && (interruptedGateAuthentication || core.lock() != MYPASS_OK)) {
             closed = core.close();
             opened = false;
           }
@@ -3314,6 +3417,10 @@ class Window final : public QWidget {
       }
     }
 #ifdef MYPASS_TEST_HARNESS
+    if(op==MYPASS_UNLOCK||op==MYPASS_CREATE){
+      fixtureLastGateStatus=a.status;
+      fixtureLastGateSubmitRejected=a.definitelyNotCommitted;
+    }
     if(op==MYPASS_DESKTOP_FILL_DISCOVER||op==MYPASS_DESKTOP_FILL_SELECTED||op==MYPASS_DESKTOP_PASSKEY_DISCOVER||op==MYPASS_DESKTOP_PASSKEY_ASSERT||op==MYPASS_DESKTOP_PASSKEY_CREATE)
       std::fprintf(stderr,"Portable native actor receipt: op=%d status=%d activeWindow=%d active=%d\n",op,a.status,int(isActiveWindow()),int(active));
 #endif
@@ -3525,6 +3632,8 @@ class Window final : public QWidget {
       }
       active = created = true;
       if (authenticatedVault && a.verifiedOrigin != Id{}) authenticatedVault(a.verifiedOrigin);
+      beginOpenMemory(a.verifiedOrigin);
+      if(initialOpen!=Id{}&&inTrash)selectOpenCategory(0);
       if (op==MYPASS_UNLOCK && startupCleanup()) {
         if (!linked.isEmpty()) cleanupRequested=true;
         else if (configuredLink.state==LinkState::Unlinked) {
@@ -3561,7 +3670,7 @@ class Window final : public QWidget {
       {
         const auto saved=listPosition();
         refreshingList=false;
-        const auto previous=restoreSelection;
+        auto previous=restoreSelection;
         // Keep only masked login cards for the exact same immutable revision.
         const bool keepLogin=!inTrash && previous!=Id{} && previous==inlineRef.id &&
             std::any_of(loadingRows.cbegin(),loadingRows.cend(),[this](const Row &r) {
@@ -3573,10 +3682,13 @@ class Window final : public QWidget {
         // A confirmed move can be queued while an earlier page refresh is in flight.
         hiddenMoves.clear();
         for (const auto &ref:std::as_const(moves)) hiddenMoves.insert(reference(ref));
+        const auto initial=takeInitialOpen();
+        if(initial!=Id{})previous=initial;
         restoreSelection=previous;
         const bool finished=reviewing() && !pruneDuplicates();
-        showRows();
+        showRows(initial!=Id{});
         if (finished) status.setStatusMessage("No more matches in this review.");
+        else if(initial!=Id{}&&tree.currentItem())tree.scrollToItem(tree.currentItem(),QAbstractItemView::PositionAtCenter);
         else restorePosition(saved);
       }
       if (qEnvironmentVariableIntValue("MYPASS_OFFER_RETRY")==1 && hasBitwardenCopy()) {
@@ -3850,6 +3962,8 @@ class Window final : public QWidget {
       target = {};
       uncertainOp = 0;
       if (authenticatedVault && a.verifiedOrigin != Id{}) authenticatedVault(a.verifiedOrigin);
+      beginOpenMemory(a.verifiedOrigin);
+      if(initialOpen!=Id{}&&inTrash)selectOpenCategory(0);
       break;
     default:
       break;
@@ -4150,6 +4264,7 @@ class Window final : public QWidget {
       return;
     }
     busy = true;
+    gateAuthenticationInFlight=op==MYPASS_UNLOCK||op==MYPASS_CREATE;
     if (syncOverlay) syncOverlay->setActive(active && op==MYPASS_EXCHANGE);
     controls();
     status.setStatusMessage({});
@@ -4170,6 +4285,7 @@ class Window final : public QWidget {
             wipe(input->bytes);
             QMetaObject::invokeMethod(this,[this,epoch]{
               if (epoch!=generation) return;
+              gateAuthenticationInFlight=false;
               busy=false;
               controls();
               status.setStatusMessage("Check the master password and MySync connection.");
@@ -4203,6 +4319,11 @@ class Window final : public QWidget {
                   wipe(result->payload.bytes);
                   return;
                 }
+                // A failed/canceled gate request is not proof that the
+                // native worker has returned terminal. Existing retire()
+                // owns the join before the gate is enabled again.
+                if(result->status==MYPASS_OK||result->status==MYPASS_COMMITTED)
+                  gateAuthenticationInFlight=false;
                 if (linkAttempt.checked && (op==MYPASS_EXCHANGE || op==MYPASS_EXCHANGE_PORTABLE || result->status==MYPASS_OK || result->status==MYPASS_COMMITTED)) {
                   applyLink(linkAttempt.observed,linkAttempt.effective);
                   if (linkAttempt.mutation) linkWarning=linkMutationWarning(*linkAttempt.mutation);
@@ -4421,6 +4542,16 @@ public:
       } else discoverVault();
     });
   }
+  void setConnectorNavigation(bool pending) {
+    connectorNavigation=pending;
+    if(pending&&initialOpen!=Id{}){initialOpen={};deferredOpen=true;}
+  }
+  void explicitDesktopNavigation() {
+    if(!deferredOpen||connectorNavigation||!rememberingAllowed()||editor||inTrash)return;
+    if(busy&&!refreshingList)return;
+    initialOpen=rememberedOpen;deferredOpen=false;
+    restoreOpenIfReady();
+  }
   bool canOfferBrowser() const {
     return active && !busy && !stop && !failed && !recovering() && !editor &&
            !browserReply && !passkeyReply && !nativeFillReply && !sshReply && !QApplication::activeModalWidget();
@@ -4581,6 +4712,8 @@ private:
     bar->addWidget(backToList);
     connect(backToList,&QToolButton::clicked,this,[this]{
       hideReveal();
+      initialOpen={};deferredOpen=false;
+      userClosedOpenItem();
       compactDetail=false;
       adapt();
       tree.setFocus();
@@ -4636,6 +4769,7 @@ private:
     reviewAction->setToolTip("Find logins with the same host, username and password, ignoring URL paths.");
     connect(reviewAction,&QAction::triggered,this,[this]{
       if (!active || busy || inTrash || reviewing() || editor || stop || failed || browserReply || recovering()) return;
+      userClosedOpenItem();
       hideReveal();
       request(MYPASS_DUPLICATES);
     });
@@ -4947,6 +5081,7 @@ private:
     }
     navigation->setCurrentRow(0);
     connect(navigation,&QListWidget::currentRowChanged,&kinds,&QComboBox::setCurrentIndex);
+    connect(navigation,&QListWidget::itemClicked,this,[this]{if(connectorNavigation||browserReply){initialOpen={};deferredOpen=false;}});
     connect(&kinds,&QComboBox::currentIndexChanged,navigation,[this](int i){navigation->setCurrentRow(i);});
     auto sidebar=new smallthingz::Panel(smallthingz::Surface::Side);
     sidebar->box()->setContentsMargins(8,12,8,12);
@@ -5215,6 +5350,7 @@ private:
     } });
     connect(&lock, &QPushButton::clicked, this, [this] { seal(); });
     connect(&kinds,&QComboBox::currentIndexChanged,this,[this](int category){
+      userClosedOpenItem();
       if (active && !recovering() && !browserReply && category>=0)
         QSettings("ItsMeSamey","MyPass").setValue("section/"+stayKey(),kinds.itemText(category));
       compactDetail=false;
@@ -5239,33 +5375,42 @@ private:
       }
       showDetail();
       controls();
+      rememberCurrentOpen();
     });
     auto openCompact=[this](QTreeWidgetItem *item,int){
-      if (threeColumns() || item!=tree.currentItem() || item->childCount() ||
+      if(connectorNavigation||browserReply||rememberingAllowed()){initialOpen={};deferredOpen=false;}
+      if (item!=tree.currentItem() || item->childCount() ||
           tree.selectedItems().size()!=1 || QApplication::keyboardModifiers()!=Qt::NoModifier) return;
-      compactDetail=true;
-      adapt();
+      if(!threeColumns()){compactDetail=true;adapt();}
+      rememberCurrentOpen();
     };
     connect(&tree,&QTreeWidget::itemClicked,this,openCompact);
     connect(&tree,&QTreeWidget::itemActivated,this,openCompact);
     connect(&tree,&QTreeWidget::itemSelectionChanged,this,[this]{
       if (rowMenu) rowMenu->close();
+      if(initialOpen!=Id{}&&rememberingAllowed()&&!threeColumns()&&!compactDetail&&tree.currentItem()&&tree.currentItem()->isSelected())userClosedOpenItem();
+      rememberCurrentOpen();
     });
-    connect(&search, &QLineEdit::textChanged, this, [this] { filter(); });
-    connect(&add, &QPushButton::clicked, this, [this] { editNote(true); });
+    connect(&search, &QLineEdit::textChanged, this, [this] { userClosedOpenItem();filter(); });
+    connect(&search,&QLineEdit::textEdited,this,[this]{if(connectorNavigation||browserReply){initialOpen={};deferredOpen=false;}});
+    connect(&kinds,&QComboBox::activated,this,[this](int){if(connectorNavigation||browserReply){initialOpen={};deferredOpen=false;}});
+    connect(&add, &QPushButton::clicked, this, [this] { userClosedOpenItem();editNote(true); });
     connect(&addLogin, &QPushButton::clicked, this, [this] {
+      userClosedOpenItem();
       LoginData login;
       editLogin(true, login);
     });
     connect(&addCard, &QPushButton::clicked, this, [this] {
+      userClosedOpenItem();
       SupplementalData card(SupplementalKind::Card);
       editSupplemental(true, card);
     });
     connect(&addIdentity, &QPushButton::clicked, this, [this] {
+      userClosedOpenItem();
       SupplementalData identity(SupplementalKind::Identity);
       editSupplemental(true, identity);
     });
-    connect(&addTotp,&QPushButton::clicked,this,[this]{editAuthenticator(true);});
+    connect(&addTotp,&QPushButton::clicked,this,[this]{userClosedOpenItem();editAuthenticator(true);});
     connect(&showCode,&QPushButton::clicked,this,[this]{requestCode(false);});
     connect(&copyCode,&QPushButton::clicked,this,[this]{requestCode(true);});
     connect(&replaceSeed,&QPushButton::clicked,this,[this]{
@@ -5309,6 +5454,7 @@ private:
     shortcut->setContext(Qt::WindowShortcut);
     connect(shortcut, &QShortcut::activated, this, [this] { seal(); });
     connect(findButton,&QToolButton::toggled,this,[this](bool on){
+      if(on)userClosedOpenItem();
       compactDetail=false;
       adapt();
       if (on) search.setFocus();
@@ -5335,6 +5481,14 @@ private:
 
 public:
 #ifdef MYPASS_TEST_HARNESS
+  void fixtureExpireNextGateWait() {
+    fixtureLastGateStatus=MYPASS_PENDING;fixtureLastGateSubmitRejected=false;
+    // Same original worker queue, before the next explicitly accepted gate.
+    QMetaObject::invokeMethod(worker,[this]{core.fixtureExpireNextPendingGate();},Qt::QueuedConnection);
+  }
+  bool fixtureGateCanceledAfterAdmission() const {
+    return fixtureLastGateStatus==MYPASS_CANCELED&&!fixtureLastGateSubmitRejected;
+  }
   bool fixtureFailedCleanup() {
     cleanupRequested=true;
     Answer failedSync;

@@ -10,6 +10,7 @@ class PasskeyServer final:public QObject {
   QLockFile owner;
   QPointer<QLocalSocket> peer;
   QPointer<Window> offered;
+  QPointer<VaultShell> presentation;
   QTimer poll,limit;
   QDeadlineTimer deadline;
   std::optional<BrowserPasskeyRequest> request;
@@ -19,6 +20,7 @@ class PasskeyServer final:public QObject {
     poll.stop();limit.stop();auto socket=peer;peer.clear();
     if(offered)offered->finishPasskey(nullptr);
     offered.clear();
+    auto shown=presentation;presentation.clear();if(shown)shown->endConnectorNavigation(this);
     if(confirmed&&request&&socket->state()==QLocalSocket::ConnectedState){
       QJsonObject data{{"v",2},{"request",request->id},{"origin",request->origin},{"rpId",request->rpId}};
       const auto obj=assertion?QJsonDocument::fromJson(*assertion).object():QJsonObject{};
@@ -44,7 +46,9 @@ class PasskeyServer final:public QObject {
     const auto original=peer;auto *window=shell();
     if(!original||peer!=original)return;
     if(deadline.hasExpired())return closeRequest();
-    if(!window||!presentConnectorShell(*window)){if(peer==original)closeRequest();return;}
+    if(!window){if(peer==original)closeRequest();return;}
+    presentation=window;window->beginConnectorNavigation(this);
+    if(!presentConnectorShell(*window)){if(peer==original)closeRequest();return;}
     if(!original||peer!=original)return;
     poll.start(150);
   }

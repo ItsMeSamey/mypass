@@ -60,6 +60,7 @@ class VaultShell final : public QWidget {
   Id origin{};
   Catalog catalog;
   Window *current = nullptr;
+  QSet<const QObject*> connectorNavigationOwners;
   bool ready = false, overflow = false, closing = false;
   bool selecting = false, choosing = false, personalUnavailable = false;
   static QString title(const QByteArray &name) {
@@ -122,6 +123,7 @@ class VaultShell final : public QWidget {
     banner.clear();
     slot = ownedName; origin = expected;
     current = new Window(std::move(directory), fresh, expected);
+    current->setConnectorNavigation(!connectorNavigationOwners.isEmpty());
     current->setVaultName(title(slot));
     current->revokeSsh = [this]{ if (revokeSsh) revokeSsh(); };
     current->anotherVault = [this]{ startCreate(); };
@@ -318,6 +320,15 @@ public:
     intro.clear();
     controls();
     invoke({"list"});
+  }
+  void beginConnectorNavigation(const QObject *owner) {
+    connectorNavigationOwners.insert(owner);if(current)current->setConnectorNavigation(true);
+  }
+  void endConnectorNavigation(const QObject *owner) {
+    connectorNavigationOwners.remove(owner);if(current)current->setConnectorNavigation(!connectorNavigationOwners.isEmpty());
+  }
+  void explicitDesktopNavigation() {
+    if(current&&connectorNavigationOwners.isEmpty())current->explicitDesktopNavigation();
   }
   Window *browserWindow() const { return ready && current && current->canOfferBrowser() ? current : nullptr; }
   Window *passkeyWindow() const { return browserWindow(); }

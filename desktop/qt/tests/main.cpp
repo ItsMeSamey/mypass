@@ -1162,6 +1162,7 @@ static bool portableNativeFixture(bool verify,bool serve=false,bool editOnly=fal
   window->deactivate();return ordinary&&imported&&finished&&passed&&registered&&wait([&]{return window->canSwitch();});
 }
 #include "ssh_linked.hpp"
+#include "last_open.hpp"
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
   if (app.platformName() != "offscreen")
@@ -1184,9 +1185,14 @@ int main(int argc, char **argv) {
     const bool ok=portableNativeFixture(serve||editOnly||multiChoice||app.arguments().contains("--portable-verify"),serve,editOnly,multiChoice);
     std::fprintf(stderr,"MYPASS private portable native fixture: %s\n",ok?"PASS":"FAIL");return ok?0:1;
   }
+  if(app.arguments().contains("--last-open-child")){
+    const auto args=app.arguments();if(args.size()!=3||(args.last()!="seed"&&args.last()!="reopen"))return 2;
+    return mp::rememberedOpenChild(args.last()=="seed")?0:1;
+  }
   QTemporaryDir temp(QDir::tempPath() + "/mypass-qt-XXXXXX");
   if (!temp.isValid())
     return 2;
+  if (app.arguments().contains("--last-open-only")) return mp::rememberedOpenTest(temp.path())?0:1;
   if (app.arguments().contains("--locked-inbox")) {
     const bool ok = mp::lockedInboxTest(temp.path());
     std::fprintf(stderr, "MYPASS locked inbox: %s\n", ok ? "PASS" : "FAIL");
@@ -1232,5 +1238,7 @@ int main(int argc, char **argv) {
   std::fprintf(stderr,"MYPASS link policy: %s\n",linkPolicy?"PASS":"FAIL");
   const bool prior=mp::priorMarkerWindowTest(temp.path());
   std::fprintf(stderr,"MYPASS prior marker: %s\n",prior?"PASS":"FAIL");
-  return core && ui && identity && onboarding && seedOverflow && codeReceipt && codeClipboard && totp && linkPolicy && prior ? 0 : 1;
+  const bool remembered=mp::rememberedOpenTest(temp.path());
+  std::fprintf(stderr,"MYPASS remembered open: %s\n",remembered?"PASS":"FAIL");
+  return core && ui && identity && onboarding && seedOverflow && codeReceipt && codeClipboard && totp && linkPolicy && prior && remembered ? 0 : 1;
 }

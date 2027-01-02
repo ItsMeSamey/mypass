@@ -49,6 +49,7 @@ class BrowserServer final : public QObject {
   QTimer admission;
   QDeadlineTimer incomingDeadline;
   QPointer<Window> offered;
+  QPointer<VaultShell> presentation;
   QTimer poll, limit;
   BrowserRequest request;
   std::optional<BrowserFillRequest> nativeRequest;
@@ -61,6 +62,7 @@ class BrowserServer final : public QObject {
     peer.clear();
     if (offered){offered->finishBrowser(nullptr);offered->finishNativeFill(nullptr);}
     offered.clear();
+    auto shown=presentation;presentation.clear();if(shown)shown->endConnectorNavigation(this);
     if (confirmed && socket->state()==QLocalSocket::ConnectedState) {
       QJsonObject data{{"v",nativeRequest?3:1},{"request",nativeRequest?nativeRequest->id:request.id}};
       if(nativeRequest){
@@ -97,7 +99,9 @@ class BrowserServer final : public QObject {
     auto *window=shell();
     if(!original||peer!=original)return;
     if(limitExpired())return closeRequest();
-    if(!window||!presentConnectorShell(*window)){if(peer==original)closeRequest();return;}
+    if(!window){if(peer==original)closeRequest();return;}
+    presentation=window;window->beginConnectorNavigation(this);
+    if(!presentConnectorShell(*window)){if(peer==original)closeRequest();return;}
     if(!original||peer!=original)return;
     poll.start(150);
   }
@@ -117,7 +121,10 @@ class BrowserServer final : public QObject {
       auto *window=shell();
       if(!original||incoming!=original)return;
       if(incomingDeadline.hasExpired())return clearIncoming();
-      const bool shown=window&&presentConnectorShell(*window);
+      QPointer<VaultShell> presented(window);const bool shown=window&&presentConnectorShell(*window);
+      if(!original||incoming!=original)return;
+      if(incomingDeadline.hasExpired())return clearIncoming();
+      if(shown&&presented)presented->explicitDesktopNavigation();
       if(!original||incoming!=original)return;
       if(incomingDeadline.hasExpired())return clearIncoming();
       admission.stop();incoming.clear();incomingKind=ConnectorHost::None;activating=false;

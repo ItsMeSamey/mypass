@@ -207,6 +207,7 @@ class Session {
   bool opened = false, poisoned = false;
 #ifdef MYPASS_TEST_HARNESS
   bool fixtureLateCompletedTotp = false;
+  bool fixtureLatePendingGate = false;
 #endif
 
 public:
@@ -215,6 +216,9 @@ public:
   // native response is copied and released, never alter native clocks.
   void fixtureExpireNextCompletedTotp() { fixtureLateCompletedTotp=true; }
   bool fixtureLateTotpPending() const { return fixtureLateCompletedTotp; }
+  // Cross the local wait deadline only after a real pending gate admission.
+  // The original native deadline/clock, cancel and reply are not substituted.
+  void fixtureExpireNextPendingGate() { fixtureLatePendingGate=true; }
 #endif
   std::function<bool(int, Id, Id)> beforeWrite;
   struct Pending {
@@ -454,6 +458,9 @@ public:
   }
   int wait(const Pending &p, Lease &l, const std::atomic_bool *stop = nullptr, const std::atomic_bool *abandon = nullptr) {
     unsigned pause = 1;
+#ifdef MYPASS_TEST_HARNESS
+    const bool fixtureExpire=std::exchange(fixtureLatePendingGate,false)&&(p.op==MYPASS_UNLOCK||p.op==MYPASS_CREATE);
+#endif
     for (;;) {
       if (stop && stop->load()) {
         cancel(p);
@@ -471,7 +478,11 @@ public:
       const auto rc = poll(p, l);
       if (rc != MYPASS_PENDING)
         return rc;
-      if (mypass_local_v2_now_ms() >= p.deadline) {
+      if (mypass_local_v2_now_ms() >= p.deadline
+#ifdef MYPASS_TEST_HARNESS
+          || fixtureExpire
+#endif
+      ) {
         cancel(p);
         return MYPASS_CANCELED;
       }
