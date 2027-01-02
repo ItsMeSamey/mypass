@@ -4,6 +4,7 @@
 #include "native_host.hpp"
 #include "native_endpoint.hpp"
 #include "browser_request.hpp"
+#include "generator_settings.hpp"
 #include <QCoreApplication>
 #include <QLocalSocket>
 #include <QDeadlineTimer>
@@ -112,6 +113,15 @@ QByteArray route(const QByteArray &frame,bool desktopActivation=false){
   if(!activation){
     QJsonParseError err;request=QJsonDocument::fromJson(frame,&err).object();
     if(err.error!=QJsonParseError::NoError)return "false";
+    if(request["v"]==4&&request["action"]=="generator-settings"){
+      if(!browserParent())return "false";
+      std::optional<GeneratorSettings> settings;
+      if(request.size()==2)settings=generatorSettings();
+      else if(request.size()==4&&request["field"].isString()&&!request["field"].toString().isEmpty()&&request.contains("value"))
+        settings=generatorSettings(request["field"].toString(),request["value"]);
+      if(!settings||!browserParent())return "false";
+      return QJsonDocument(settings->json()).toJson(QJsonDocument::Compact);
+    }
     passkey=request["v"].toInt()==2;
     if(passkey){if(!BrowserPasskeyRequest::parse(frame))return "false";}
     else if(request["v"].toInt()==3){if(!BrowserFillRequest::parse(frame))return "false";}

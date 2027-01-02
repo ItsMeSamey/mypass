@@ -366,6 +366,26 @@ inline bool uiTest(Window &w) {
       if (pass->text().size() != 24 || pass->echoMode() != QLineEdit::Password) {
         return false;
       }
+      if(first.isEmpty()){
+        auto length=dialog->findChild<QSpinBox*>("generatorLength");
+        auto options=dialog->findChild<QPushButton*>("generatorOptions");
+        CHECK(length&&options&&options->menu()&&options->menu()->actions().size()==5);
+        const auto choices=options->menu()->actions();
+        CHECK(length->value()==24&&choices[0]->isChecked()&&choices[1]->isChecked()&&choices[2]->isChecked()&&choices[3]->isChecked()&&!choices[4]->isChecked());
+        length->setValue(32);choices[1]->trigger();choices[4]->trigger();
+        auto saved=generatorSettings();CHECK(saved&&saved->length==32&&saved->classes==13&&saved->avoid);
+        generate->click();CHECK(pass->text().size()==32&&pass->echoMode()==QLineEdit::Password);
+        for(QChar c:pass->text())CHECK(!c.isUpper()&&!QStringLiteral("01IlO").contains(c));
+        // The same canonical owner API is used by the actual browser host.
+        CHECK(generatorSettings("class0",false)&&generatorSettings("class3",false)&&generatorSettings("length",48)&&generatorSettings("avoid",false));
+        generate->click();CHECK(length->value()==48&&pass->text().size()==48&&pass->echoMode()==QLineEdit::Password);
+        for(QChar c:pass->text())CHECK(c>='0'&&c<='9');
+        CHECK(!choices[0]->isChecked()&&!choices[1]->isChecked()&&choices[2]->isChecked()&&!choices[3]->isChecked()&&!choices[4]->isChecked());
+        for(int i=0;i<4;++i)CHECK(generatorSettings(QString("class%1").arg(i),true));
+        CHECK(generatorSettings("length",24)&&generatorSettings("avoid",false));
+        generate->click();saved=generatorSettings();CHECK(saved&&saved->length==24&&saved->classes==15&&!saved->avoid&&length->value()==24&&pass->text().size()==24);
+        std::fputs("Actual login editor generator controls and canonical external settings passed\n",stderr);
+      }
       pass->setText(secret);
       if (extras) {
         auto notes=dialog->findChild<QPlainTextEdit*>("loginNotes");

@@ -24,9 +24,9 @@ From this directory in the **matching source revision**, run `python3 -IB ../pac
 ## Using the companion
 
 - On a sign-in page, click **Fill login** beside the site name. Check the exact HTTPS site in desktop MyPass. Unlock, select a matching login and approve. Return to the same tab within ten seconds. Submit the form yourself.
-- Enable **Passkeys**, grant access to HTTPS sites and reload open sign-in pages. Check the site and account in desktop MyPass before approving with your vault password. MyPass can register a new ES256 passkey or sign in with an existing one. The website finishes enrollment, so wait for its confirmation.
+- When prompted in Settings, allow HTTPS site access and reload open sign-in pages. Passkeys work automatically under the browser's grant. Check the site and account in desktop MyPass before approving with your vault password. MyPass can register a new ES256 passkey or sign in with an existing one. The website finishes enrollment, so wait for its confirmation.
 - New passkeys are discoverable. MyPass reports this when a site requests the `credProps` extension at registration. The browser handles other extensions, conditional UI, cross-frame requests, cross-platform security keys and requests for identifying attestation. MyPass requires an active top-level HTTPS page and a user interaction. A canceled desktop request stops the operation.
-- **Open vault** launches MyPass. The generator uses Web Crypto in the popup. Select the character count to change the length or character types. It keeps no history. Copying puts the generated value on the system clipboard, which may retain it.
+- **Open vault** launches MyPass. The Generator tab uses Web Crypto in the popup. Length, character classes and lookalike exclusion share the desktop app's non-secret generator preferences through the authenticated native host. It keeps no history. Copying puts the generated value on the system clipboard, which may retain it.
 - Only fill sites you trust. The site and its scripts can read filled fields and may respond to input events.
 
 ## Package
@@ -47,7 +47,7 @@ c++ -std=c++17 -O2 -fPIC tests/popup_layout.cpp $(pkg-config --cflags --libs Qt6
 ./popup-layout-test /opt/brave-bin/brave "$PWD/companion" "$PRIVATE_OUTPUT" "$PRIVATE_PROFILE"
 ```
 
-The C++ baseline covers comfortable light/narrow dark layout, contextual login detection, trusted keyboard Fill and disclosure, real DOM mutation, unsafe forms and explicit synthetic fill without submission. Separate follow-up visual cases remain: enabled passkey state, favicon size and unrelated-origin fallback, generator length 64 and regeneration re-hides the secret, long-domain overflow and tab-loading transition. These are not part of the baseline result. Native bridge and optional permission UI require separate real tests.
+The C++ baseline covers 800 × 560 fixed light/dark tab layout, contextual login detection, trusted keyboard Fill, generator tab and eye, real DOM mutation, unsafe forms and explicit synthetic fill without submission. Separate follow-up visual cases remain: real native permission and generator preference bridge, favicon size and unrelated-origin fallback, long-domain overflow and tab-loading transition. These are not part of the baseline result. Native bridge and optional permission UI require separate real tests.
 
 To test two accounts on the same site, install Python Playwright, cryptography and Chromium at `/usr/bin/chromium`. The test registers both passkeys, locks and reopens the Rust vault after each registration, and verifies six signatures in a temporary browser profile. It checks both discoverable and explicitly requested credentials, including the selected user handle. It simulates the extension transport and the approval screen.
 
@@ -64,8 +64,20 @@ The fixed development ID is `oheopgkmpamjmcmembcoineijcmpblhc`. For distribution
 
 Login fill uses temporary active-tab access after a trusted click. It checks the top-level form and sends the exact HTTPS origin, document URL and a fresh request ID to the native host.
 
-Passkeys use a separate, optional HTTPS permission that persists across restarts. Enabling it registers scripts at document start. The extension worker derives the origin from the browser's sender metadata. The native host receives the RP ID, challenge and credential ID list. Registration also sends the account name and opaque user handle. Private keys stay in MyPass. To stop using this feature, turn it off in the popup and reload open pages.
+Passkeys use a separate, optional HTTPS permission that persists across restarts. Enabling it registers scripts at document start. The extension worker derives the origin from the browser's sender metadata. The native host receives the RP ID, challenge and credential ID list. Registration also sends the account name and opaque user handle. Private keys stay in MyPass. To withdraw site access, use the browser’s extension permissions. MyPass never revokes browser-managed grants itself.
 
 The host verifies the caller ID and checks the browser parent for fill requests. It connects through the private runtime socket. If the listener is missing or refuses a connection after a crash, the host starts MyPass at most once within a five-second connection window. Only the desktop holding the lock can replace its socket. Requests are never replayed after delivery. Desktop MyPass verifies the installed host, requires explicit approval, and returns one matching login. No vault listing or stored credentials are exposed to the popup. The worker holds a single pending request in memory. It rechecks the URL, focused window, tab, original document ID and form before delivery. A denied request, timeout, ambiguous form or unexpected response stops the operation. The extension never submits a form.
 
 This relies on trusted browser and desktop binaries and the local user session. A development ID is not proof of trusted code. Browsers whose parent executable cannot be verified will fail closed.
+
+Automatic sign-in detection uses the same isolated structural classifier as
+explicit Fill, without reading field values, starting MyPass, or requesting
+credentials. The popup detects its current active document on open. Persistent
+detection defaults on only where the browser has already granted HTTPS access;
+the separate optional setting uses the browser's normal permission prompt.
+The worker maintains independent durable detector/passkey ownership and never
+re-enables an incomplete passkey script pair from a detection-only grant.
+Disabling a feature retires its scripts and native requests, not the browser's
+site permission. Manage or remove site access in the browser's extension settings.
+A badge is advisory for the exact current document; actual credential delivery
+still needs the independently verified explicit Fill or passkey approval.

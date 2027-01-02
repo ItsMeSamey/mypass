@@ -1,5 +1,6 @@
 import {launchDesktop} from './launch.mjs'
 import {generate} from './generate.mjs'
+import {validSettings} from './generator-settings.mjs'
 import {site,login} from './fill.mjs'
 
 const el = id => document.getElementById(id)
@@ -8,6 +9,7 @@ const types = [...document.querySelectorAll('fieldset input')]
 const password = el('password')
 const size = el('size')
 const local = notice.textContent
+let generated='',shown=true,wantsVisible=true,settingsRevision=0,activeTab='vault'
 
 // Buttons finish independently, but only the latest action owns the footer.
 let noticeRevision = 0
@@ -21,7 +23,8 @@ function beginNotice(message = local) {
 }
 
 function reveal(on) {
-  password.type = on ? 'text' : 'password'
+  shown=on;password.value=on?generated:'•'.repeat(generated.length)
+  el('show').setAttribute('aria-pressed',String(on))
   el('show').ariaLabel = el('show').title = on ? 'Hide password' : 'Show password'
 }
 const feedback = new WeakMap()
@@ -39,44 +42,55 @@ function confirmAction(button, label) {
   feedback.set(button, setTimeout(() => clearFeedback(button), 1500))
 }
 function reset() {
-  ++copyRevision
-  clearFeedback(el('copy'))
-  reveal(false)
-  el('count').value = size.value
-  el('lengthLabel').textContent = size.value + ' characters'
-  password.value = generate(size.valueAsNumber, types.map(input => input.checked), el('simple').checked)
-  beginNotice()
+  ++copyRevision;clearFeedback(el('copy'))
+  el('count').value=size.value
+  generated=generate(size.valueAsNumber,types.map(input=>input.checked),el('simple').checked)
+  reveal(shown);beginNotice()
 }
-document.querySelector('main').oninput = event => {
-  if (!types.some(input => input.checked)) {
-    event.target.checked = true
-    beginNotice('Keep at least one character type.')
-    return
+function applySettings(value){
+  const unchanged=size.valueAsNumber===value.length&&types.every((input,i)=>input.checked===!!(value.classes&(1<<i)))&&el("simple").checked===value.avoid
+  size.value=String(value.length);types.forEach((input,i)=>input.checked=!!(value.classes&(1<<i)))
+  el("simple").checked=value.avoid;if(!unchanged||!generated)reset()
+}
+async function sharedSettings(change={}){
+  const revision=++settingsRevision;let value=null
+  // Dispatch immediately; the worker owns ordering even when the popup closes.
+  try{value=await chrome.runtime.sendMessage({action:"generator-settings",...change})}catch{}
+  if(revision!==settingsRevision||activeTab!=="generator")return
+  if(validSettings(value))applySettings(value)
+  else beginNotice("Generator settings unavailable.")
+}
+size.oninput=()=>{++settingsRevision;reset()}
+size.onchange=()=>sharedSettings({field:'length',value:size.valueAsNumber})
+for(let i=0;i<types.length;++i)types[i].onchange=()=>{
+  if(!types.some(input=>input.checked)){types[i].checked=true;beginNotice('Keep at least one character type.');return}
+  reset();void sharedSettings({field:'class'+i,value:types[i].checked})
+}
+el('simple').onchange=()=>{reset();void sharedSettings({field:'avoid',value:el('simple').checked})}
+el('show').onclick=()=>{wantsVisible=!shown;reveal(wantsVisible)}
+el('again').onclick=()=>{reset();void sharedSettings()}
+const names=['vault','generator','settings']
+function selectTab(name,focus=false){
+  if(!names.includes(name))return
+  if(activeTab===name){if(focus)el(name+"Tab").focus();return}
+  activeTab=name
+  for(const key of names){const button=el(key+'Tab'),panel=el(key+'Panel'),selected=key===name
+    button.setAttribute('aria-selected',String(selected));button.tabIndex=selected?0:-1;panel.hidden=!selected;panel.inert=!selected
   }
-  reset()
+  if(name==='generator'){reveal(wantsVisible);if(!generated)reset();void sharedSettings()}else{++settingsRevision}
+  if(focus)el(name+'Tab').focus()
 }
-el('show').onclick = () => reveal(password.type === 'password')
-el('again').onclick = reset
-el('generatorToggle').onclick = () => {
-  const panel = el('generatorPanel')
-  panel.hidden = !panel.hidden
-  panel.inert = panel.hidden
-  el('generatorToggle').setAttribute('aria-expanded', String(!panel.hidden))
-  if (panel.hidden) reveal(false)
-}
-el('options').onclick = () => {
-  const panel = el('preferences')
-  panel.hidden = !panel.hidden
-  panel.inert = panel.hidden
-  el('options').setAttribute('aria-expanded', String(!panel.hidden))
-}
+for(const name of names){const button=el(name+'Tab');button.onclick=()=>selectTab(name);button.onkeydown=event=>{
+  const i=names.indexOf(name),next=event.key==='ArrowRight'?names[(i+1)%3]:event.key==='ArrowLeft'?names[(i+2)%3]:event.key==='Home'?names[0]:event.key==='End'?names[2]:null
+  if(next){event.preventDefault();selectTab(next,true)}
+}}
 el('copy').onclick = async event => {
-  if (!event.isTrusted || !password.value) return
+  if (!event.isTrusted || !generated) return
   clearFeedback(el('copy'))
   const revision = ++copyRevision
   const report = beginNotice()
   try {
-    await navigator.clipboard.writeText(password.value)
+    await navigator.clipboard.writeText(generated)
     if (revision === copyRevision) confirmAction(el('copy'), 'Copied')
   } catch {
     report('Copy blocked. Select the password and press Ctrl+C.')
@@ -99,9 +113,9 @@ el('open').onclick = async event => {
   }
 }
 window.addEventListener('blur', () => reveal(false))
+window.addEventListener("focus",()=>{if(activeTab==="generator")reveal(wantsVisible)})
 let popupAlive = true
-window.addEventListener('pagehide', () => { popupAlive = false; ++fillRevision; ++copyRevision; ++noticeRevision; password.value = '' })
-reset()
+window.addEventListener('pagehide', () => { popupAlive = false; ++fillRevision; ++copyRevision; ++noticeRevision; generated=password.value=''; ++settingsRevision })
 
 
 let fillRevision = 0
@@ -162,8 +176,7 @@ async function prepareFill() {
         ++iconRevision
         button.hidden = true
         button.onclick = null
-        el('siteStatus').textContent = 'No sign-in fields detected'
-        el('siteStatus').hidden = false
+        el('siteStatus').hidden = true
         return
       }
       el('siteStatus').hidden = true
@@ -227,80 +240,57 @@ chrome.tabs?.onActivated?.addListener(({tabId}) => {
 })
 prepareFill().catch(() => {})
 
-const passkeyButton=el('passkeys')
-const passkeyScripts=[
-  {id:'mypass-passkey-isolated',js:['passkeys-isolated.js'],matches:['https://*/*'],runAt:'document_start',allFrames:false,world:'ISOLATED',persistAcrossSessions:true},
-  {id:'mypass-passkey-main',js:['passkeys-main.js'],matches:['https://*/*'],runAt:'document_start',allFrames:false,world:'MAIN',persistAcrossSessions:true}
-]
-const hostAccess = {origins:['https://*/*']}
-const scriptIds = {ids:passkeyScripts.map(s=>s.id)}
-let passkeyAccessKnown = false
-function pendingAccess(pending) {
-  passkeyButton.disabled = pending
-  passkeyButton.ariaBusy = String(pending)
+const controls={detect:el('detect')}
+const states={detect:el('detectState')}
+const hostAccess={origins:['https://*/*']}
+const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+let featureState=null
+function pendingFeatures(pending){
+  for(const button of [...Object.values(controls),el('siteAccess')]){button.disabled=pending;button.ariaBusy=String(pending)}
 }
-async function clearPasskeyScripts() {
-  const existing = await chrome.scripting.getRegisteredContentScripts(scriptIds)
-  if (existing.length) await chrome.scripting.unregisterContentScripts({ids:existing.map(s=>s.id)})
+function featureStatus(value){
+  if(!value||Object.keys(value).sort().join(',')!=='broad,detect,matches,passkeys,revision'||
+    !['broad','detect','passkeys'].every(key=>typeof value[key]==='boolean')||
+    !Number.isInteger(value.matches)||value.matches<0||typeof value.revision!=='string'||!uuid.test(value.revision))throw Error('Unknown feature ownership')
+  featureState=value
+  el('siteAccess').hidden=value.broad&&value.passkeys
+  el("siteAccess").title="Allow site access"
+  controls.detect.setAttribute('aria-pressed',String(value.detect))
+  states.detect.textContent=''
+  controls.detect.title=value.detect&&value.matches>0?'Automatically detect sign-in fields on granted sites':'Allow automatic detection on sites'
 }
-async function refreshPasskeys() {
-  pendingAccess(true)
-  passkeyAccessKnown = false
-  try {
-    const granted = await chrome.permissions.contains(hostAccess)
-    if (typeof granted !== 'boolean') throw Error()
-    const scripts = granted
-      ? await chrome.scripting.getRegisteredContentScripts(scriptIds).catch(() => [])
-      : []
-    // A leftover grant still needs an off switch even if registration failed.
-    passkeyButton.setAttribute('aria-pressed', String(granted))
-    const ready = passkeyScripts.every(expected => scripts.some(script =>
-      script.id === expected.id && script.world === expected.world &&
-      script.runAt === expected.runAt && script.js?.length === 1 && script.js[0] === expected.js[0] &&
-      script.matches?.length === 1 && script.matches[0] === expected.matches[0] &&
-      !script.allFrames && script.persistAcrossSessions !== false))
-    el('passkeyState').textContent = !granted ? 'Off' : ready ? 'On' : 'Incomplete'
-    passkeyButton.title = ''
-    passkeyAccessKnown = true
-  } catch {
-    // Unknown permission status is not an Off state. Allow a fresh probe,
-    // but never grant or revoke access based on the previous or absent value.
-    passkeyButton.removeAttribute('aria-pressed')
-    passkeyButton.title = 'Retry passkey status'
-    el('passkeyState').textContent = 'Unavailable'
-  } finally {
-    pendingAccess(false)
-  }
-}
-passkeyButton.onclick = async event => {
-  if (passkeyButton.disabled || !event.isTrusted || !navigator.userActivation.isActive) return
-  if (!passkeyAccessKnown) {
-    await refreshPasskeys()
-    return
-  }
-  pendingAccess(true)
-  const report = beginNotice()
-  try {
-    if (passkeyButton.getAttribute('aria-pressed') === 'true') {
-      // Revoke first so a script cleanup error cannot leave host access enabled.
-      const removed = await chrome.permissions.remove(hostAccess)
-      await clearPasskeyScripts()
-      if (!removed && await chrome.permissions.contains(hostAccess)) throw Error()
-    } else {
-      if (!await chrome.permissions.request(hostAccess)) return
-      try {
-        await clearPasskeyScripts()
-        await chrome.scripting.registerContentScripts(passkeyScripts)
-      } catch (error) {
-        await chrome.permissions.remove(hostAccess)
-        throw error
-      }
+async function refreshFeatures(){
+  pendingFeatures(true);featureState=null
+  try{featureStatus(await chrome.runtime.sendMessage({action:'feature-status'}))}
+  catch{
+    el("siteAccess").hidden=false;el("siteAccess").title="Retry site access status"
+    for(const [name,button] of Object.entries(controls)){
+      button.removeAttribute('aria-pressed');button.title='Retry access status';states[name].textContent='Unavailable'
     }
-    report('Reload open tabs to apply.')
-  } catch {
-    report('Could not change passkey access.')
-  } finally {
-    await refreshPasskeys()
-  }
+  }finally{pendingFeatures(false)}
 }
-refreshPasskeys()
+for(const [feature,button] of Object.entries(controls))button.onclick=async event=>{
+  if(button.disabled||!event.isTrusted||!navigator.userActivation.isActive)return
+  if(!featureState){await refreshFeatures();return}
+  const previous=featureState,enabled=button.getAttribute('aria-pressed')!=='true'
+  pendingFeatures(true)
+  const report=beginNotice()
+  try{
+    // The actual browser permission prompt is called directly from this
+    // explicit trusted gesture, never from background detection.
+    if(enabled&&previous.matches===0){
+      const granted=await chrome.permissions.request(hostAccess)
+      if(!granted)return
+    }
+    featureStatus(await chrome.runtime.sendMessage({action:'feature-set',feature,enabled,
+      revision:previous.revision}))
+  }catch{report('Could not change site access.')}
+  finally{await refreshFeatures()}
+}
+el('siteAccess').onclick=async event=>{
+  if(el('siteAccess').disabled||!event.isTrusted||!navigator.userActivation.isActive)return
+  if(!featureState||featureState.broad){await refreshFeatures();return}
+  pendingFeatures(true)
+  try{await chrome.permissions.request(hostAccess)}catch{beginNotice('Could not allow site access.')}finally{await refreshFeatures()}
+}
+void refreshFeatures()

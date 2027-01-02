@@ -82,6 +82,24 @@ test('page receives a null WebAuthn handle only for a requested credential',asyn
   await assert.rejects(get([1,2,3]))
 })
 
+// Existing real worker/crypto tests use the current durable browser authority
+// model, not a fake passkey owner. Only Chrome's API boundary is modeled.
+function workerChrome(runtime,event){
+  const broad='https://*/*',scripts=new Map()
+  let state
+  for(const [name,world] of [['isolated','ISOLATED'],['main','MAIN']]){
+    const id='mypass-passkey-'+name
+    scripts.set(id,{id,js:['passkeys-'+name+'.js'],matches:[broad],runAt:'document_start',allFrames:false,world,persistAcrossSessions:true})
+  }
+  return {runtime,storage:{local:{get:async key=>({[key]:structuredClone(state)}),set:async value=>{state=structuredClone(value['mypass.features.v1'])}}},
+    permissions:{contains:async()=>true,getAll:async()=>({origins:[broad]}),onAdded:event(),onRemoved:event()},
+    scripting:{executeScript:async request=>{assert.deepEqual(request.target,{tabId:sender.tab.id,frameIds:[0]});assert.equal(request.world,'ISOLATED');return [{frameId:0,documentId:sender.documentId,result:sender.origin}]},getRegisteredContentScripts:async({ids})=>ids.filter(x=>scripts.has(x)).map(x=>structuredClone(scripts.get(x))),
+      registerContentScripts:async list=>{for(const item of list)scripts.set(item.id,structuredClone(item))},
+      unregisterContentScripts:async({ids})=>{for(const id of ids)scripts.delete(id)}},
+    tabs:{get:async tabId=>({id:tabId,url:sender.url,status:'complete',active:true}),query:async()=>[],
+      onUpdated:event(),onActivated:event(),onRemoved:event()},action:{setBadgeText:async()=>{}}}
+}
+
 test('one-shot native host exit waits for assertion validation, not a missing reply',async t=>{
   function event(){
     const listeners=new Set()
@@ -89,7 +107,7 @@ test('one-shot native host exit waits for assertion validation, not a missing re
       fire:(...args)=>Promise.all([...listeners].map(f=>f(...args)))}
   }
   const runtime={id,onConnect:event(),onMessage:event()}
-  globalThis.chrome={runtime,permissions:{contains:async()=>true,onRemoved:event()}}
+  globalThis.chrome=workerChrome(runtime,event)
   t.after(()=>{delete globalThis.chrome})
   await import('../companion/worker.mjs')
   const auth=new Uint8Array(37)
@@ -255,7 +273,7 @@ test('registration crosses both script worlds and worker, with no fallback after
       onDisconnect.fire()
     }}
   }
-  globalThis.chrome={runtime,permissions:{onRemoved:event(),contains:async()=>true}}
+  globalThis.chrome=workerChrome(runtime,event)
   t.after(()=>{delete globalThis.chrome})
   await import('../companion/worker.mjs?registration')
   const load=name=>readFileSync(new URL('../companion/'+name,import.meta.url),'utf8')
@@ -269,4 +287,95 @@ test('registration crosses both script worlds and worker, with no fallback after
   assert.equal(credential.id,result.registration.credentialId)
   mode='denied';await assert.rejects(create(),{name:'NotAllowedError'})
   mode='disconnected';await assert.rejects(create(),{name:'NotAllowedError'})
+})
+
+test('pending and active native requests retire on broad revoke or original document navigation, not unrelated grants',async t=>{
+  function event(){const listeners=new Set();return {addListener:f=>listeners.add(f),removeListener:f=>listeners.delete(f),
+    fire:(...args)=>Promise.all([...listeners].map(f=>f(...args)))}}
+  const runtime={id,onConnect:event(),onMessage:event()}
+  const api=workerChrome(runtime,event);globalThis.chrome=api;t.after(()=>{delete globalThis.chrome})
+  await import('../companion/worker.mjs?feature-authority-fences')
+  for(let n=0;n<32;n++)await Promise.resolve()
+  let connects=0,disconnected=0
+  const portFixture=()=>{
+    const replies=[]
+    const native={onMessage:event(),onDisconnect:event(),disconnect(){disconnected++},postMessage(){}}
+    runtime.connectNative=()=>{connects++;return native}
+    return {native,replies,port:{name:'mypass-portable-passkey-v2',sender,onMessage:event(),onDisconnect:event(),
+      postMessage:r=>replies.push(r.status),disconnect(){}}}
+  }
+  const original=api.scripting.getRegisteredContentScripts
+  let entered,release
+  const pendingRegistry=()=>{const ready=new Promise(r=>entered=r),held=new Promise(r=>release=r)
+    let first=true
+    api.scripting.getRegisteredContentScripts=async ids=>{
+      if(first&&ids.ids.includes('mypass-passkey-main')){first=false;entered();await held}
+      return original(ids)
+    };return ready}
+  // An unrelated site grant removal cannot invalidate a still-current
+  // passkey owner. Revalidate the actual registry and permission once.
+  let ready=pendingRegistry(),f=portFixture()
+  await runtime.onConnect.fire(f.port);let pending=f.port.onMessage.fire(message);await ready
+  await api.permissions.onRemoved.fire({origins:['https://unrelated.test/*']});release();await pending
+  assert.equal(connects,1);assert.deepEqual(f.replies,[])
+  await f.port.onDisconnect.fire();assert.equal(disconnected,1)
+  // Original active document starts another real navigation: retire the
+  // bound native port before an asynchronous response can publish.
+  api.scripting.getRegisteredContentScripts=original
+  f=portFixture();await runtime.onConnect.fire(f.port);await f.port.onMessage.fire(message)
+  assert.equal(connects,2)
+  await api.tabs.onUpdated.fire(sender.tab.id,{status:'loading'},{active:true})
+  assert.deepEqual(f.replies,['denied']);assert.equal(disconnected,2)
+  // A real broad revoke while a new registry lookup is pending admits no
+  // native connection at all, even if the lookup returns an old roster.
+  ready=pendingRegistry();f=portFixture();await runtime.onConnect.fire(f.port);pending=f.port.onMessage.fire(message);await ready
+  api.permissions.contains=async()=>false;api.permissions.getAll=async()=>({origins:[]})
+  await api.permissions.onRemoved.fire({origins:['https://*/*']});release();await pending
+  assert.equal(connects,2);assert.deepEqual(f.replies,['denied'])
+})
+
+test('same URL replacement without navigation event denies native connect and validated reply',async t=>{
+  function event(){const listeners=new Set();return {addListener:f=>listeners.add(f),removeListener:f=>listeners.delete(f),
+    fire:(...args)=>Promise.all([...listeners].map(f=>f(...args)))}}
+  const runtime={id,onConnect:event(),onMessage:event()},api=workerChrome(runtime,event)
+  globalThis.chrome=api;t.after(()=>{delete globalThis.chrome})
+  await import('../companion/worker.mjs?exact-document-probe')
+  let actualDocument='replacement-at-same-url',connects=0
+  const admittedReads=[],originalGet=api.tabs.get
+  let delayedProbe=null
+  api.tabs.get=async tabId=>{admittedReads.push('tab');return originalGet(tabId)}
+  api.scripting.executeScript=async request=>{
+    admittedReads.push('actual-frame')
+    assert.deepEqual(request.target,{tabId:sender.tab.id,frameIds:[0]})
+    if(delayedProbe){delayedProbe.entered.resolve();await delayedProbe.release.promise}
+    return [{frameId:0,documentId:actualDocument,result:sender.origin}]
+  }
+  function fixture(){
+    const replies=[],native={onMessage:event(),onDisconnect:event(),disconnect(){},postMessage(){}}
+    runtime.connectNative=()=>{connects++;return native}
+    return {replies,native,port:{name:'mypass-portable-passkey-v2',sender,onMessage:event(),onDisconnect:event(),
+      postMessage:r=>replies.push(r.status),disconnect(){}}}
+  }
+  let f=fixture();await runtime.onConnect.fire(f.port);await f.port.onMessage.fire(message)
+  assert.equal(connects,0);assert.deepEqual(f.replies,['unavailable'])
+  assert.deepEqual(admittedReads.splice(0),['tab','actual-frame'])
+  actualDocument=sender.documentId
+  delayedProbe={entered:Promise.withResolvers(),release:Promise.withResolvers()}
+  f=fixture();await runtime.onConnect.fire(f.port)
+  const pending=f.port.onMessage.fire(message);await delayedProbe.entered.promise
+  actualDocument='replacement-during-pending-frame-probe';delayedProbe.release.resolve();await pending;delayedProbe=null
+  assert.equal(connects,0);assert.deepEqual(f.replies,['unavailable'])
+  assert.deepEqual(admittedReads.splice(0),['tab','actual-frame'])
+  actualDocument=sender.documentId
+  f=fixture();await runtime.onConnect.fire(f.port);await f.port.onMessage.fire(message);assert.equal(connects,1)
+  assert.deepEqual(admittedReads.splice(0),['tab','actual-frame'])
+  const auth=new Uint8Array(37)
+  auth.set(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(message.rpId))))
+  auth[32]=0x1d
+  const assertion={credentialId:message.allowCredentialIds[0],userHandle:b64([5,6,7]),authenticatorData:b64(auth),
+    signature:b64(new Uint8Array(64).fill(2)),clientDataJSON:b64(JSON.stringify({type:'webauthn.get',challenge:message.challenge,origin:sender.origin,crossOrigin:false}))}
+  actualDocument='replacement-at-same-url'
+  await f.native.onMessage.fire({v:2,request:message.request,origin:sender.origin,rpId:message.rpId,assertion})
+  assert.deepEqual(f.replies,['denied'])
+  assert.deepEqual(admittedReads.splice(0),['tab','actual-frame'])
 })

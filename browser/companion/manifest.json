@@ -9,7 +9,7 @@
     "nativeMessaging",
     "activeTab",
     "scripting",
-    "favicon"
+    "favicon","storage"
   ],
   "action": {
     "default_popup": "popup.html",

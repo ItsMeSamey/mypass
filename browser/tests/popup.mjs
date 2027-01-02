@@ -1,6 +1,9 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 
+const revision="12345678-1234-4abc-8abc-123456789abc"
+const featureStatus=(extra={})=>({revision,broad:false,detect:true,passkeys:false,matches:0,...extra})
+
 function setup() {
   const nodes = new Map()
   function get(id) {
@@ -12,7 +15,7 @@ function setup() {
         if (key === 'aria-label') this.ariaLabel = null
         else delete this[key]
       },
-      valueAsNumber: 24
+      value: "24", get valueAsNumber(){return Number(this.value)}
     })
     return nodes.get(id)
   }
@@ -27,6 +30,13 @@ function setup() {
     scripting:{executeScript:async ({args})=>args.length===4 ? new Promise(()=>{}) : [{frameId:0,documentId:'same',result:true}]},
     runtime:{sendNativeMessage:async()=>true}
   }
+  let fillMessage=async()=>true
+  chrome.runtime.featureMessage=async()=>featureStatus()
+  chrome.runtime.generatorMessage=async()=>({length:24,classes:15,avoid:false})
+  Object.defineProperty(chrome.runtime,'sendMessage',{configurable:true,
+    get(){return message=>message?.action==="generator-settings"?chrome.runtime.generatorMessage(message):typeof message?.action==='string'&&message.action.startsWith('feature-')?
+      chrome.runtime.featureMessage(message):fillMessage(message)},
+    set(handler){fillMessage=handler}})
   return get
 }
 
@@ -47,148 +57,23 @@ test('new launch replaces the previous checkmark and gets its full display time'
   assert.equal(open.ariaLabel, 'Open vault')
 })
 
-test('host permission is serialized and failed registration releases the grant', async () => {
-  const get = setup()
-  let resolve, granted = false, requests = 0, removals = 0
-  const initial = new Promise(done => { resolve = done })
-  chrome.permissions = {
-    contains: async () => { await initial; return granted },
-    request: async () => { requests++; granted = true; return true },
-    remove: async () => { removals++; granted = false; return true }
-  }
-  chrome.scripting = {
-    getRegisteredContentScripts: async () => [],
-    registerContentScripts: async () => { throw Error('private') }
-  }
-  await import('../companion/popup.mjs?registration')
-  const button = get('passkeys')
-  const tap = () => button.onclick({isTrusted:true})
-  await tap()
-  assert.equal(requests, 0)
-  resolve()
-  await new Promise(setImmediate)
-  await Promise.all([tap(),tap()])
-  assert.equal(requests, 1)
-  assert.equal(removals, 1)
-  assert.equal(get('passkeyState').textContent, 'Off')
-  assert.equal(button.disabled, false)
-  assert.doesNotMatch(get('footer').textContent, /private/)
+test('site access has one trusted request, never a passkey off switch',async()=>{
+  const get=setup(),initial=Promise.withResolvers();let requests=0,granted=false,probes=0
+  chrome.permissions={request:async()=>{requests++;granted=true;return true},remove:async()=>assert.fail('must never revoke')}
+  chrome.runtime.featureMessage=async message=>{assert.equal(message.action,'feature-status');if(++probes===1)await initial.promise;return featureStatus(granted?{broad:true,matches:1,passkeys:true}:{})}
+  await import('../companion/popup.mjs?grant');const button=get('siteAccess'),tap=()=>button.onclick({isTrusted:true})
+  await tap();assert.equal(requests,0);initial.resolve();await new Promise(setImmediate)
+  await Promise.all([tap(),tap()]);assert.equal(requests,1);assert.equal(button.hidden,true);assert.equal(get('detect').getAttribute('aria-pressed'),'true')
 })
-
-test('incomplete registration can still revoke permission if cleanup fails', async () => {
-  const get = setup()
-  let granted = true
-  chrome.permissions = {
-    contains: async () => granted,
-    remove: async () => { granted = false; return true }
-  }
-  chrome.scripting = {
-    getRegisteredContentScripts: async () => [{id:'mypass-passkey-main'}],
-    unregisterContentScripts: async () => { assert.equal(granted, false); throw Error() }
-  }
-  await import('../companion/popup.mjs?incomplete')
-  await new Promise(setImmediate)
-  assert.equal(get('passkeyState').textContent, 'Incomplete')
-  await get('passkeys').onclick({isTrusted:true})
-  assert.equal(granted, false)
-  assert.equal(get('passkeyState').textContent, 'Off')
+test('unknown or incomplete site status retries without a new permission prompt',async()=>{
+  const get=setup();let probes=0
+  chrome.permissions={request:async()=>assert.fail('status retry is not consent'),remove:async()=>assert.fail('must never revoke')}
+  chrome.runtime.featureMessage=async()=>{if(++probes===1)throw Error('private');return featureStatus({broad:true,matches:1,passkeys:probes>2})}
+  await import('../companion/popup.mjs?retry');await new Promise(setImmediate)
+  const button=get('siteAccess');assert.equal(button.hidden,false);await button.onclick({isTrusted:false});assert.equal(probes,1)
+  await button.onclick({isTrusted:true});assert.equal(probes,2);assert.equal(button.hidden,false)
+  await button.onclick({isTrusted:true});assert.equal(probes,3);assert.equal(button.hidden,true)
 })
-
-test('permission can be removed even when the scripting service is offline', async () => {
-  const get = setup()
-  let granted = true
-  chrome.permissions = {
-    contains: async () => granted,
-    remove: async () => { granted = false; return true }
-  }
-  chrome.scripting = {getRegisteredContentScripts: async () => { throw Error() }}
-  await import('../companion/popup.mjs?offline')
-  await new Promise(setImmediate)
-  assert.equal(get('passkeyState').textContent, 'Incomplete')
-  await get('passkeys').onclick({isTrusted:true})
-  assert.equal(granted, false)
-  assert.equal(get('passkeyState').textContent, 'Off')
-})
-
-test('unknown passkey status enables retry without requesting or revoking access', async () => {
-  const get = setup()
-  const retry = Promise.withResolvers()
-  let probes = 0, requests = 0, removals = 0, granted = true
-  chrome.permissions = {
-    contains: async () => {
-      if (++probes === 1) throw Error('temporary status failure')
-      if (probes === 2) await retry.promise
-      return granted
-    },
-    request: async () => { requests++; granted = true; return true },
-    remove: async () => { removals++; granted = false; return true }
-  }
-  chrome.scripting = {getRegisteredContentScripts:async()=>[]}
-  await import('../companion/popup.mjs?statusretry')
-  await new Promise(setImmediate)
-  const button = get('passkeys')
-  assert.equal(get('passkeyState').textContent, 'Unavailable')
-  assert.equal(button.disabled, false)
-  assert.equal(button.ariaBusy, 'false')
-  assert.equal(button.getAttribute('aria-pressed'), undefined)
-  assert.equal(button.title, 'Retry passkey status')
-  await button.onclick({isTrusted:false})
-  assert.equal(probes, 1)
-  const pending = button.onclick({isTrusted:true})
-  assert.equal(button.disabled, true)
-  await button.onclick({isTrusted:true})
-  assert.equal(probes, 2)
-  assert.equal(requests, 0)
-  assert.equal(removals, 0)
-  retry.resolve()
-  await pending
-  assert.equal(get('passkeyState').textContent, 'Incomplete')
-  assert.equal(button.getAttribute('aria-pressed'), 'true')
-  assert.equal(button.disabled, false)
-  assert.equal(requests, 0)
-  assert.equal(removals, 0)
-  await button.onclick({isTrusted:true})
-  assert.equal(removals, 1)
-  assert.equal(requests, 0)
-  assert.equal(get('passkeyState').textContent, 'Off')
-})
-
-test('passkey status failure after registration allows retry without a second grant', async () => {
-  const get = setup()
-  let probes = 0, requests = 0, removals = 0, granted = false
-  let scripts = []
-  chrome.permissions = {
-    contains: async () => {
-      if (++probes === 2) throw Error('temporary status failure')
-      return granted
-    },
-    request: async () => { requests++; granted = true; return true },
-    remove: async () => { removals++; granted = false; return true }
-  }
-  chrome.scripting = {
-    getRegisteredContentScripts: async () => scripts,
-    registerContentScripts: async value => { scripts = value },
-    unregisterContentScripts: async () => { scripts = [] }
-  }
-  await import('../companion/popup.mjs?poststatusretry')
-  await new Promise(setImmediate)
-  const button = get('passkeys')
-  assert.equal(get('passkeyState').textContent, 'Off')
-  await button.onclick({isTrusted:true})
-  assert.equal(requests, 1)
-  assert.equal(removals, 0)
-  assert.equal(get('passkeyState').textContent, 'Unavailable')
-  assert.equal(button.disabled, false)
-  assert.equal(button.getAttribute('aria-pressed'), undefined)
-  await button.onclick({isTrusted:true})
-  assert.equal(probes, 3)
-  assert.equal(requests, 1)
-  assert.equal(removals, 0)
-  assert.equal(get('passkeyState').textContent, 'On')
-  assert.equal(button.getAttribute('aria-pressed'), 'true')
-  assert.equal(button.disabled, false)
-})
-
 test('late launch and copy errors cannot overwrite a newer fill prompt', async () => {
   const get = setup()
   const launch = Promise.withResolvers()
@@ -201,6 +86,7 @@ test('late launch and copy errors cannot overwrite a newer fill prompt', async (
   chrome.runtime.sendNativeMessage = () => launch.promise
   chrome.runtime.sendMessage = () => fill.promise
   await import('../companion/popup.mjs?overlap')
+  get("generatorTab").onclick();await new Promise(setImmediate);get("vaultTab").onclick()
   await new Promise(setImmediate)
   const tap = id => get(id).onclick({isTrusted:true})
   const pending = [tap('open'), tap('copy')]
@@ -226,6 +112,7 @@ test('only the newest copy can confirm, even for the same generated value', asyn
     configurable:true, value:{writeText:()=>queue.shift().promise}
   })
   await import('../companion/popup.mjs?copies')
+  get("generatorTab").onclick();await new Promise(setImmediate)
   const copy = get('copy')
   const tap = () => copy.onclick({isTrusted:true})
   const older = tap()
@@ -236,23 +123,6 @@ test('only the newest copy can confirm, even for the same generated value', asyn
   await older
   assert.notEqual(copy.ariaLabel, 'Copied')
   assert.match(get('footer').textContent, /Copy blocked/)
-})
-
-test('two registrations in the wrong script worlds never report ready', async () => {
-  const get = setup()
-  chrome.permissions = {contains:async()=>true}
-  const scripts = ['main','isolated'].map(name=>({
-    id:'mypass-passkey-'+name,js:['passkeys-'+name+'.js'],world:'MAIN',
-    runAt:'document_start',matches:['https://*/*']
-  }))
-  chrome.scripting = {getRegisteredContentScripts:async()=>scripts}
-  await import('../companion/popup.mjs?wrongworld')
-  await new Promise(setImmediate)
-  assert.equal(get('passkeyState').textContent,'Incomplete')
-  scripts[1].world='ISOLATED'
-  await import('../companion/popup.mjs?correctworld')
-  await new Promise(setImmediate)
-  assert.equal(get('passkeyState').textContent,'On')
 })
 
 test('fill follows the original tab through loading and discards late eligibility replies', async () => {
@@ -371,40 +241,21 @@ test('the popup uses only the local origin icon and rejects late or foreign artw
 })
 
 
-test('icon-only actions retain accessible names and collapsed preferences are inert', async t => {
-  t.mock.timers.enable({apis:['setTimeout']})
-  const get = setup()
-  const panel = get('preferences'), generator = get('generatorPanel')
-  panel.hidden = panel.inert = generator.hidden = generator.inert = true
-  await import('../companion/popup.mjs?compact-accessible')
-  assert.equal(get('copy').ariaLabel, 'Copy password')
-  get('generatorToggle').onclick()
-  assert.equal(generator.hidden, false)
-  assert.equal(generator.inert, false)
-  assert.equal(get('generatorToggle').getAttribute('aria-expanded'),'true')
-  get('options').onclick()
-  assert.equal(panel.hidden, false)
-  assert.equal(panel.inert, false)
-  assert.equal(get('options').getAttribute('aria-expanded'), 'true')
-  get('options').onclick()
-  assert.equal(panel.hidden, true)
-  assert.equal(panel.inert, true)
-  assert.equal(get('options').getAttribute('aria-expanded'), 'false')
-  Object.defineProperty(navigator, 'clipboard', {configurable:true,value:{writeText:async()=>{}}})
-  await get('copy').onclick({isTrusted:true})
-  assert.equal(get('copy').ariaLabel, 'Copied')
-  t.mock.timers.tick(1500)
-  assert.equal(get('copy').ariaLabel, 'Copy password')
-  get('show').onclick()
-  assert.equal(get('password').type, 'text')
-  get('generatorToggle').onclick()
-  assert.equal(generator.hidden, true)
-  assert.equal(generator.inert, true)
-  assert.equal(get('password').type, 'password')
-  assert.equal(get('generatorToggle').getAttribute('aria-expanded'),'false')
+test('generator tab shows full value by default, eye masks only display, and changes dispatch exact settings',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});const get=setup();let calls=[],prefs={length:64,classes:15,avoid:true}
+  chrome.runtime.generatorMessage=async m=>{calls.push(m);if(m.field==='length')prefs.length=m.value;return {...prefs}}
+  await import('../companion/popup.mjs?generator');get('generatorTab').onclick();await new Promise(setImmediate)
+  assert.equal(get('generatorPanel').hidden,false);assert.equal(get('generatorPanel').inert,false);assert.equal(get('generatorTab').getAttribute('aria-selected'),'true')
+  const original=get('password').value;assert.equal(original.length,64);assert.doesNotMatch(original,/[01IlO•]/)
+  get("generatorTab").onclick();assert.equal(get("password").value,original)
+  get("vaultTab").onclick();get("generatorTab").onclick();await new Promise(setImmediate);assert.equal(get("password").value,original)
+  get('show').onclick();assert.equal(get('password').value,'•'.repeat(64));get("vaultTab").onclick();get("generatorTab").onclick();await new Promise(setImmediate);assert.equal(get("password").value,"•".repeat(64));let copied
+  Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async v=>{copied=v}}});await get('copy').onclick({isTrusted:true});assert.equal(copied,original)
+  t.mock.timers.tick(1500);assert.equal(get('copy').ariaLabel,'Copy password');get('show').onclick();assert.equal(get('password').value,original)
+  get('size').value='32';get('size').oninput();await get('size').onchange();assert.deepEqual(calls.at(-1),{action:'generator-settings',field:'length',value:32});assert.equal(get('password').value.length,32)
+  const second=get("password").value;get("vaultTab").onclick();assert.equal(get("generatorPanel").hidden,true);assert.equal(get("generatorPanel").inert,true)
+  get("generatorTab").onclick();await new Promise(setImmediate);assert.equal(get("password").value,second)
 })
-
-
 test('automatic popup detection follows real document eligibility and invalidates old controls',async()=>{
   const get=setup(), first=Promise.withResolvers(), second=Promise.withResolvers(), third=Promise.withResolvers()
   const tab={id:1,windowId:2,url:'https://login.example.test/signin',status:'complete'}
@@ -421,7 +272,7 @@ test('automatic popup detection follows real document eligibility and invalidate
   chrome.runtime.sendMessage=async x=>{sent.push(x);return true}
   await import('../companion/popup.mjs?automatic-dynamic')
   await new Promise(setImmediate)
-  assert.equal(get('fill').hidden,true);assert.equal(get('siteStatus').textContent,'No sign-in fields detected');assert.equal(get('siteStatus').hidden,false);assert.equal(sent.length,0)
+  assert.equal(get('fill').hidden,true);assert.equal(get('siteStatus').hidden,true);assert.equal(sent.length,0)
   first.resolve([{frameId:0,documentId:'one',result:true}]);await new Promise(setImmediate)
   assert.equal(get('fill').hidden,false);assert.equal(get('siteStatus').hidden,true)
   const old=get('fill').onclick;await old({isTrusted:true})
@@ -430,4 +281,12 @@ test('automatic popup detection follows real document eligibility and invalidate
   assert.equal(get('fill').hidden,true);await old({isTrusted:true});assert.equal(sent.length,1)
   activated({tabId:2});third.resolve([{frameId:0,documentId:'one',result:true}]);await new Promise(setImmediate)
   assert.equal(get('fill').hidden,true);assert.equal(sent.length,1)
+})
+
+test('detection can be disabled independently of always-on browser-granted passkeys',async()=>{
+  const get=setup();let detect=true
+  chrome.permissions={request:async()=>assert.fail('existing managed grant')}
+  chrome.runtime.featureMessage=async m=>{if(m.action==='feature-set'){assert.equal(m.feature,'detect');detect=m.enabled}return featureStatus({broad:true,matches:1,passkeys:true,detect})}
+  await import('../companion/popup.mjs?detection');await new Promise(setImmediate);assert.equal(get('siteAccess').hidden,true)
+  await get('detect').onclick({isTrusted:true});assert.equal(get('detect').getAttribute('aria-pressed'),'false');assert.equal(get('siteAccess').hidden,true)
 })

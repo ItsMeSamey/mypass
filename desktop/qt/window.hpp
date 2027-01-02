@@ -29,6 +29,7 @@
 #include <smallthingz/passive_top_edge_progress.hpp>
 #include <smallthingz/stable_status_label.hpp>
 #include <QRandomGenerator>
+#include "generator_settings.hpp"
 #include <QClipboard>
 #include <QMimeData>
 #include <QDateTime>
@@ -3161,16 +3162,28 @@ class Window final : public QWidget {
     auto passwordRow=new QHBoxLayout;passwordRow->addWidget(secret,1);
     passwordRow->addWidget(form->revealButton(secret,"loginReveal","loginRevealedPassword"));
     fields->addRow("Password",passwordRow);fields->addRow(form->revealed);
-    auto length=new QSpinBox;length->setRange(16,64);length->setValue(24);
+    auto length=new QSpinBox;length->setRange(12,64);length->setObjectName("generatorLength");
+    if(auto current=generatorSettings())length->setValue(current->length);else length->setValue(24);
     auto generate=new QPushButton("Generate");generate->setIcon(glyph("view-refresh"));
     generate->setObjectName("generatePassword");generate->setAutoDefault(false);
-    auto generatorRow=new QHBoxLayout;generatorRow->addWidget(length);generatorRow->addWidget(generate);
+    auto generatorOptions=new QPushButton(glyph("configure"),"Options");generatorOptions->setAutoDefault(false);
+    generatorOptions->setObjectName("generatorOptions");
+    auto menu=new QMenu(generatorOptions);generatorOptions->setMenu(menu);
+    QList<QAction*> choices;
+    for(const auto &label:QStringList{"Lowercase","Uppercase","Numbers","Symbols","Avoid similar characters"}){
+      auto choice=menu->addAction(label);choice->setCheckable(true);choices.append(choice);
+    }
+    auto refreshGenerator=[length,choices]{if(auto x=generatorSettings()){QSignalBlocker block(length);length->setValue(x->length);
+      for(int i=0;i<choices.size();++i){QSignalBlocker action(choices[i]);choices[i]->setChecked(i==4?x->avoid:bool(x->classes&(1<<i)));}}};
+    connect(menu,&QMenu::aboutToShow,form,refreshGenerator);refreshGenerator();
+    connect(length,&QSpinBox::valueChanged,form,[length,form,refreshGenerator](int value){if(!generatorSettings("length",value)){refreshGenerator();form->warn("Could not save generator settings.");}});
+    for(int i=0;i<choices.size();++i)connect(choices[i],&QAction::toggled,form,[i,form,refreshGenerator](bool on){
+      if(!generatorSettings(i==4?QString("avoid"):QString("class%1").arg(i),on)){refreshGenerator();form->warn("Keep at least one character type.");}});
+    auto generatorRow=new QHBoxLayout;generatorRow->addWidget(length);generatorRow->addWidget(generatorOptions);generatorRow->addWidget(generate);
     fields->addRow("Length",generatorRow);
-    connect(generate,&QPushButton::clicked,form,[length,secret]{
-      static constexpr char alphabet[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-      QString generated;generated.reserve(length->value());
-      for(int i=0;i<length->value();++i)generated.append(QLatin1Char(alphabet[QRandomGenerator::system()->generate()&63]));
-      secret->setText(generated);wipeText(generated);
+    connect(generate,&QPushButton::clicked,form,[form,secret,refreshGenerator]{
+      auto x=generatorSettings();if(!x){form->warn("Could not read generator settings.");return;}
+      refreshGenerator();auto generated=generatePassword(*x);secret->setText(generated);wipeText(generated);
     });
     QPlainTextEdit *notes=nullptr;
     QComboBox *setupMode=nullptr;

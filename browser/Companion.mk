@@ -6,7 +6,7 @@ check:
 	python3 -I -B tests/unified-native-host.py "$(HOST)"
 	node --check companion/popup.mjs
 	node --check companion/worker.mjs
-	node --test tests/companion.mjs tests/passkey-protocol.mjs tests/popup.mjs
+	node --test tests/companion.mjs tests/passkey-protocol.mjs tests/popup.mjs tests/feature-owner.mjs tests/feature-controller.mjs tests/detector-admission.mjs tests/login-detector.mjs tests/generator-settings.mjs
 	node --check companion/passkeys-isolated.js
 	node --check companion/passkeys-main.js
 

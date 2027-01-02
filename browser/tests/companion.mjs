@@ -32,7 +32,7 @@ test('one approved origin, no permanent tab access', () => {
     assert.equal(png.readUInt32BE(16),Number(size))
     assert.equal(png.readUInt32BE(20),Number(size))
   }
-  assert.deepEqual(manifest.permissions,['nativeMessaging','activeTab','scripting','favicon'])
+  assert.deepEqual(manifest.permissions,['nativeMessaging','activeTab','scripting','favicon','storage'])
   for(const prop of ['host_permissions','content_scripts','optional_permissions','externally_connectable'])
     assert.equal(manifest[prop],undefined)
   assert.deepEqual(host.allowed_origins,['chrome-extension://'+id+'/'])

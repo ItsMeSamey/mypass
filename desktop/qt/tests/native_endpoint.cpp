@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "../native_endpoint.hpp"
 #include "../native_host.hpp"
+#include "../generator_settings.hpp"
 #include <QtEndian>
+#include <cstdio>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QLocalServer>
@@ -18,6 +20,21 @@ int main(int argc,char **argv) {
   QTemporaryDir runtime(QDir::tempPath()+"/ep-XXXXXX");
   CHECK(runtime.isValid());
   const auto directory=QFile::encodeName(runtime.path());
+  {
+    QTemporaryDir preferences(QDir::tempPath()+"/generator-XXXXXX");CHECK(preferences.isValid());
+    QSettings::setPath(QSettings::NativeFormat,QSettings::UserScope,preferences.path());
+    auto initial=mp::generatorSettings();CHECK(initial&&initial->length==24&&initial->classes==15&&!initial->avoid);
+    CHECK(mp::generatorSettings("length",64));CHECK(mp::generatorSettings("avoid",true));
+    CHECK(mp::generatorSettings("class0",false));CHECK(mp::generatorSettings("class1",false));CHECK(mp::generatorSettings("class2",false));
+    CHECK(!mp::generatorSettings("class3",false));CHECK(!mp::generatorSettings("length",65));CHECK(!mp::generatorSettings("password","synthetic"));
+    auto saved=mp::generatorSettings();CHECK(saved&&saved->length==64&&saved->classes==8&&saved->avoid);
+    const auto generated=mp::generatePassword(*saved);CHECK(generated.size()==64);
+    for(QChar c:generated)CHECK(QStringLiteral("!@#$%^&*()-_=+?").contains(c));
+    const auto child=fork();CHECK(child>=0);if(child==0){auto current=mp::generatorSettings();_exit(current&&current->json()==saved->json()&&mp::generatorSettings("length",12)?0:1);}
+    int result=0;CHECK(waitpid(child,&result,0)==child&&WIFEXITED(result)&&WEXITSTATUS(result)==0);
+    saved=mp::generatorSettings();CHECK(saved&&saved->length==12&&saved->classes==8&&saved->avoid);
+    std::fputs("Actual cross-process canonical generator settings and character bounds passed\n",stderr);
+  }
   {
     const bool had=qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");const auto original=qgetenv("XDG_RUNTIME_DIR");
     auto restore=qScopeGuard([&]{if(had)qputenv("XDG_RUNTIME_DIR",original);else qunsetenv("XDG_RUNTIME_DIR");});
@@ -108,7 +125,13 @@ int main(int argc,char **argv) {
       CHECK(host.readAllStandardOutput()==frame("false")&&host.readAllStandardError().isEmpty());
       for(auto leaf:{"/mypass-ui.lock","/mypass-fill-v1.socket","/mypass-passkey-v2.socket","/mypass/registry.sock"})
         CHECK(!QFile::exists(denied.path()+leaf));
-      qInfo()<<"Non-browser native activation denied before connector launch";
+      QProcess settingsHost;settingsHost.setProcessEnvironment(isolated);settingsHost.setWorkingDirectory(denied.path());
+      settingsHost.start(QString::fromLocal8Bit(argv[1]),{QString::fromLatin1(mp::BrowserExtensionOrigin)});CHECK(settingsHost.waitForStarted(2000));
+      const auto prefs=frame("{\"v\":4,\"action\":\"generator-settings\",\"field\":\"length\",\"value\":64}");
+      CHECK(settingsHost.write(prefs)==prefs.size());settingsHost.closeWriteChannel();
+      CHECK(settingsHost.waitForFinished(4000)&&settingsHost.exitCode()==0&&settingsHost.readAllStandardOutput()==frame("false"));
+      CHECK(!QFile::exists(denied.path()+"/ItsMeSamey/MyPass.conf"));
+      std::fputs("Non-browser native activation and generator settings denied before connector launch\n",stderr);
     }
     {
       QTemporaryDir hidden(QDir::tempPath()+"/ep-hidden-XXXXXX");CHECK(hidden.isValid());
