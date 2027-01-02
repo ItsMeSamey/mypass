@@ -659,7 +659,23 @@ mod tests {
             if opcode==43 { assert!(matches!(Request::parse(&b).unwrap().op,Op::Duplicates)); continue; }
             #[cfg(target_os="linux")]
             if opcode==52 { assert!(matches!(Request::parse(&b).unwrap().op,Op::SshIdentities)); continue; }
+            #[cfg(target_os="linux")]
+            if opcode==55 {
+                let req=Request::parse(&b).unwrap();
+                assert!(matches!(&req.op,Op::BootMaterial)&&req.op.boot_disclosure());
+                continue;
+            }
             assert!(Request::parse(&b).is_err());
+        }
+        #[cfg(target_os="linux")]
+        {
+            b[42]=55;
+            let mut trailing=b.clone();
+            trailing.push(0);
+            assert!(Request::parse(&trailing).is_err());
+            let mut durable=b.clone();
+            durable[43]=1;
+            assert!(Request::parse(&durable).is_err());
         }
         b[42]=4;
         b[34..42].fill(0);

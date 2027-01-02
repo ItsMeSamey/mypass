@@ -45,20 +45,28 @@ inline bool testSshLinked() {
     const bool signing=mode>=Reject;
     p.start("/usr/bin/ssh-add",signing?QStringList{"-T",root+"/ed25519.pub"}:QStringList{"-L"});
     SSH_CHECK(p.waitForStarted());
-    bool prompted=false;
+    bool prompted=false,protectedProof=mode!=Sign&&mode!=Wrong;
     SSH_CHECK(wait([&]{
       auto *dialog=w.findChild<QDialog*>("sshApproval");
       if (!prompted && dialog && dialog->isVisible()){
         prompted=true;
         if(mode==Lock)w.deactivate();
         else if(mode==Sign||mode==Wrong){
-          dialog->findChild<QLineEdit*>()->setText(mode==Sign?"only synthetic":"wrong");
-          dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+          auto *field=dialog->findChild<QLineEdit*>();
+          auto *buttons=dialog->findChild<QDialogButtonBox*>();
+          auto *approve=buttons?buttons->button(QDialogButtonBox::Ok):nullptr;
+          const QString input=mode==Sign?"only synthetic":"wrong";
+          if(field&&approve){
+            QTest::keyClicks(field,input);
+            protectedProof=mp::fixtureMasterEquals(field,input)&&
+              field->text()==QString(input.size(),QChar(0x2022))&&approve->isEnabled();
+          }
+          if(protectedProof)approve->click();else dialog->reject();
         }else dialog->reject();
       }
       return p.state()==QProcess::NotRunning;
     }));
-    SSH_CHECK(prompted==signing && p.exitStatus()==QProcess::NormalExit);
+    SSH_CHECK(prompted==signing && protectedProof && p.exitStatus()==QProcess::NormalExit);
     SSH_CHECK((p.exitCode()==0)==(mode==List||mode==Sign));
     auto out=p.readAllStandardOutput();
     if(mode==List) {
